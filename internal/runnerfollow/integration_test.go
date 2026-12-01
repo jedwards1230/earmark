@@ -166,7 +166,7 @@ func TestIntegrationFollowLifecycle(t *testing.T) {
 
 	// The runner fails the update: no retry for the same server tag.
 	failMsg := "candidate failed --self-check"
-	if err := d.SetRunnerUpdateState(ctx, "failed", &failMsg); err != nil {
+	if _, err := d.SetRunnerUpdateState(ctx, "failed", &failMsg, nil); err != nil {
 		t.Fatal(err)
 	}
 	if mustTick(t, d, "v1.0.0") {
@@ -189,7 +189,7 @@ func TestIntegrationFollowLifecycle(t *testing.T) {
 	if err := d.RunnerHeartbeat(ctx, "v1.1.0"); err != nil {
 		t.Fatal(err)
 	}
-	if err := d.SetRunnerUpdateState(ctx, "success", nil); err != nil {
+	if _, err := d.SetRunnerUpdateState(ctx, "success", nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	if mustTick(t, d, "v1.1.0") {
@@ -209,7 +209,7 @@ func TestIntegrationFollowLifecycle(t *testing.T) {
 		}
 	}
 	// The runner's own transitions keep the operator's ownership.
-	if err := d.SetRunnerUpdateState(ctx, "failed", &failMsg); err != nil {
+	if _, err := d.SetRunnerUpdateState(ctx, "failed", &failMsg, nil); err != nil {
 		t.Fatal(err)
 	}
 	if mustTick(t, d, "v2.0.0") {
@@ -317,4 +317,163 @@ func TestIntegrationFollowReplicas(t *testing.T) {
 		t.Fatalf("%d writes during the rolling update, want 1", n)
 	}
 	wantRow(t, conn, "v1.1.0", "follow", "requested")
+}
+
+// stamp is the runner's target-scoped (version != "") or legacy (version ==
+// "") update-state write; it reports whether it applied.
+func stamp(t *testing.T, d *db.DB, state, version string, errMsg *string) bool {
+	t.Helper()
+	var v *string
+	if version != "" {
+		v = &version
+	}
+	applied, err := d.SetRunnerUpdateState(context.Background(), state, errMsg, v)
+	if err != nil {
+		t.Fatalf("stamp %s %s: %v", state, version, err)
+	}
+	return applied
+}
+
+// TestIntegrationFollowVersusRunnerAttempt: the follower replacing a target
+// and the runner's attempt at the old one, against the real SQL (CONTRACT §1.4
+// "Following the server version", PUT /api/v1/asr/update-state's version).
+func TestIntegrationFollowVersusRunnerAttempt(t *testing.T) {
+	ctx := context.Background()
+	boom := "fetch failed"
+
+	t.Run("replaced before the runner stamps updating", func(t *testing.T) {
+		d, conn := integrationDB(t)
+		mustTick(t, d, "v1.0.0")
+		// The runner read (v1.0.0, requested) and is about to start; the
+		// server is upgraded and its follower ticks first.
+		if !mustTick(t, d, "v1.1.0") {
+			t.Fatal("the newer release was not requested")
+		}
+		if stamp(t, d, "updating", "v1.0.0", nil) || stamp(t, d, "failed", "v1.0.0", &boom) {
+			t.Fatal("a stamp for the replaced target applied")
+		}
+		if r := wantRow(t, conn, "v1.1.0", "follow", "requested"); r.Error != nil {
+			t.Fatalf("stale failure detail leaked onto the new target: %s", deref(r.Error))
+		}
+		// The new target is then attempted and stamped normally.
+		if !stamp(t, d, "updating", "v1.1.0", nil) || !stamp(t, d, "success", "v1.1.0", nil) {
+			t.Fatal("a stamp for the current target did not apply")
+		}
+		wantRow(t, conn, "v1.1.0", "follow", "success")
+	})
+
+	t.Run("during the fetch the follower waits", func(t *testing.T) {
+		d, conn := integrationDB(t)
+		mustTick(t, d, "v1.0.0")
+		if !stamp(t, d, "updating", "v1.0.0", nil) {
+			t.Fatal("updating did not apply")
+		}
+		cur, err := d.RunnerDesiredVersion(ctx)
+		if err != nil || !cur.UpdateInFlight {
+			t.Fatalf("in-flight read: %+v, %v", cur, err)
+		}
+		for range 3 {
+			if mustTick(t, d, "v1.1.0") {
+				t.Fatal("the follower replaced the target mid-attempt")
+			}
+		}
+		wantRow(t, conn, "v1.0.0", "follow", "updating")
+		if !stamp(t, d, "failed", "v1.0.0", &boom) {
+			t.Fatal("the attempt's own failure did not apply")
+		}
+		if !mustTick(t, d, "v1.1.0") {
+			t.Fatal("the follower did not move on once the attempt ended")
+		}
+		wantRow(t, conn, "v1.1.0", "follow", "requested")
+	})
+
+	t.Run("an attempt starting between read and write wins", func(t *testing.T) {
+		d, conn := integrationDB(t)
+		mustTick(t, d, "v1.0.0")
+		read, err := d.RunnerDesiredVersion(ctx) // (v1.0.0, follow), not in flight
+		if err != nil || read.UpdateInFlight {
+			t.Fatalf("read: %+v, %v", read, err)
+		}
+		stamp(t, d, "updating", "v1.0.0", nil)
+		if wrote, err := d.FollowRunnerVersion(ctx, "v1.1.0", read); err != nil || wrote {
+			t.Fatalf("compare-and-set over a fresh attempt: wrote=%v err=%v", wrote, err)
+		}
+		wantRow(t, conn, "v1.0.0", "follow", "updating")
+	})
+
+	t.Run("a stale updating does not block", func(t *testing.T) {
+		d, conn := integrationDB(t)
+		mustTick(t, d, "v1.0.0")
+		stamp(t, d, "updating", "v1.0.0", nil)
+		// The runner died mid-update: the stamp ages past the bound.
+		exec(t, conn, `UPDATE runner_control SET runner_update_at = now() - $1 * interval '1 second'`,
+			(db.RunnerUpdateInFlightBound + time.Minute).Seconds())
+		if !mustTick(t, d, "v1.1.0") {
+			t.Fatal("a crashed attempt blocked following")
+		}
+		wantRow(t, conn, "v1.1.0", "follow", "requested")
+	})
+
+	t.Run("legacy runner without version writes unconditionally", func(t *testing.T) {
+		d, conn := integrationDB(t)
+		mustTick(t, d, "v1.0.0")
+		mustTick(t, d, "v1.1.0")
+		if !stamp(t, d, "failed", "", &boom) {
+			t.Fatal("the legacy stamp did not apply")
+		}
+		if r := wantRow(t, conn, "v1.1.0", "follow", "failed"); deref(r.Error) != boom {
+			t.Fatalf("error = %q", deref(r.Error))
+		}
+	})
+}
+
+// TestIntegrationFollowClearIsTheRetry: a failed follow target is not
+// re-requested by ticks; a clear re-arms following, which re-requests the same
+// tag exactly once (the operator's "retry the server release").
+func TestIntegrationFollowClearIsTheRetry(t *testing.T) {
+	d, conn := integrationDB(t)
+	ctx := context.Background()
+	boom := "candidate failed --self-check"
+
+	mustTick(t, d, "v1.0.0")
+	stamp(t, d, "updating", "v1.0.0", nil)
+	stamp(t, d, "failed", "v1.0.0", &boom)
+	for range 3 {
+		if mustTick(t, d, "v1.0.0") {
+			t.Fatal("a tick re-requested a failed follow target")
+		}
+	}
+	wantRow(t, conn, "v1.0.0", "follow", "failed")
+
+	if err := d.ClearRunnerUpdate(ctx, "dashboard"); err != nil {
+		t.Fatal(err)
+	}
+	if !mustTick(t, d, "v1.0.0") {
+		t.Fatal("the clear did not re-arm following")
+	}
+	if r := wantRow(t, conn, "v1.0.0", "follow", "requested"); r.Error != nil {
+		t.Fatal("the old failure detail survived the retry")
+	}
+	for range 3 {
+		if mustTick(t, d, "v1.0.0") {
+			t.Fatal("the retry was requested more than once")
+		}
+	}
+}
+
+// TestIntegrationFollowLegacyWriterValue: a pre-00021 server writing an
+// operator's SHA over a follow target keeps the 'follow' marker; the value is
+// not a release tag the follower could have written, so it is left alone.
+func TestIntegrationFollowLegacyWriterValue(t *testing.T) {
+	d, conn := integrationDB(t)
+	mustTick(t, d, "v1.0.0")
+	sha := "9f1c2d3e4b5a69788796a5b4c3d2e1f001122334"
+	exec(t, conn, `UPDATE runner_control SET desired_runner_version = $1,
+		runner_update_state = 'requested' WHERE id = 1`, sha) // source untouched, as a legacy writer does
+	for _, tag := range []string{"v1.0.0", "v1.1.0", "v2.0.0"} {
+		if mustTick(t, d, tag) {
+			t.Fatalf("the follower overwrote a legacy writer's SHA on %s", tag)
+		}
+	}
+	wantRow(t, conn, sha, "follow", "requested")
 }

@@ -13,17 +13,26 @@
 //     or one it wrote itself (desired_runner_version_source 'follow'); an
 //     operator's (or a pre-00021 server's, source NULL) stands until it is
 //     cleared, after which the next tick requests the server tag again.
-//   - No retry loop. A follow target is requested once; whatever the runner
-//     makes of it (success, failed) stays until the server's tag changes.
+//   - No automatic retry loop. Ticks request a follow target once; whatever
+//     the runner makes of it (success, failed) stays until the server's tag
+//     changes. An operator's clear is the explicit retry: it empties the
+//     request, so the next tick requests the server tag again — including one
+//     that just failed.
 //   - Forward only. A follow target is replaced only by a strictly newer
 //     release, so two replicas of different versions (a rolling update) cannot
 //     flap the runner between them. Rolling the server back does not roll the
 //     runner back; an operator pins the older tag for that.
+//   - Never mid-attempt. While the runner reports 'updating' (younger than
+//     db.RunnerUpdateInFlightBound) nothing is written: the attempt finishes
+//     against the target it started on. A stale 'updating' (a runner that died
+//     mid-update) no longer blocks. The runner's own state stamps are
+//     target-scoped too (they carry the version they belong to), so an attempt
+//     at a replaced target cannot mark the new one.
 //
 // The write is a compare-and-set against the row the tick read
-// (db.FollowRunnerVersion), so concurrent ticks from several replicas and a
-// concurrent operator write are safe: at most one write lands, and never over
-// an operator's.
+// (db.FollowRunnerVersion), so concurrent ticks from several replicas, a
+// concurrent operator write and an attempt starting in between are safe: at
+// most one write lands, never over an operator's, never mid-attempt.
 package runnerfollow
 
 import (
@@ -94,14 +103,20 @@ func newer(a, b string) bool {
 }
 
 // Decide reports whether the follower should request tag given the row's
-// current desired version and source. Pure; see the package doc for the rules.
+// current desired version, source and in-flight state. Pure; see the package
+// doc for the rules.
 func Decide(tag string, cur db.RunnerDesired) bool {
+	if cur.UpdateInFlight {
+		// The runner is mid-attempt; let it finish against its target.
+		return false
+	}
 	desired := ""
 	if cur.Version != nil {
 		desired = strings.TrimSpace(*cur.Version)
 	}
 	if desired == "" {
-		// Nothing requested (never, or an operator cleared it): follow.
+		// Nothing requested: never, or an operator cleared it — the clear is
+		// the operator's retry, so a tag that failed is requested again.
 		return true
 	}
 	if cur.Source == nil || *cur.Source != db.RunnerVersionSourceFollow {
@@ -109,9 +124,11 @@ func Decide(tag string, cur db.RunnerDesired) bool {
 		return false
 	}
 	// Our own earlier target: replace it only with a strictly newer release.
-	// The same tag is never re-requested, whatever state it ended in. A follow
-	// target that is not a release tag can only have come from a writer that
-	// does not know the source column — leave it to the operator.
+	// A tick never re-requests the same tag, whatever state it ended in (only
+	// a clear, above, does). A follow target that is not a release tag can
+	// only have come from a writer that does not know the source column (a
+	// pre-00021 server kept the 'follow' marker while writing an operator's
+	// SHA) — newer() refuses to parse it, so it is left to the operator.
 	return newer(tag, desired)
 }
 

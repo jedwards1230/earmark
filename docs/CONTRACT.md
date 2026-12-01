@@ -467,7 +467,13 @@ INSERT INTO runner_control (id, paused) VALUES (1, false) ON CONFLICT (id) DO NO
   one). No retry until the button is pressed again (which resets to `requested`)
   — or, for a target the server is following, until the server's release changes
   or an operator clears the request (see "Following the server version").
-  `runner_update_at` timestamps the last transition. **Precondition:** the
+  `runner_update_at` timestamps the last transition. **The runner's stamps are
+  target-scoped:** each carries the desired version it is attempting (or has
+  reached) and applies only `WHERE desired_runner_version IS NOT DISTINCT FROM`
+  it, so an attempt at a target that was replaced meanwhile (by the follower or
+  an operator) never marks the new target `updating` / `success` / `failed` — the
+  new target stays `requested` and is picked up on the next poll. A runner that
+  predates this stamps unconditionally (HTTP mode: no `version` field, §2.12.3). **Precondition:** the
   runner's install dir must be writable by the runner's user (the swap renames
   `runner.py.new` into it); a non-writable dir fails fast with an actionable
   `failed` error before any fetch, rather than a cryptic mid-swap `EACCES`.
@@ -705,22 +711,53 @@ works for DB-mode and HTTP-mode runners alike because it is **materialised in
   stands across any number of server releases until it is cleared; after a clear the
   next tick (≤ 60 s) requests the server tag again. A desired version with source
   `NULL` and a value — written by a server predating 00021 — counts as an operator's.
-- **No retry loop.** The same tag is never requested twice: once the follower's target
-  ends `failed` (or `success`) nothing happens until the server's release changes, an
-  operator requests something, or an operator clears (which re-requests the server
-  tag — i.e. "retry").
+- **No automatic retry loop — a clear is the retry.** Ticks never request the same tag
+  twice: once the follower's target ends `failed` (or `success`) no tick touches it
+  until the server's release changes or an operator requests something. **Clearing
+  re-arms following**: the clear empties the request, so the next tick (≤ 60 s)
+  requests the server tag again — the same tag that just failed included. That is
+  deliberate: with following on, "clear" is the operator's "retry the server release",
+  not a dismissal. To stop the runner from following, pin a version (or turn
+  `RUNNER_FOLLOW_SERVER_VERSION` off) instead of clearing.
+- **Never mid-attempt.** While `runner_update_state = 'updating'` and
+  `runner_update_at` is younger than **15 minutes** (`db.RunnerUpdateInFlightBound`,
+  measured on the database clock) the follower writes nothing — not even into an empty
+  request: the runner is fetching / swapping / restarting into its target, and the
+  attempt finishes against it. Past the bound the attempt is presumed crashed (a runner
+  that dies mid-update never stamps `success` / `failed`), so a stale `updating` does
+  not block following forever. Together with the target-scoped stamps above, a release
+  landing mid-attempt is requested once the attempt ends, and a failure of the old
+  target never marks the new one.
 - **Forward only.** Replacing its own target only with a *newer* release keeps two
   replicas of different versions (a rolling update) from flapping the runner between
   them. Rolling the server back therefore does **not** roll the runner back; pin the
   older tag as an operator for that.
 - **Concurrency.** The write is a compare-and-set: it applies only if
   `(desired_runner_version, desired_runner_version_source)` still holds what the tick
-  read (`INSERT … ON CONFLICT (id) DO UPDATE … WHERE … IS NOT DISTINCT FROM …`; a
-  missing row is created). Any number of replicas, and a concurrent operator write,
-  are safe: at most one write lands, never over an operator's. A failed tick is
-  logged and retried on the next interval.
+  read and no attempt is in flight (`INSERT … ON CONFLICT (id) DO UPDATE … WHERE … IS
+  NOT DISTINCT FROM … AND NOT <in flight>`; a missing row is created). Any number of
+  replicas, a concurrent operator write and an attempt starting between the read and
+  the write are safe: at most one write lands, never over an operator's, never
+  mid-attempt. A failed tick is logged and retried on the next interval.
 - **Success marking is unchanged.** The runner stamps `updating` → `success` |
-  `failed` exactly as above; the source column is carried through untouched.
+  `failed` exactly as above (target-scoped); the source column is carried through
+  untouched.
+- **Rollout — every writer first.** Turn `RUNNER_FOLLOW_SERVER_VERSION` on only once
+  **every** `earmark mcp` replica (every server that serves `POST /api/v1/runner/update`
+  or the dashboard) runs a release that has it, i.e. ≥ the one that added migration
+  00021. A server predating 00021 writes `desired_runner_version` without touching
+  `desired_runner_version_source`, so an operator request made through it over a
+  follower-owned target keeps the `follow` marker and the follower can overwrite it
+  (operator precedence lost). The follower narrows this where it can: a value under a
+  `follow` marker that is not a `vX.Y.Z` release tag (a commit SHA) is one it could
+  never have written, so it is treated as a legacy writer's (an operator's) and left
+  alone. An older **release tag** pinned through a legacy server, though, is
+  indistinguishable from the follower's own target and is replaced by the newer
+  server release. Enable following in
+  a separate change after the upgrade has rolled out. The chart's mcp Deployment is
+  single-replica by default; its rolling update overlaps the old and new pod briefly,
+  and the follower's first write happens only after the new pod's startup tick, so the
+  only exposure is an operator write through the old pod in that overlap window.
 - **Readers.** `GET /api/v1/asr/control` returns `desiredRunnerVersionSource`;
   `GET /api/v1/status` and `POST /api/v1/runner/update` return `runnerUpdate.desiredSource`
   (§2.12); the Models page notes "(following the server release)". The runner logs the
@@ -2725,7 +2762,7 @@ All env var names are fixed. No synonyms, no alternatives.
 | `LIBRARY_COLLECTIONS` | no | JSON array describing each library root's shape, for the dashboard's author/title labels (see below). Empty → generic fallback. |
 | `CONTROL_API_TOKEN` | no | Bearer token required on the mutating control-API endpoints (§2.7). Empty → those endpoints fail closed (`503`); read endpoints are always open. |
 | `RUNNER_API_TOKEN` | no | Bearer token required on **every** ASR runner API route (`/api/v1/asr/*`, §2.12.3) — the runner's job protocol and gpu-arbiter's resume over HTTP. A separate secret from `CONTROL_API_TOKEN`; neither opens the other's routes, and `earmark mcp` **refuses to start** when both are set to the same value (the error names the two variables, never the value). Empty → every runner route fails closed (`503`) and runners stay on `DATABASE_URL`. Read by `earmark mcp` (chart: `secrets.runnerApiToken`). |
-| `RUNNER_FOLLOW_SERVER_VERSION` | no | `false`. When `true`, `earmark mcp` (HTTP transport only) makes **its own release tag** the runner's desired version: at startup and every 60 s it writes `desired_runner_version = v<X.Y.Z>`, `desired_runner_version_source = 'follow'`, `runner_update_state = 'requested'` into `runner_control`, so a release deployed to the cluster updates the runner with no runner-host re-pin (§1.4 "Following the server version"). Only a release build follows: a version that is not `X.Y.Z` / `vX.Y.Z` (a `dev` or dirty build) writes nothing. An operator request (`POST /api/v1/runner/update`, the dashboard) always wins until it is cleared. Accepts `strconv.ParseBool` values; anything else is **fatal** at startup. Chart: `mcp.runnerFollowServerVersion`. |
+| `RUNNER_FOLLOW_SERVER_VERSION` | no | `false`. When `true`, `earmark mcp` (HTTP transport only) makes **its own release tag** the runner's desired version: at startup and every 60 s it writes `desired_runner_version = v<X.Y.Z>`, `desired_runner_version_source = 'follow'`, `runner_update_state = 'requested'` into `runner_control`, so a release deployed to the cluster updates the runner with no runner-host re-pin (§1.4 "Following the server version"). Only a release build follows: a version that is not `X.Y.Z` / `vX.Y.Z` (a `dev` or dirty build) writes nothing. An operator request (`POST /api/v1/runner/update`, the dashboard) always wins until it is cleared. **Enable only once every `earmark mcp` replica runs a release ≥ the one that added it** (§1.4 "Following the server version", "Rollout"). Accepts `strconv.ParseBool` values; anything else is **fatal** at startup. Chart: `mcp.runnerFollowServerVersion`. |
 | `EVAL_MAX_FINDINGS_PER_CHUNK` | no | `12`. Cap on findings kept per chunk by the eval judge (highest-confidence retained; the judge over-flags). `<= 0` disables the cap. See §2.15. |
 | `EVAL_REASONING_EFFORT` | no | `auto`. The judge request's `reasoning_effort`, for every judge model. `auto`: `"none"` for local models, omitted when the model id contains `anthropic/`, `openrouter/` or `openai/` (aliases that hide the provider need `omit`); `omit`: never sent; any other value is sent verbatim. A propose model setting's `reasoning_effort` param outranks it. See §2.15. |
 | `EVAL_CHAT_TEMPLATE_KWARGS` | no | `auto`. The judge request's `chat_template_kwargs`, for every judge model. `auto`: `{"enable_thinking": false}` for local models, omitted when the model id contains `anthropic/`, `openrouter/` or `openai/` (aliases that hide the provider need `omit`); `omit`: never sent; a JSON object is sent verbatim. Anything else is a configuration error (the eval client fails to resolve). A propose model setting's `chat_template_kwargs` param outranks it. See §2.15. |
@@ -3259,9 +3296,9 @@ Roll back:
   server releases until cleared.
 
 The host's deployment tooling can still install `runner.py` at its own pinned ref.
-Nothing re-requests a target that already ended `success` or `failed`, so after such a
-re-pin the runner stays on it until the next server release, or until an operator
-clears (→ the server tag is requested again) or pins. What self-update does **not**
+No follower tick re-requests a target that already ended `success` or `failed`, so
+after such a re-pin the runner stays on it until the next server release, or until an
+operator clears (→ the server tag is requested again: the clear is the retry) or pins. What self-update does **not**
 carry — the venv, the gate helper, the stop/reap helpers, the service wrapper's
 config — is listed under "What does not follow" in §1.4.
 
@@ -3587,7 +3624,7 @@ the status code alone, never the body (see Auth):
 | `GET` | `/api/v1/asr/control` | — | `200 {"paused","runLimit","phase","arbiterYield","arbiterYieldAt","pendingWork","desiredRunnerVersion","runnerUpdateState","runnerVersion","gpuParked","heartbeatAgeSeconds","desiredRunnerVersionSource"}` — one unlocked read of `runner_control` (missing row → not paused, `runLimit` null, `phase` `"idle"`, no yield, versions null; NULL phase → `"idle"`) plus `EXISTS (pending AND attempts < 3)`. `gpuParked` is `runner_gpu_parked` (only a definite `true` means parked); `heartbeatAgeSeconds` is `now() - runner_heartbeat_at` (null = never stamped); `arbiterYieldAt` RFC 3339; `desiredRunnerVersionSource` (added with migration 00021) is `operator`, `follow` or null — who set `desiredRunnerVersion` (§1.4 "Following the server version"), informational. Advisory, like the runner's own reads. |
 | `POST` | `/api/v1/asr/heartbeat` | `{"version":string}` | `204` — `runner_heartbeat_at = now()`, plus `runner_version` when `version` is non-empty (empty/absent = liveness only). |
 | `PUT` | `/api/v1/asr/gpu-parked` | `{"parked":bool}` (required) | `204` — `runner_gpu_parked = parked` (§1.4 "Acknowledgement"). |
-| `PUT` | `/api/v1/asr/update-state` | `{"state":"updating"\|"success"\|"failed","error":string\|null}` | `204` — `runner_update_state`, `runner_update_error` (NUL bytes dropped, truncated to 2000 characters), `runner_update_at = now()`. Any other state, `requested` and `idle` included (the control API's), → `400`. |
+| `PUT` | `/api/v1/asr/update-state` | `{"state":"updating"\|"success"\|"failed","error":string\|null,"version"?:string\|null}` | `204` — `runner_update_state`, `runner_update_error` (NUL bytes dropped, truncated to 2000 characters), `runner_update_at = now()`. Any other state, `requested` and `idle` included (the control API's), → `400`. `version` (optional, additive) is the target the transition belongs to: when present the write applies only `WHERE desired_runner_version IS NOT DISTINCT FROM version` and is otherwise a **no-op that still answers `204`** (the target was replaced meanwhile; nothing to retry — §1.4 "Following the server version"); absent or `null` is the legacy unconditional write (older runners). A server that predates the field ignores it (unknown fields are ignored) and writes unconditionally. |
 | `POST` | `/api/v1/asr/claim` | `{"runner"}` | `200 {"job":{"id","filePath","checksum","biasTerms":[string]\|null}\|null,"reason":"claimed"\|"paused"\|"run_limit"\|"empty","resumed":bool}` — the gated claim of §1.4 in **one transaction**: `runner_control` row `FOR UPDATE` (missing → not paused, unlimited); paused → `paused`; a job still `claimed` by this runner is recovered (§1.3 "Claim recovery": under 3 attempts it is returned with `attempts + 1` and `resumed:true`, `run_limit` untouched; at 3 it is failed and the claim continues); `run_limit ≤ 0` → `run_limit`; else the §1.3 claim (`FOR UPDATE SKIP LOCKED`, `attempts < 3`, oldest first) and, only when a row was claimed and the run is bounded, `run_limit - 1`. `biasTerms` is `book_metadata.bias_terms` for the track's directory, as stored (the runner strips/filters), read after the commit, best-effort (error → logged, null). |
 | `GET` | `/api/v1/asr/jobs/{id}` | — | `200 {"id","status"}`; `404` unknown job. |
 | `POST` | `/api/v1/asr/jobs/{id}/heartbeat` | `{"runner"}` | `204` stamped (`updated_at = now()` guarded on `status='claimed' AND claimed_by`); **`409 {"error":"claim lost"}`** when nothing matched. |

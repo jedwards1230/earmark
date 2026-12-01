@@ -92,7 +92,7 @@ type asrRunnerStore interface {
 	RunnerControl(ctx context.Context) (db.RunnerControlState, error)
 	RunnerHeartbeat(ctx context.Context, version string) error
 	SetRunnerGPUParked(ctx context.Context, parked bool) error
-	SetRunnerUpdateState(ctx context.Context, state string, errMsg *string) error
+	SetRunnerUpdateState(ctx context.Context, state string, errMsg, version *string) (bool, error)
 	ClaimJob(ctx context.Context, runner string) (db.ClaimResult, error)
 	JobHeartbeat(ctx context.Context, jobID, runner string) (bool, error)
 	CompleteJob(ctx context.Context, jobID string, r db.TranscriptResult) (db.CompleteResult, error)
@@ -157,9 +157,13 @@ type asrGPUParkedRequest struct {
 }
 
 // asrUpdateStateRequest is PUT /api/v1/asr/update-state; state is required.
+// Version is the target the transition belongs to (optional, additive): when
+// set the write applies only while it is still the desired version; absent or
+// null is the legacy unconditional write.
 type asrUpdateStateRequest struct {
-	State *string `json:"state" openapi:"nonnull"`
-	Error *string `json:"error"`
+	State   *string `json:"state" openapi:"nonnull"`
+	Error   *string `json:"error"`
+	Version *string `json:"version"`
 }
 
 // asrRunnerRequest names the calling runner (claim, job heartbeat, release).
@@ -633,6 +637,8 @@ func (s *MCPServer) handleASRGPUParked(w http.ResponseWriter, r *http.Request) {
 
 // handleASRUpdateState serves PUT /api/v1/asr/update-state. Only the runner's
 // own states are accepted; 'requested' and 'idle' belong to the control API.
+// A version makes the write target-scoped: a no-op (still 204) when that
+// version is no longer the desired one.
 func (s *MCPServer) handleASRUpdateState(w http.ResponseWriter, r *http.Request) {
 	st, ok := s.asrStore(w)
 	if !ok {
@@ -649,11 +655,19 @@ func (s *MCPServer) handleASRUpdateState(w http.ResponseWriter, r *http.Request)
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), asrDBTimeout)
 	defer cancel()
-	if err := st.SetRunnerUpdateState(ctx, *body.State, body.Error); err != nil {
+	applied, err := st.SetRunnerUpdateState(ctx, *body.State, body.Error, body.Version)
+	if err != nil {
 		s.asrWriteError(w, "update state", err)
 		return
 	}
-	s.logger.Info("runner update state reported", "state", *body.State)
+	if body.Version != nil && !applied {
+		// Target-scoped and the target was replaced meanwhile (CONTRACT §1.4):
+		// the stale stamp is dropped; still a 204 — there is nothing to retry.
+		s.logger.Info("runner update state ignored: target no longer desired",
+			"state", *body.State, "version", *body.Version)
+	} else {
+		s.logger.Info("runner update state reported", "state", *body.State)
+	}
 	w.WriteHeader(http.StatusNoContent)
 }
 

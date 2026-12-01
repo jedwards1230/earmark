@@ -13,8 +13,17 @@ mcp:
   #    CONTRACT §1.4 "Following the server version"). When true, the mcp pod
   #    requests its own release tag (vX.Y.Z) as the runner's desired version,
   #    so a chart/image bump updates the runner with no runner-host re-pin. An
-  #    operator's POST /api/v1/runner/update wins until cleared; a non-release
-  #    image (dev/dirty build) writes nothing. Safe with replicaCount > 1.
+  #    operator's POST /api/v1/runner/update wins until cleared (clearing
+  #    re-arms following: the server tag is requested again — the retry); a
+  #    non-release image (dev/dirty build) writes nothing. Safe with
+  #    replicaCount > 1.
+  #    STAGED ROLLOUT: turn this on only in a later change, once every
+  #    earmark-mcp replica already runs a release >= the one that added it.
+  #    An older replica writes the desired version without the ownership
+  #    marker, so an operator pin made through it can be overwritten. With the
+  #    default single replica the only exposure is an operator write through
+  #    the old pod during the rolling update's brief overlap (the follower's
+  #    first write is the new pod's startup tick).
   runnerFollowServerVersion: false
   # Extra env vars (core/v1 EnvVar list) appended after the shared env and the
   # pod's own env. This is where per-workload OTEL_* goes, e.g.

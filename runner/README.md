@@ -160,8 +160,12 @@ writes its own release tag (`vX.Y.Z`) as the desired version at startup and
 every minute, so a released and deployed earmark updates the runner with no
 re-pin on the runner host. A non-release server build (`dev`, dirty) writes
 nothing. An operator's explicit request always wins until it is cleared; a
-follow target that failed is not requested again until the server's release
-changes (CONTRACT §1.4 "Following the server version").
+follow target that failed is not requested again automatically until the
+server's release changes — clearing the request re-arms following, which is how
+you retry it. The runner's update-state stamps carry the target they belong to,
+so an attempt at a target the server replaced meanwhile never marks the new
+one, and the server does not replace a target while an attempt is in flight
+(CONTRACT §1.4 "Following the server version").
 
 **Try a pull request's runner** — pin the PR head's full 40-character commit
 SHA (branch names contain `/`, which the runner's ref check refuses):

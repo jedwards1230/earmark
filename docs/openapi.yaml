@@ -601,6 +601,10 @@ paths:
         truncated to 2000 characters; null clears it) and `runner_update_at = now()`. Only the
         runner's own states are accepted — `requested` and `idle` are written by
         the control API (`POST /api/v1/runner/update`), so they are a 400 here.
+        With `version` the write is target-scoped: it applies only while that
+        version is still `desired_runner_version`, and is otherwise a no-op that
+        still answers 204 (the target was replaced; nothing to retry). Without
+        it the write is unconditional (older runners).
       security:
         - runnerBearer: []
       requestBody:
@@ -608,9 +612,9 @@ paths:
         content:
           application/json:
             schema: { $ref: "#/components/schemas/ASRUpdateStateRequest" }
-            example: { state: failed, error: "self-check failed" }
+            example: { state: failed, error: "self-check failed", version: v0.51.0 }
       responses:
-        "204": { description: Recorded. }
+        "204": { description: Recorded, or dropped because `version` is no longer the desired version. }
         "400": { $ref: "#/components/responses/ASRBadRequest" }
         "401": { $ref: "#/components/responses/RunnerUnauthorized" }
         "408": { $ref: "#/components/responses/RequestTimeout" }
@@ -1618,6 +1622,12 @@ components:
             - success
             - failed
           type: string
+        version:
+          description: |
+            The target this transition belongs to (the desired version the runner is attempting or has reached; CONTRACT §1.4 "Following the server version"). When present the write applies only while `desired_runner_version` IS NOT DISTINCT FROM it — a stamp for a target replaced meanwhile is dropped (still `204`). Absent or null: the legacy unconditional write (runners that predate the field).
+          type:
+            - string
+            - "null"
       type: object
     AuditPage:
       description: |

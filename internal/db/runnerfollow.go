@@ -14,6 +14,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 )
@@ -26,20 +27,45 @@ const (
 	RunnerVersionSourceFollow   = "follow"
 )
 
+// RunnerUpdateInFlightBound is how long a runner_update_state 'updating'
+// stamp counts as an attempt in flight. While one is, the follower does not
+// replace the target (the runner is fetching / swapping / restarting into it);
+// past the bound the attempt is presumed crashed — a runner that dies
+// mid-update never stamps success or failed — so following is not blocked
+// forever. A real attempt (fetch, --self-check, swap, re-exec, model load and
+// the new process's first poll) takes a few minutes at most.
+const RunnerUpdateInFlightBound = 15 * time.Minute
+
+// updateInFlightSQL is true while runner_control holds an 'updating' stamp
+// younger than the bound passed as seconds in $%d. Evaluated on the database
+// clock (runner_update_at is stamped with now() there).
+const updateInFlightSQL = `COALESCE(runner_control.runner_update_state = 'updating'
+	       AND runner_control.runner_update_at > now() - make_interval(secs => $%d::double precision), false)`
+
 // RunnerDesired is runner_control's desired runner version and its owner.
 // Both nil for a missing row or no request.
 type RunnerDesired struct {
 	Version *string // desired_runner_version
 	Source  *string // desired_runner_version_source
+	// UpdateInFlight: the runner reported 'updating' less than
+	// RunnerUpdateInFlightBound ago — it is mid-attempt at Version.
+	UpdateInFlight bool
 }
 
-// RunnerDesiredVersion reads the desired runner version and its source. A
-// missing row reads as no request.
+var (
+	runnerDesiredSQL = fmt.Sprintf(`
+		SELECT desired_runner_version, desired_runner_version_source, %s
+		  FROM runner_control WHERE id = 1`, fmt.Sprintf(updateInFlightSQL, 1))
+	followRunnerVersionSQL = followRunnerVersionBase + `
+	   AND NOT ` + fmt.Sprintf(updateInFlightSQL, 4)
+)
+
+// RunnerDesiredVersion reads the desired runner version, its source and
+// whether an update attempt is in flight. A missing row reads as no request.
 func (db *DB) RunnerDesiredVersion(ctx context.Context) (RunnerDesired, error) {
 	var d RunnerDesired
-	err := db.pool.QueryRow(ctx, `
-		SELECT desired_runner_version, desired_runner_version_source
-		  FROM runner_control WHERE id = 1`).Scan(&d.Version, &d.Source)
+	err := db.pool.QueryRow(ctx, runnerDesiredSQL, RunnerUpdateInFlightBound.Seconds()).
+		Scan(&d.Version, &d.Source, &d.UpdateInFlight)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return RunnerDesired{}, nil
 	}
@@ -49,14 +75,18 @@ func (db *DB) RunnerDesiredVersion(ctx context.Context) (RunnerDesired, error) {
 	return d, nil
 }
 
-// followRunnerVersionSQL requests tag as the follower — desired version, source
-// 'follow', state 'requested', error cleared, runner_update_at stamped — only
-// if the row still holds the (version, source) the caller decided on (a
-// compare-and-set: an operator write or another replica's tick in between
-// makes it a no-op). It never writes updated_at / updated_by: those belong to
-// the pause, bounded-run and phase writers, and gpu-arbiter's legacy resume
-// reads updated_by. A missing row is created, as every control writer does.
-const followRunnerVersionSQL = `
+// followRunnerVersionBase (+ the in-flight guard, followRunnerVersionSQL)
+// requests tag as the follower — desired version, source 'follow', state
+// 'requested', error cleared, runner_update_at stamped — only if the row still
+// holds the (version, source) the caller decided on (a compare-and-set: an
+// operator write or another replica's tick in between makes it a no-op) and
+// the runner is not mid-attempt (an 'updating' stamp younger than
+// RunnerUpdateInFlightBound — so an attempt starting between the read and the
+// write also makes it a no-op). It never writes updated_at / updated_by: those
+// belong to the pause, bounded-run and phase writers, and gpu-arbiter's legacy
+// resume reads updated_by. A missing row is created, as every control writer
+// does.
+const followRunnerVersionBase = `
 	INSERT INTO runner_control (id, desired_runner_version, desired_runner_version_source,
 	                            runner_update_state, runner_update_error, runner_update_at)
 	VALUES (1, $1, 'follow', 'requested', NULL, now())
@@ -70,13 +100,15 @@ const followRunnerVersionSQL = `
 	   AND runner_control.desired_runner_version_source IS NOT DISTINCT FROM $3`
 
 // FollowRunnerVersion writes tag as the follower's desired runner version if
-// runner_control still holds prev (the value the caller read and decided to
-// replace). Reports whether it wrote. The caller validates tag.
+// runner_control still holds prev's version and source (the value the caller
+// read and decided to replace) and no update attempt is in flight. Reports
+// whether it wrote. The caller validates tag.
 func (db *DB) FollowRunnerVersion(ctx context.Context, tag string, prev RunnerDesired) (bool, error) {
 	if tag == "" {
 		return false, errors.New("follow runner version: empty tag")
 	}
-	ct, err := db.pool.Exec(ctx, followRunnerVersionSQL, tag, prev.Version, prev.Source)
+	ct, err := db.pool.Exec(ctx, followRunnerVersionSQL, tag, prev.Version, prev.Source,
+		RunnerUpdateInFlightBound.Seconds())
 	if err != nil {
 		return false, fmt.Errorf("follow runner version: %w", err)
 	}

@@ -542,7 +542,7 @@ var serversPage = mustPage(`{{define "content"}}
       <button class="btn btn-primary" type="submit">Update runner</button>
     </form>
     <!-- Outside the form on purpose: clearing must never carry the typed version. -->
-    <button class="btn" type="button" hx-post="/actions/runner-update" hx-vals='{"version": ""}' hx-target="#models-region" hx-swap="innerHTML" title="cancel or acknowledge the requested update">Clear request</button>
+    <button class="btn" type="button" hx-post="/actions/runner-update" hx-vals='{"version": ""}' hx-target="#models-region" hx-swap="innerHTML" title="cancel or acknowledge the requested update. With RUNNER_FOLLOW_SERVER_VERSION on, clearing re-arms following: the server requests its own release again within a minute (this is how to retry a failed follow update); pin a version instead to stop following">Clear request</button>
   </div>
   <p class="server-note">Requests the runner self-update to a release tag; the runner performs the swap. Current and requested versions are shown under ASR runners above.</p>
   {{else}}<p class="server-note">Set <code>CONTROL_API_TOKEN</code> to enable runner updates.</p>{{end}}
@@ -732,7 +732,7 @@ var serversFragmentTmpl = template.Must(template.New("models").Funcs(tmplFuncs).
   <p class="lib-empty">No ASR runners configured or observed yet. Set <code>ASR_SERVERS</code> to declare your transcription servers, or wait for a runner to claim its first job.</p>
   {{end}}
   {{with .RunnerUpdate}}
-  <div class="server-sub runner-version">runner version: running <code>{{if .Running}}{{.Running}}{{else}}unknown{{end}}</code>{{if .Desired}} · requested <code>{{.Desired}}</code>{{if eq .Source "follow"}} <span title="RUNNER_FOLLOW_SERVER_VERSION: the server requested its own release tag; an explicit request overrides it until cleared">(following the server release)</span>{{end}}{{if and .State (not .Available)}} · {{.State}}{{end}}{{end}}{{if .Available}} <span class="badge mismatch" title="a different version is requested">update {{if eq .State "updating"}}in progress{{else if eq .State "failed"}}failed{{else}}requested{{end}}</span>{{end}}</div>
+  <div class="server-sub runner-version">runner version: running <code>{{if .Running}}{{.Running}}{{else}}unknown{{end}}</code>{{if .Desired}} · requested <code>{{.Desired}}</code>{{if eq .Source "follow"}} <span title="RUNNER_FOLLOW_SERVER_VERSION: the server requested its own release tag; an explicit request overrides it until cleared. A failed follow update is not retried automatically: Clear request retries it">(following the server release)</span>{{end}}{{if and .State (not .Available)}} · {{.State}}{{end}}{{end}}{{if .Available}} <span class="badge mismatch" title="a different version is requested">update {{if eq .State "updating"}}in progress{{else if eq .State "failed"}}failed{{else}}requested{{end}}</span>{{end}}</div>
   {{with .Error}}<div class="server-sub err mono err-clamp" title="{{.}}">{{.}}</div>{{end}}
   {{end}}
 

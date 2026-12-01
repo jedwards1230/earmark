@@ -61,6 +61,10 @@ func TestDecide(t *testing.T) {
 		{"own target, newer major", "v2.0.0", db.RunnerDesired{Version: sp("v1.99.99"), Source: follow}, true},
 		{"own target, older server (rolling update) never downgrades", "v1.1.0", db.RunnerDesired{Version: sp("v1.2.0"), Source: follow}, false},
 		{"follow-marked non-release value is left alone", "v1.2.0", db.RunnerDesired{Version: sp("deadbeef"), Source: follow}, false},
+		{"follow-marked SHA (a legacy writer's) is left alone", "v1.2.0", db.RunnerDesired{Version: sp("9f1c2d3e4b5a69788796a5b4c3d2e1f001122334"), Source: follow}, false},
+		{"follow-marked dev value is left alone", "v1.2.0", db.RunnerDesired{Version: sp("v1.2.0-rc.1"), Source: follow}, false},
+		{"attempt in flight: own target not replaced", "v1.3.0", db.RunnerDesired{Version: sp("v1.2.0"), Source: follow, UpdateInFlight: true}, false},
+		{"attempt in flight: nothing written even when cleared", "v1.3.0", db.RunnerDesired{UpdateInFlight: true}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := Decide(tc.tag, tc.cur); got != tc.want {
@@ -76,8 +80,10 @@ func TestDecide(t *testing.T) {
 type fakeRow struct {
 	mu                     sync.Mutex
 	desired, source, state *string
-	reads, writes          int
-	readErr, writeErr      error
+	// staleUpdating: an 'updating' state older than db.RunnerUpdateInFlightBound.
+	staleUpdating     bool
+	reads, writes     int
+	readErr, writeErr error
 	// interfere runs between the follower's read and its write (a concurrent
 	// operator request or another replica's tick).
 	interfere func(r *fakeRow)
@@ -90,8 +96,10 @@ func (r *fakeRow) RunnerDesiredVersion(context.Context) (db.RunnerDesired, error
 	if r.readErr != nil {
 		return db.RunnerDesired{}, r.readErr
 	}
-	return db.RunnerDesired{Version: r.desired, Source: r.source}, nil
+	return db.RunnerDesired{Version: r.desired, Source: r.source, UpdateInFlight: r.inFlight()}, nil
 }
+
+func (r *fakeRow) inFlight() bool { return deref(r.state) == "updating" && !r.staleUpdating }
 
 func eq(a, b *string) bool {
 	if a == nil || b == nil {
@@ -110,7 +118,7 @@ func (r *fakeRow) FollowRunnerVersion(_ context.Context, tag string, prev db.Run
 		r.interfere = nil
 		f(r)
 	}
-	if !eq(r.desired, prev.Version) || !eq(r.source, prev.Source) {
+	if !eq(r.desired, prev.Version) || !eq(r.source, prev.Source) || r.inFlight() {
 		return false, nil
 	}
 	r.desired, r.source, r.state = sp(tag), sp(db.RunnerVersionSourceFollow), sp("requested")
@@ -124,6 +132,17 @@ func (r *fakeRow) operatorSet(v string) {
 }
 
 func (r *fakeRow) operatorClear() { r.desired, r.source, r.state = nil, nil, sp("idle") }
+
+// runnerStamp mirrors db.SetRunnerUpdateState: a stamp carrying the target it
+// belongs to applies only while that target is still desired; nil is a legacy
+// runner's unconditional stamp. Reports whether it applied.
+func (r *fakeRow) runnerStamp(state string, version *string) bool {
+	if version != nil && !eq(r.desired, version) {
+		return false
+	}
+	r.state, r.staleUpdating = sp(state), false
+	return true
+}
 
 func tick(t *testing.T, r *fakeRow, tag string) bool {
 	t.Helper()
@@ -298,4 +317,83 @@ func TestRunTicksAtStartupAndStops(t *testing.T) {
 		t.Errorf("writes = %d, want 1 (idempotent ticks)", r.writes)
 	}
 	want(t, r, "v0.50.28", "follow", "requested")
+}
+
+// TestTickClearIsTheRetry: a failed follow target is never re-requested by
+// ticks; an operator's clear re-arms following, so the next tick requests the
+// same tag once — the operator's "retry the server release".
+func TestTickClearIsTheRetry(t *testing.T) {
+	r := &fakeRow{}
+	tick(t, r, "v1.0.0")
+	r.runnerStamp("failed", sp("v1.0.0"))
+	for range 3 {
+		if tick(t, r, "v1.0.0") {
+			t.Fatal("a tick re-requested a failed follow target")
+		}
+	}
+	want(t, r, "v1.0.0", "follow", "failed")
+
+	r.operatorClear()
+	if !tick(t, r, "v1.0.0") {
+		t.Fatal("the clear did not re-arm following")
+	}
+	want(t, r, "v1.0.0", "follow", "requested")
+	for range 3 {
+		if tick(t, r, "v1.0.0") {
+			t.Fatal("the retry was requested more than once")
+		}
+	}
+	if r.writes != 2 {
+		t.Fatalf("writes = %d, want 2 (first request + one retry)", r.writes)
+	}
+}
+
+// TestTickReplacementVersusAttempt walks a target replacement against the
+// runner's attempt at the old one (the stamps are target-scoped).
+func TestTickReplacementVersusAttempt(t *testing.T) {
+	t.Run("replaced before the runner stamps updating", func(t *testing.T) {
+		r := &fakeRow{}
+		tick(t, r, "v1.0.0")
+		// The runner read (v1.0.0, requested); the follower moves on first.
+		if !tick(t, r, "v1.1.0") {
+			t.Fatal("the newer release was not requested")
+		}
+		if r.runnerStamp("updating", sp("v1.0.0")) || r.runnerStamp("failed", sp("v1.0.0")) {
+			t.Fatal("a stamp for the replaced target applied")
+		}
+		want(t, r, "v1.1.0", "follow", "requested")
+	})
+	t.Run("during the fetch the follower waits", func(t *testing.T) {
+		r := &fakeRow{}
+		tick(t, r, "v1.0.0")
+		r.runnerStamp("updating", sp("v1.0.0"))
+		if tick(t, r, "v1.1.0") {
+			t.Fatal("the follower replaced the target mid-attempt")
+		}
+		want(t, r, "v1.0.0", "follow", "updating")
+		r.runnerStamp("failed", sp("v1.0.0"))
+		if !tick(t, r, "v1.1.0") {
+			t.Fatal("the follower did not move on once the attempt ended")
+		}
+		want(t, r, "v1.1.0", "follow", "requested")
+	})
+	t.Run("a stale updating does not block", func(t *testing.T) {
+		r := &fakeRow{}
+		tick(t, r, "v1.0.0")
+		r.runnerStamp("updating", sp("v1.0.0"))
+		r.staleUpdating = true // the runner died mid-update
+		if !tick(t, r, "v1.1.0") {
+			t.Fatal("a crashed attempt blocked following")
+		}
+		want(t, r, "v1.1.0", "follow", "requested")
+	})
+	t.Run("an attempt starting between read and write wins", func(t *testing.T) {
+		r := &fakeRow{}
+		tick(t, r, "v1.0.0")
+		r.interfere = func(r *fakeRow) { r.runnerStamp("updating", sp("v1.0.0")) }
+		if tick(t, r, "v1.1.0") {
+			t.Fatal("the compare-and-set ignored an attempt that started meanwhile")
+		}
+		want(t, r, "v1.0.0", "follow", "updating")
+	})
 }

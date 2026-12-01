@@ -368,7 +368,7 @@ func TestASRRequestNullability(t *testing.T) {
 	for schema, fields := range map[string][]string{
 		"ASRCompleteRequest": {"speakerCount", "embeddedAsin", "asrModelSha256", "asrRunnerVersion",
 			"asrParams", "metrics"},
-		"ASRUpdateStateRequest":   {"error"},
+		"ASRUpdateStateRequest":   {"error", "version"},
 		"ASRArbiterResumeRequest": {"actor"},
 	} {
 		for _, f := range fields {
