@@ -93,6 +93,13 @@ func schemaTypes() []schemaType {
 		{"StepRuns", reflect.TypeOf(apiRuns{}), roleResponse},
 		{"AuditPage", reflect.TypeOf(db.AuditPage{}), roleResponse},
 		{"Status", reflect.TypeOf(apiStatus{}), roleResponse},
+		{"RunnerReport", reflect.TypeOf(apiRunnerReport{}), roleResponse},
+		{"RunnerReportDetail", reflect.TypeOf(apiRunnerReportDetail{}), roleResponse},
+		// Shared by the heartbeat request and the report responses: documented as
+		// responses (a pointer is nullable), which the lenient heartbeat accepts too.
+		{"RunnerGPU", reflect.TypeOf(runnerGPU{}), roleResponse},
+		{"RunnerLastError", reflect.TypeOf(runnerLastError{}), roleResponse},
+		{"RunnerLogEntry", reflect.TypeOf(runnerLogEntry{}), roleResponse},
 		// ASR runner API (asrapi.go).
 		{"ASRInfo", reflect.TypeOf(asrInfo{}), roleResponse},
 		{"ASRControl", reflect.TypeOf(asrControl{}), roleResponse},

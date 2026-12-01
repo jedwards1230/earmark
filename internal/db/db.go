@@ -4684,6 +4684,7 @@ var resetSQL = `
 	DROP VIEW     IF EXISTS decide_scorecard;
 	DROP VIEW     IF EXISTS recipe_scorecard;
 	DROP VIEW     IF EXISTS finding_label_current;
+	DROP TABLE    IF EXISTS runner_reports      CASCADE;
 	DROP TABLE    IF EXISTS finding_asr_votes   CASCADE;
 	DROP TABLE    IF EXISTS pilot_transcripts   CASCADE;
 	DROP TABLE    IF EXISTS finding_labels      CASCADE;

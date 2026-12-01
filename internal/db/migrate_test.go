@@ -791,3 +791,48 @@ func TestRunnerDesiredVersionSourceMigration(t *testing.T) {
 		}
 	}
 }
+
+// TestRunnerReportsMigration pins 00022 (CONTRACT §1.8, §1.12): one new table
+// with its reported_at index under the 5s lock timeout — no ALTER, no foreign
+// key, no backfill, nothing locked but the new table — and DEBUG_DB_RESET
+// drops it.
+func TestRunnerReportsMigration(t *testing.T) {
+	b, err := migrationFiles.ReadFile("migrations/00022_runner_reports.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawUp, rawDown, ok := strings.Cut(string(b), "-- +goose Down")
+	if !ok {
+		t.Fatal("no Down section")
+	}
+	up, down := norm(stripSQLComments(rawUp)), norm(stripSQLComments(rawDown))
+	for name, part := range map[string]string{"Up": up, "Down": down} {
+		if !strings.HasPrefix(part, "SET LOCAL lock_timeout = '5s';") {
+			t.Errorf("%s: want SET LOCAL lock_timeout first; got %q", name, part)
+		}
+	}
+	for _, want := range []string{
+		"CREATE TABLE runner_reports (",
+		"runner TEXT PRIMARY KEY CHECK (char_length(runner) BETWEEN 1 AND 200),",
+		"gpu JSONB CHECK (gpu IS NULL OR jsonb_typeof(gpu) = 'object'),",
+		"last_error JSONB CHECK (last_error IS NULL OR jsonb_typeof(last_error) = 'object'),",
+		"log_tail JSONB NOT NULL DEFAULT '[]' CHECK (jsonb_typeof(log_tail) = 'array'),",
+		"reported_at TIMESTAMPTZ NOT NULL DEFAULT now()",
+		"CREATE INDEX runner_reports_reported_at_idx ON runner_reports (reported_at DESC);",
+	} {
+		if !strings.Contains(up, want) {
+			t.Errorf("Up lacks %q", want)
+		}
+	}
+	for _, banned := range []string{"ALTER ", "UPDATE ", "DELETE ", "INSERT ", "REFERENCES", "TRIGGER", "DROP "} {
+		if strings.Contains(up, banned) {
+			t.Errorf("Up must only create the new table; found %q", banned)
+		}
+	}
+	if !strings.Contains(down, "DROP TABLE IF EXISTS runner_reports;") {
+		t.Errorf("Down lacks the DROP: %q", down)
+	}
+	if !strings.Contains(resetSQL, "DROP TABLE    IF EXISTS runner_reports      CASCADE;") {
+		t.Error("resetSQL must drop runner_reports (every migration-created table is reset)")
+	}
+}

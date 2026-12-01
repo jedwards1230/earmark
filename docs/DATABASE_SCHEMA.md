@@ -1,6 +1,6 @@
 # Database Schema Reference
 
-> **See CONTRACT.md §§1.1, 1.2, 1.4, 1.5, 1.6, 1.8, 1.9, 2.15, 2.17, 2.20 and 3 for authoritative definitions.**
+> **See CONTRACT.md §§1.1, 1.2, 1.4, 1.5, 1.6, 1.8, 1.9, 1.12, 2.15, 2.17, 2.20 and 3 for authoritative definitions.**
 > This document summarises the current schema; CONTRACT.md wins on any discrepancy.
 
 ## Migrations
@@ -27,6 +27,7 @@ version is in `goose_db_version`.
 | 13 | `00013_audit_lineage.sql` | `judge_passes` (per transcript × judge recipe; `legacy` rows backfilled) and `transcript_archive` (a requeue's replaced transcript); on `transcript_findings`: `judge_pass_id`, `fn_call_id`, `origin_transcript_id` (filled on insert, frozen), generated `correction_key`, `duplicate_of`, the `duplicate` patch state; `finding_events.anchor_offset` + the `transcript_findings_record_reanchor` trigger; transitions read `earmark.reason`; `stale_work` propose arm skips duplicates |
 | 14 | `00014_finding_labels_scorecard.sql` | `finding_labels` (append-only quality labels; generated `correction_key` via `finding_correction_key()` and `target`); views `finding_label_current`, `recipe_scorecard`, `decide_scorecard`; Down refuses while labels exist unless `earmark.allow_data_loss = 'on'` |
 | 15 | `00015_decide_duplicates.sql` | `finding_events.outcome` gains `duplicate` (CHECK: a duplicate decision names its representative); `finding_events.related_finding_id` (plain UUID, no FK) + partial index `finding_events_related_idx`. Locks `finding_events` only; the representative CHECK is `NOT VALID` so Up after an opted-in Down succeeds; Down takes the lock before its refusal check. Merges after 14 (jedwards1230/earmark#193) |
+| 22 | `00022_runner_reports.sql` | `runner_reports` (the latest ASR runner self-report per runner identity, written by the HTTP heartbeat) + `runner_reports_reported_at_idx`. New table only; Down drops it unguarded (the next heartbeat re-sends every row). No version 20 (goose allows gaps); merge order jedwards1230/earmark#242 → #243 (00021) → #244 (00022) → #245 (00023) |
 
 New schema = a new numbered file. Never edit a shipped migration. Run the
 Postgres proofs locally with:
@@ -894,6 +895,38 @@ and reason. Views:
 
 Read them with `SET LOCAL jit = off` (CONTRACT §2.15): JIT compilation
 otherwise costs over a second per read.
+
+### 16. `runner_reports` — ASR runner self-report (CONTRACT §1.12)
+
+The latest self-report of each ASR runner in HTTP mode, carried on its liveness
+heartbeat (`POST /api/v1/asr/heartbeat`) and upserted by the server after the
+liveness stamp, best-effort. Read by `GET /api/v1/status` (`runnerReports[]`,
+a summary without the log lines) and `GET /api/v1/runner/report` (in full).
+
+```sql
+CREATE TABLE runner_reports (
+    runner      TEXT        PRIMARY KEY
+                            CHECK (char_length(runner) BETWEEN 1 AND 200), -- RUNNER_IDENTITY
+    version     TEXT,                                   -- the tag the runner runs; ≤ 200
+    host        TEXT,                                   -- ≤ 255
+    pid         BIGINT,
+    started_at  TIMESTAMPTZ,                            -- when the runner process started
+    gpu         JSONB CHECK (gpu IS NULL OR jsonb_typeof(gpu) = 'object'),
+                -- {"name","vramUsedMb","vramTotalMb","utilPercent"}, each nullable
+    last_error  JSONB CHECK (last_error IS NULL OR jsonb_typeof(last_error) = 'object'),
+                -- {"message","at","kind"}; kind job_failed | job_transient | claim_loop
+    log_tail    JSONB NOT NULL DEFAULT '[]' CHECK (jsonb_typeof(log_tail) = 'array'),
+                -- [{"at","level","logger","message"}], oldest first, ≤ 50, WARNING and above
+    reported_at TIMESTAMPTZ NOT NULL DEFAULT now()      -- server clock at the last report
+);
+-- index runner_reports_reported_at_idx: (reported_at DESC)
+```
+
+Each report replaces its runner's row; the same transaction keeps only the 20
+most recently reported rows (trimmed by count, never by age, so the last report
+of a dead runner survives). Every message is capped at 1000 characters and
+redacted by the runner before it is sent (tokens, `Bearer`, URL passwords,
+`password=`-style pairs). No foreign keys.
 
 ## Relationships
 

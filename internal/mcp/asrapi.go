@@ -142,9 +142,44 @@ type asrControl struct {
 }
 
 // asrHeartbeatRequest is POST /api/v1/asr/heartbeat. An empty version stamps
-// liveness only.
+// liveness only. Every other field is the runner's optional self-report
+// (CONTRACT §1.12), stored best-effort when runner is set: it never decides the
+// response (see handleASRHeartbeat).
 type asrHeartbeatRequest struct {
-	Version string `json:"version"`
+	Version   string           `json:"version"`
+	Runner    *string          `json:"runner"`
+	Host      *string          `json:"host"`
+	PID       *int64           `json:"pid"`
+	StartedAt *string          `json:"startedAt"`
+	GPU       *runnerGPU       `json:"gpu"`
+	LastError *runnerLastError `json:"lastError"`
+	LogTail   []runnerLogEntry `json:"logTail"`
+}
+
+// runnerGPU is the self-report's GPU snapshot: whatever the runner's probe
+// could read, each field nullable. VRAM is device-wide, in MB.
+type runnerGPU struct {
+	Name        *string  `json:"name"`
+	VRAMUsedMB  *float64 `json:"vramUsedMb"`
+	VRAMTotalMB *float64 `json:"vramTotalMb"`
+	UtilPercent *float64 `json:"utilPercent"`
+}
+
+// runnerLastError is the runner's latest failure: kind is job_failed,
+// job_transient or claim_loop; at is the runner's clock (RFC 3339).
+type runnerLastError struct {
+	Message string  `json:"message"`
+	At      *string `json:"at"`
+	Kind    *string `json:"kind"`
+}
+
+// runnerLogEntry is one of the runner's recent WARNING-and-above log records,
+// redacted by the runner before it was sent.
+type runnerLogEntry struct {
+	At      string `json:"at"`
+	Level   string `json:"level"`
+	Logger  string `json:"logger"`
+	Message string `json:"message"`
 }
 
 // asrGPUParkedRequest is PUT /api/v1/asr/gpu-parked; parked is required.
@@ -597,16 +632,27 @@ func (s *MCPServer) handleASRHeartbeat(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	var body asrHeartbeatRequest
-	if err := s.decodeASRBody(w, r, asrSmallBody, &body); err != nil {
+	// One JSON value under the small cap and read deadline (decodeASRBody);
+	// the version and the lenient self-report are then parsed from it.
+	var raw json.RawMessage
+	if err := s.decodeASRBody(w, r, asrSmallBody, &raw); err != nil {
 		writeDecodeError(w, err)
+		return
+	}
+	version, report, err := s.parseHeartbeat(raw)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), asrDBTimeout)
 	defer cancel()
-	if err := st.RunnerHeartbeat(ctx, body.Version); err != nil {
+	// The liveness stamp alone decides the response (CONTRACT §1.12).
+	if err := st.RunnerHeartbeat(ctx, version); err != nil {
 		s.asrWriteError(w, "runner heartbeat", err)
 		return
+	}
+	if report != nil {
+		s.storeRunnerReport(r.Context(), *report)
 	}
 	w.WriteHeader(http.StatusNoContent)
 }

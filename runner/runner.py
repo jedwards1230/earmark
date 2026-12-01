@@ -141,6 +141,7 @@ HF_TOKEN is NOT required — Parakeet-TDT and NeMo Sortformer are public models.
 from __future__ import annotations
 
 import abc
+import collections
 import ctypes
 import errno
 import gc
@@ -340,6 +341,8 @@ ASR_BIASING_ALPHA: float = float(os.environ.get("ASR_BIASING_ALPHA", "2.5"))
 RUNNER_IDENTITY: str = os.environ.get(
     "RUNNER_IDENTITY", f"earmark-runner-pid-{os.getpid()}"
 )
+# When this process started (RFC 3339, UTC) — part of the HTTP-mode self-report.
+RUNNER_STARTED_AT: str = datetime.now(timezone.utc).isoformat()
 
 # -- Self-update (CONTRACT §1.4 runner_control, §2.12) -------------------------
 # The runner reports the earmark git tag it is RUNNING so the Go service can
@@ -1901,6 +1904,312 @@ def _close_quietly(conn: Any) -> None:
         pass
 
 
+
+# ─── Self-report (HTTP API mode; CONTRACT §1.12) ──────────────────────────────
+#
+# In HTTP API mode the liveness heartbeat carries a self-report so the GPU host
+# can be checked without a remote shell: identity, host, pid, start time, a GPU
+# snapshot, the latest failure and the last WARNING-and-above log records. The
+# server stores the latest copy (runner_reports) and serves it read-only. DB
+# mode sends nothing new.
+#
+# Everything is redacted (_redact) before it enters the log ring buffer and
+# again when the report is built, so no secret leaves the process; every
+# message is capped, and the whole report is kept under REPORT_MAX_BYTES by
+# dropping the oldest log records first. The server re-caps what it stores.
+
+REPORT_MAX_MESSAGE: int = 1000
+REPORT_MAX_LOG_RECORDS: int = 50
+REPORT_MAX_BYTES: int = 32 * 1024
+# The GPU probe runs at most this often; the value is cached in between.
+GPU_STATS_INTERVAL_SECONDS: float = 60.0
+NVIDIA_SMI_TIMEOUT_SECONDS: float = 5.0
+
+_REDACTED = "***"
+# "Bearer <x>" / "Basic <x>" / "Digest <x>" anywhere (an Authorization header
+# echoed into an error).
+_REDACT_BEARER_RE = re.compile(r"(?i)\b(bearer|basic|digest)\s+[^\s'\",;]+")
+# URL userinfo with a password: scheme://user:pass@ → scheme://user:***@ (DSNs too).
+# The scheme is bounded so a long run of letters cannot make the scan quadratic.
+_REDACT_USERINFO_RE = re.compile(r"(?i)\b([a-z][a-z0-9+.\-]{0,31}://[^/\s:@]*):[^@\s]*?@")
+# URL userinfo cut off before its "@": scheme://user:pa<end of text>. Applied
+# only to a message that _report_text pre-cut, where the "@" may have been cut.
+_REDACT_USERINFO_TAIL_RE = re.compile(r"(?i)\b([a-z][a-z0-9+.\-]{0,31}://[^/\s:@]*):[^@\s]*\Z")
+# key=value / key: value pairs whose key ENDS in a secret-ish word (password=…,
+# PGPASSWORD=…, token=…, EARMARK_RUNNER_TOKEN=…, "secret": "…", api_key=…,
+# AWS_SECRET_ACCESS_KEY=…, ?key=…, auth=…, sig=…, cookie=…, session=…). Broad on
+# purpose: over-masking a log line is cheap, a leaked credential is not. Only
+# the word is matched, not the key's prefix, which keeps the scan linear. A
+# quoted value runs to its closing quote, skipping backslash-escaped characters
+# ("ab\"cd" is one value), or to the end of the text when it has none (a cut or
+# truncated message): an unterminated quoted secret is masked to the end. Each
+# alternative consumes greedily and cannot fail once the quote matched, so the
+# scan never backtracks.
+_REDACT_PAIR_RE = re.compile(
+    r"""(?i)((?:password|passwd|pwd|pass|secret|token|key|auth|sig|signature|cookie"""
+    r"""|credentials?|session)["']?\s*[=:]\s*)"""
+    r"""("(?:[^"\\]|\\.?)*"?|'(?:[^'\\]|\\.?)*'?|[^\s&;,"'}\]]+)""",
+    re.DOTALL,
+)
+
+
+def _redact(text: Any) -> str:
+    """`text` as a string with secrets masked: the literal EARMARK_RUNNER_TOKEN
+    value, `Bearer <x>`, URL userinfo passwords and password=/token=-style
+    pairs. Pure; never raises on a str."""
+    out = str(text)
+    token = EARMARK_RUNNER_TOKEN
+    if token:
+        out = out.replace(token, _REDACTED)
+    out = _REDACT_BEARER_RE.sub(r"\1 " + _REDACTED, out)
+    out = _REDACT_USERINFO_RE.sub(r"\1:" + _REDACTED + "@", out)
+    return _REDACT_PAIR_RE.sub(r"\1" + _REDACTED, out)
+
+
+def _report_text(text: Any, limit: int = REPORT_MAX_MESSAGE) -> str:
+    """Redacted, then capped at `limit` characters (redact first: a cut could
+    leave half a secret that no longer matches). The input is pre-cut to 4×
+    `limit` to bound the work on a huge message; the cut is made safe for
+    secrets that run across it: the runner token is replaced in the whole text
+    first (a linear str.replace), an unterminated quoted pair value is masked
+    to the end (_REDACT_PAIR_RE), and so is URL userinfo whose "@" was cut
+    (_REDACT_USERINFO_TAIL_RE). Lone surrogates (a non-UTF-8 file name decoded
+    with surrogateescape) become "?", so the report always encodes."""
+    out = str(text)
+    token = EARMARK_RUNNER_TOKEN
+    if token:
+        out = out.replace(token, _REDACTED)
+    cut = len(out) > 4 * limit
+    out = _redact(out[: 4 * limit])
+    if cut:
+        out = _REDACT_USERINFO_TAIL_RE.sub(r"\1:" + _REDACTED, out)
+    out = out.encode("utf-8", "replace").decode("utf-8")
+    return out if len(out) <= limit else out[: limit - 1] + "…"
+
+
+def _utc_iso(ts: float | None = None) -> str:
+    return datetime.fromtimestamp(time.time() if ts is None else ts, timezone.utc).isoformat()
+
+
+class _LogRing(logging.Handler):
+    """A bounded, thread-safe ring of the runner logger's last WARNING-and-above
+    records, already redacted and capped. emit() only formats and appends: it
+    never logs, never does I/O and never calls into the heartbeat, so it cannot
+    re-enter it. Handler.handle() holds self.lock around emit(); snapshot()
+    takes the same lock."""
+
+    def __init__(self, capacity: int = REPORT_MAX_LOG_RECORDS) -> None:
+        super().__init__(level=logging.WARNING)
+        self._records: collections.deque[dict[str, str]] = collections.deque(maxlen=capacity)
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            try:
+                message = record.getMessage()
+            except Exception:  # noqa: BLE001 — a bad format string still gets recorded
+                message = str(record.msg)
+            if record.exc_info and record.exc_info[1] is not None:
+                exc = record.exc_info[1]
+                message = f"{message} | {type(exc).__name__}: {exc}"
+            self._records.append({
+                "at": _utc_iso(record.created),
+                "level": record.levelname,
+                "logger": record.name,
+                "message": _report_text(message),
+            })
+        except Exception:  # noqa: BLE001, S110 — logging must never break the runner
+            pass
+
+    def snapshot(self) -> list[dict[str, str]]:
+        """The buffered records, oldest first (copies)."""
+        with self.lock:  # type: ignore[union-attr]  # createLock() always ran
+            return [dict(r) for r in self._records]
+
+
+_log_ring = _LogRing()
+
+
+def _install_log_ring() -> None:
+    """Attach the ring buffer to the runner's logger (HTTP API mode only)."""
+    if _log_ring not in log.handlers:
+        log.addHandler(_log_ring)
+
+
+_last_error_lock = threading.Lock()
+_last_error: dict[str, str] | None = None
+
+# lastError kinds (CONTRACT §1.12).
+LAST_ERROR_JOB_FAILED = "job_failed"
+LAST_ERROR_JOB_TRANSIENT = "job_transient"
+LAST_ERROR_CLAIM_LOOP = "claim_loop"
+
+
+def _record_last_error(kind: str, message: Any) -> None:
+    """Remember the latest failure for the self-report (redacted, capped)."""
+    global _last_error
+    entry = {"message": _report_text(message), "at": _utc_iso(), "kind": kind}
+    with _last_error_lock:
+        _last_error = entry
+
+
+def _last_error_snapshot() -> dict[str, str] | None:
+    with _last_error_lock:
+        return dict(_last_error) if _last_error is not None else None
+
+
+_gpu_lock = threading.Lock()
+_gpu_cache: dict[str, Any] = {"at": None, "value": None}
+
+
+def _gpu_number(value: Any) -> float | None:
+    try:
+        out = float(value)
+    except (TypeError, ValueError):
+        return None
+    return out if math.isfinite(out) else None
+
+
+def _gpu_from_torch() -> dict[str, Any]:
+    """Name + device-wide VRAM from torch.cuda — looked up, never imported (tests
+    and CPU hosts have no torch), so it only answers once the model loaded it."""
+    torch = sys.modules.get("torch")
+    if torch is None or not torch.cuda.is_available():
+        return {}
+    dev = torch.cuda.current_device()
+    free, total = torch.cuda.mem_get_info(dev)
+    return {
+        "name": str(torch.cuda.get_device_name(dev)),
+        "vramUsedMb": round((total - free) / 2**20),
+        "vramTotalMb": round(total / 2**20),
+    }
+
+
+def _gpu_from_nvml() -> dict[str, Any] | None:
+    """Utilization (and name/VRAM) via pynvml when importable; None when not."""
+    try:
+        import pynvml  # type: ignore[import-not-found]  # optional
+    except Exception:  # noqa: BLE001 — not installed / broken: fall through
+        return None
+    pynvml.nvmlInit()
+    try:
+        handle = pynvml.nvmlDeviceGetHandleByIndex(0)
+        util = pynvml.nvmlDeviceGetUtilizationRates(handle)
+        mem = pynvml.nvmlDeviceGetMemoryInfo(handle)
+        name = pynvml.nvmlDeviceGetName(handle)
+    finally:
+        pynvml.nvmlShutdown()
+    if isinstance(name, bytes):
+        name = name.decode("utf-8", "replace")
+    return {
+        "name": str(name),
+        "vramUsedMb": round(mem.used / 2**20),
+        "vramTotalMb": round(mem.total / 2**20),
+        "utilPercent": _gpu_number(util.gpu),
+    }
+
+
+def _gpu_from_nvidia_smi() -> dict[str, Any] | None:
+    """The first GPU's line of nvidia-smi's CSV query; None when not on PATH."""
+    exe = shutil.which("nvidia-smi")
+    if exe is None:
+        return None
+    proc = subprocess.run(
+        [exe, "--query-gpu=utilization.gpu,memory.used,memory.total,name",
+         "--format=csv,noheader,nounits"],
+        check=True, capture_output=True, encoding="utf-8", errors="replace",
+        timeout=NVIDIA_SMI_TIMEOUT_SECONDS,
+    )
+    line = (proc.stdout or "").strip().splitlines()[0]
+    util, used, total, name = (part.strip() for part in line.split(",", 3))
+    return {
+        "name": name or None,
+        "vramUsedMb": _gpu_number(used),
+        "vramTotalMb": _gpu_number(total),
+        "utilPercent": _gpu_number(util),
+    }
+
+
+def _probe_gpu() -> dict[str, Any] | None:
+    """One GPU snapshot {name, vramUsedMb, vramTotalMb, utilPercent} (each may be
+    None), or None when nothing could be read. torch first (free: the model has
+    it loaded), then pynvml, else nvidia-smi for whatever is still missing —
+    utilization at least. Every source is best-effort."""
+    stats: dict[str, Any] = {"name": None, "vramUsedMb": None, "vramTotalMb": None,
+                             "utilPercent": None}
+    for source in (_gpu_from_torch, _gpu_from_nvml, _gpu_from_nvidia_smi):
+        if all(v is not None for v in stats.values()):
+            break
+        try:
+            found = source()
+        except Exception as exc:  # noqa: BLE001 — best-effort, next source
+            log.debug("GPU probe %s failed: %s", source.__name__, exc)
+            continue
+        if found is None:
+            continue
+        for key, value in found.items():
+            if stats.get(key) is None and value is not None:
+                stats[key] = value
+        if source is _gpu_from_nvml:
+            break  # pynvml answered: no need to spawn nvidia-smi
+    if all(v is None for v in stats.values()):
+        return None
+    if stats["name"] is not None:
+        stats["name"] = _report_text(stats["name"], 200)
+    return stats
+
+
+def _gpu_stats(now: float | None = None) -> dict[str, Any] | None:
+    """The GPU snapshot, probed at most every GPU_STATS_INTERVAL_SECONDS and
+    cached in between (a failure caches None the same way). Never raises."""
+    now = time.monotonic() if now is None else now
+    with _gpu_lock:
+        at = _gpu_cache["at"]
+        if at is None or now - at >= GPU_STATS_INTERVAL_SECONDS:
+            try:
+                value = _probe_gpu()
+            except Exception:  # noqa: BLE001 — never break the heartbeat
+                value = None
+            _gpu_cache["at"], _gpu_cache["value"] = now, value
+        value = _gpu_cache["value"]
+        return dict(value) if value is not None else None
+
+
+def _report_size(doc: Any) -> int:
+    return len(json.dumps(doc, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+               .encode("utf-8"))
+
+
+def _self_report() -> dict[str, Any]:
+    """The heartbeat's self-report (CONTRACT §1.12), redacted, capped and at most
+    REPORT_MAX_BYTES serialized: the newest log records that fit are kept."""
+    last_error = _last_error_snapshot()
+    if last_error is not None:
+        last_error = {k: _report_text(v) for k, v in last_error.items()}
+    logs = [dict(r, message=_report_text(r.get("message", "")),
+                 logger=_report_text(r.get("logger", ""), 200))
+            for r in _log_ring.snapshot()]
+    logs = logs[-REPORT_MAX_LOG_RECORDS:]
+    report: dict[str, Any] = {
+        "runner": _report_text(RUNNER_IDENTITY, 200),
+        "host": _report_text(socket.gethostname(), 255),
+        "pid": os.getpid(),
+        "startedAt": RUNNER_STARTED_AT,
+        "gpu": _gpu_stats(),
+        "lastError": last_error,
+        "logTail": [],
+    }
+    budget = REPORT_MAX_BYTES - _report_size(report)
+    kept: list[dict[str, str]] = []
+    for entry in reversed(logs):  # newest first: drop the oldest
+        cost = _report_size(entry) + 1  # + the separating comma
+        if cost > budget:
+            break
+        budget -= cost
+        kept.append(entry)
+    report["logTail"] = kept[::-1]
+    return report
+
+
 def _runner_heartbeat(conn: psycopg2.extensions.connection) -> None:
     """
     Stamp a liveness heartbeat on the singleton runner_control row EVERY poll
@@ -1924,11 +2233,17 @@ def _runner_heartbeat(conn: psycopg2.extensions.connection) -> None:
     gate + claim.
 
     HTTP API mode: POST /heartbeat (the server runs the same UPDATE), equally
-    best-effort.
+    best-effort, carrying the self-report (_self_report, CONTRACT §1.12) — a
+    report that cannot be built is left out, never the heartbeat.
     """
     if _is_api(conn):
+        body: dict[str, Any] = {"version": RUNNER_VERSION}
         try:
-            conn.request("POST", "/heartbeat", {"version": RUNNER_VERSION})
+            body.update(_self_report())
+        except Exception as exc:  # noqa: BLE001 — the report never blocks liveness
+            log.debug("self-report skipped (non-fatal): %s", exc)
+        try:
+            conn.request("POST", "/heartbeat", body)
         except Exception as exc:  # noqa: BLE001 — best-effort, like the SQL path
             log.debug("Runner liveness heartbeat failed (non-fatal): %s", exc)
         return
@@ -5360,6 +5675,8 @@ def main() -> None:
         BOOKS_PATH_ENCODING,
         RUNNER_KEEP_AWAKE,
     )
+    if API_MODE:
+        _install_log_ring()  # the self-report's log tail (CONTRACT §1.12)
     _log_transport()
     if _keep_awake.unsupported:
         log.warning(
@@ -5444,6 +5761,9 @@ def main() -> None:
                 _evaluate_keep_awake(conn, False, *gate_inputs[:3])
         except Exception as exc:
             log.error("%s error during claim: %s", "API" if API_MODE else "DB", exc)
+            _record_last_error(
+                LAST_ERROR_CLAIM_LOOP, f"{'API' if API_MODE else 'DB'} error during claim: {exc}"
+            )
             # Release rather than hold: with the DB unreachable no progress is
             # possible, and holding could keep the host awake indefinitely.
             # Harmless for a blip — releasing only lets the idle timer resume
@@ -5535,6 +5855,7 @@ def main() -> None:
             message = _failure_message(exc)
             if kind is None:
                 log.exception("Transcription failed for job %s (permanent)", job_id)
+                _record_last_error(LAST_ERROR_JOB_FAILED, f"job {job_id}: {message}")
                 _mark_failed(ref.live(), job_id, message)
                 _delete_checkpoint(job_id)
             else:
@@ -5542,6 +5863,10 @@ def main() -> None:
                 # checkpoint kept for the next claim to resume from.
                 log.warning("Job %s: transient %s failure, retries exhausted", job_id, kind,
                             exc_info=True)
+                _record_last_error(
+                    LAST_ERROR_JOB_TRANSIENT,
+                    f"job {job_id}: transient {kind} error (retries exhausted): {message}",
+                )
                 _release_job_transient(
                     ref.live(), job_id, f"transient {kind} error (retries exhausted): {message}"
                 )

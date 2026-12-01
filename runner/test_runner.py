@@ -17,6 +17,7 @@ import importlib.util
 import json
 import os
 import socket
+import subprocess
 import sys
 import tempfile
 import threading
@@ -5282,7 +5283,8 @@ class TransportConfigTests(unittest.TestCase):
 class ApiRequestTests(_APITestCase):
     def test_bearer_and_user_agent_are_sent(self) -> None:
         self.api.route("POST", "/heartbeat", (204, None))
-        runner._runner_heartbeat(self.conn)
+        with mock.patch.object(runner, "_gpu_stats", return_value=None):
+            runner._runner_heartbeat(self.conn)
         req = self.api.last()
         self.assertEqual(req["path"], "/api/v1/asr/heartbeat")
         self.assertEqual(req["headers"]["authorization"], f"Bearer {_TOKEN}")
@@ -5290,7 +5292,9 @@ class ApiRequestTests(_APITestCase):
             req["headers"]["user-agent"], f"earmark-asr-runner/{runner.RUNNER_VERSION}"
         )
         self.assertEqual(req["headers"]["content-type"], "application/json")
-        self.assertEqual(req["body"], {"version": runner.RUNNER_VERSION})
+        # The version, plus the self-report (SelfReportHeartbeatTests).
+        self.assertEqual(req["body"]["version"], runner.RUNNER_VERSION)
+        self.assertEqual(req["body"]["runner"], runner.RUNNER_IDENTITY)
 
     def test_trailing_slash_base_url_builds_clean_paths(self) -> None:
         self.assertTrue(self.api.url.endswith("/"))
@@ -6016,9 +6020,12 @@ class ApiMainLoopTests(unittest.TestCase):
             mock.patch.object(runner, "_backoff_delay", return_value=0.0),
             mock.patch.object(runner, "_retry_wait"),
             mock.patch.object(runner, "BUSY_FLAG_PATH", Path(flag.name) / "busy"),
+            mock.patch.object(runner, "_gpu_stats", return_value=None),
         ):
             p.start()
             self.addCleanup(p.stop)
+        self.addCleanup(runner.log.removeHandler, runner._log_ring)
+        self.addCleanup(_reset_self_report_state)
 
     def _paths(self, method: str | None = None) -> list[str]:
         return [r["path"] for r in self.api.requests if method in (None, r["method"])]
@@ -6031,6 +6038,7 @@ class ApiMainLoopTests(unittest.TestCase):
         provider = _ParkedLoopProvider()
         with mock.patch.object(runner, "_make_provider", return_value=provider), \
                 mock.patch.object(runner, "_claim_job", wraps=runner._claim_job) as claim, \
+                mock.patch.object(runner, "_install_log_ring", wraps=runner._install_log_ring) as ring, \
                 self.assertLogs(runner.log, "ERROR") as logs:
             runner.main()
         self.assertEqual(provider.unparked, 0, "an outage must never unpark the GPU")
@@ -6041,6 +6049,13 @@ class ApiMainLoopTests(unittest.TestCase):
         self.keep_awake.release.assert_called()
         self.assertEqual(self.waits, 1, "waited one poll, like a DB connect failure")
         self.assertIn("API error during claim", "\n".join(logs.output))
+        # The self-report: the ring is installed in API mode (assertLogs swapped
+        # the handlers meanwhile) and the outage is the last error.
+        ring.assert_called_once()
+        last = runner._last_error_snapshot()
+        assert last is not None
+        self.assertEqual(last["kind"], "claim_loop")
+        self.assertIn("HTTP 502", last["message"])
 
     def test_control_ok_still_gates_normally(self) -> None:
         # Control: the same loop with a healthy /control and arbiter yield parks.
@@ -6142,9 +6157,15 @@ class AsrWireContractGuardTests(_APITestCase):
 
         flag = tempfile.TemporaryDirectory()
         self.addCleanup(flag.cleanup)
+        self.addCleanup(_reset_self_report_state)
+        runner._record_last_error(runner.LAST_ERROR_JOB_FAILED, "boom")
+        runner._log_ring.emit(runner.log.makeRecord(
+            "asr-runner", runner.logging.WARNING, __file__, 1, "w", (), None))
+        gpu = {"name": "g", "vramUsedMb": 1, "vramTotalMb": 2, "utilPercent": 3}
         with mock.patch.object(runner._ApiConn, "_decode",
                                lambda s, *a: wrap(real_decode(s, *a))), \
                 mock.patch.object(runner, "BUSY_FLAG_PATH", Path(flag.name) / "busy"), \
+                mock.patch.object(runner, "_gpu_stats", return_value=gpu), \
                 self.assertLogs(runner.log, "DEBUG"):
             runner._api_info(self.conn)
             runner._read_gate_inputs(self.conn)
@@ -6170,7 +6191,415 @@ class AsrWireContractGuardTests(_APITestCase):
                 sent |= set(body)
                 if isinstance(body.get("metrics"), dict):
                     sent |= set(body["metrics"])
+                for nested in ("gpu", "lastError"):  # the heartbeat self-report
+                    if isinstance(body.get(nested), dict):
+                        sent |= set(body[nested])
+                for entry in body.get("logTail") or []:
+                    sent |= set(entry)
         self.assertGreater(len(sent), 30, "the complete body + metrics were exercised")
+        self.assertTrue({"runner", "gpu", "vramUsedMb", "lastError", "kind", "logTail", "logger"} <= sent,
+                        "the heartbeat self-report was exercised")
         self.assertTrue({"paused", "runLimit", "job", "filePath", "alreadyDone"} <= read)
         self.assertEqual(sent - self.server_keys, set(), "sent keys the server does not declare")
         self.assertEqual(read - self.server_keys, set(), "read keys the server does not declare")
+
+
+
+# ── Self-report on the HTTP heartbeat (CONTRACT §1.12) ─────────────────────────
+
+
+def _reset_self_report_state() -> None:
+    runner._last_error = None
+    runner._log_ring._records.clear()
+    runner._gpu_cache.update(at=None, value=None)
+
+
+class _SelfReportCase(unittest.TestCase):
+    def setUp(self) -> None:
+        _reset_self_report_state()
+        self.addCleanup(_reset_self_report_state)
+        p = mock.patch.object(runner, "EARMARK_RUNNER_TOKEN", _TOKEN)
+        p.start()
+        self.addCleanup(p.stop)
+
+
+class RedactTests(_SelfReportCase):
+    def test_each_secret_form_is_masked(self) -> None:
+        for raw, secret, kept in (
+            (f"POST failed with token {_TOKEN} attached", _TOKEN, "POST failed with token *** attached"),
+            ("Authorization: Bearer abc.def-123 rejected", "abc.def-123", "Authorization: Bearer *** rejected"),
+            ("connect postgres://earmark:hunter2@10.0.0.5:5432/earmark failed", "hunter2",
+             "connect postgres://earmark:***@10.0.0.5:5432/earmark failed"),
+            ("dsn host=pg user=earmark password=hunter2 dbname=x", "hunter2",
+             "dsn host=pg user=earmark password=*** dbname=x"),
+            ("retry with token=abc123&x=1", "abc123", "retry with token=***&x=1"),
+            ("env EARMARK_RUNNER_TOKEN=s3cr3t set", "s3cr3t", "env EARMARK_RUNNER_TOKEN=*** set"),
+            ('{"api_key": "zz-top", "n": 1}', "zz-top", '{"api_key": ***, "n": 1}'),
+            ("PGPASSWORD='p w' psql", "p w", "PGPASSWORD=*** psql"),
+        ):
+            with self.subTest(raw=raw):
+                out = runner._redact(raw)
+                self.assertNotIn(secret, out)
+                self.assertEqual(out, kept)
+
+    def test_ordinary_text_is_untouched(self) -> None:
+        for text in ("max_tokens=8192 used", "GET http://host:8080/api/v1/asr/control",
+                     "Job 1: transient io failure", "user@example.com wrote", "the tokens differ"):
+            self.assertEqual(runner._redact(text), text)
+
+    def test_cap_applies_after_redaction(self) -> None:
+        out = runner._report_text("x" * 995 + _TOKEN)
+        self.assertNotIn(_TOKEN[:5], out.replace("x", ""))
+        self.assertLessEqual(len(out), runner.REPORT_MAX_MESSAGE)
+        self.assertEqual(len(runner._report_text("y" * 5000)), runner.REPORT_MAX_MESSAGE)
+
+    def test_wider_secret_keys_and_basic_auth_are_masked(self) -> None:
+        cases = {
+            "AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI": "AWS_SECRET_ACCESS_KEY=***",
+            "GET https://h/x?key=AKIAEXAMPLE&v=1": "GET https://h/x?key=***&v=1",
+            "Authorization: Basic dXNlcjpwYXNz": "Authorization: Basic ***",
+            "Authorization: Digest abc123": "Authorization: Digest ***",
+            "url sig=deadbeef; cookie=sess1": "url sig=***; cookie=***",
+            "x-auth: hunter2 session=zz pass=p1": "x-auth: *** session=*** pass=***",
+        }
+        for raw, want in cases.items():
+            with self.subTest(raw=raw):
+                self.assertEqual(runner._redact(raw), want)
+        # Ordinary words that merely contain a key word are left alone.
+        self.assertEqual(runner._redact("tests passed: 3 keyed in"), "tests passed: 3 keyed in")
+
+    def test_escaped_quotes_do_not_end_a_quoted_secret(self) -> None:
+        # The value runs to its closing quote, not the first (escaped) one.
+        for raw, kept in (
+            ('{"api_key": "prefix\\"leaked-suffix"}', '{"api_key": ***}'),
+            ("{'password': 'ab\\'leaked-cd', 'n': 1}", "{'password': ***, 'n': 1}"),
+            ('{"token": "ends-in-backslash\\\\", "n": 1}', '{"token": ***, "n": 1}'),
+        ):
+            with self.subTest(raw=raw):
+                out = runner._redact(raw)
+                self.assertNotIn("leaked", out)
+                self.assertNotIn("backslash", out)
+                self.assertEqual(out, kept)
+
+    def test_unterminated_quoted_secret_is_masked_to_the_end(self) -> None:
+        self.assertEqual(runner._redact('auth failed: {"password": "hunter2 trailing'),
+                         'auth failed: {"password": ***')
+
+    def test_secrets_running_across_the_pre_cut_are_masked(self) -> None:
+        # The pre-cut (4 x limit) can remove a quoted secret's closing quote or
+        # a URL password's "@"; the secret's start is still inside what is kept.
+        limit = runner.REPORT_MAX_MESSAGE
+        pad = "x" * 10
+        secret = "S" * (5 * limit)
+        for raw in (
+            f'{pad} {{"password": "{secret}"}} tail',
+            f"{pad} {{'secret': '{secret}'}} tail",
+            f"{pad} connect postgres://earmark:{secret}@db:5432/x failed",
+            f"{pad} password={secret} tail",
+            f"{pad} Authorization: Bearer {secret} tail",
+        ):
+            with self.subTest(raw=raw[:40]):
+                out = runner._report_text(raw)
+                self.assertNotIn("SSS", out)
+                self.assertLessEqual(len(out), limit)
+                self.assertIn(runner._REDACTED, out)
+        # The runner token is replaced before the cut, wherever it falls.
+        out = runner._report_text("y" * (4 * limit - 3) + _TOKEN)
+        self.assertNotIn(_TOKEN[:3], out.replace("y", ""))
+        # An uncut message keeps an ordinary URL whole.
+        self.assertEqual(runner._report_text("GET http://host:8080/api"), "GET http://host:8080/api")
+
+    def test_lone_surrogates_are_replaced(self) -> None:
+        out = runner._report_text("open /media/bad\udcffname.m4b failed")
+        self.assertEqual(out, "open /media/bad?name.m4b failed")
+        out.encode("utf-8")  # does not raise
+
+    def test_huge_messages_stay_cheap(self) -> None:
+        # A long word or a long run of URLs must not make the scan quadratic:
+        # this runs on the logging path and on every heartbeat.
+        import time as _time
+
+        for blob in ("é" * 200_000, "ab://" * 40_000, "password" * 25_000):
+            started = _time.perf_counter()
+            out = runner._report_text(blob)
+            self.assertLess(_time.perf_counter() - started, 0.5, blob[:10])
+            self.assertLessEqual(len(out), runner.REPORT_MAX_MESSAGE)
+
+
+class LogRingTests(_SelfReportCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.ring = runner._LogRing(capacity=5)
+        self.logger = runner.logging.getLogger("asr-runner.test-ring")
+        self.logger.propagate = False
+        self.logger.setLevel(runner.logging.DEBUG)
+        self.logger.addHandler(self.ring)
+        self.addCleanup(self.logger.removeHandler, self.ring)
+
+    def test_only_warning_and_above_bounded_newest_kept(self) -> None:
+        self.logger.info("info is not kept")
+        for i in range(8):
+            self.logger.warning("warn %d", i)
+        self.logger.error("err")
+        snap = self.ring.snapshot()
+        self.assertEqual([r["message"] for r in snap], ["warn 4", "warn 5", "warn 6", "warn 7", "err"])
+        self.assertEqual(snap[-1]["level"], "ERROR")
+        self.assertEqual(snap[-1]["logger"], "asr-runner.test-ring")
+        datetime.fromisoformat(snap[-1]["at"])  # RFC 3339
+
+    def test_redacted_and_capped_before_it_enters_the_buffer(self) -> None:
+        self.logger.warning("dsn postgres://u:hunter2@h/db token %s %s", _TOKEN, "z" * 3000)
+        try:
+            raise RuntimeError("Bearer leaked-bearer")
+        except RuntimeError:
+            self.logger.exception("failed")
+        raw = list(self.ring._records)  # the buffer itself, not a snapshot
+        blob = json.dumps(raw)
+        for secret in ("hunter2", _TOKEN, "leaked-bearer"):
+            self.assertNotIn(secret, blob)
+        self.assertEqual(len(raw[0]["message"]), runner.REPORT_MAX_MESSAGE)
+        self.assertIn("RuntimeError: Bearer ***", raw[1]["message"])
+
+    def test_thread_safe_under_concurrent_logging(self) -> None:
+        ring = runner._LogRing(capacity=50)
+        logger = runner.logging.getLogger("asr-runner.test-ring-threads")
+        logger.propagate = False
+        logger.addHandler(ring)
+        self.addCleanup(logger.removeHandler, ring)
+        errors: list[BaseException] = []
+
+        def spam(n: int) -> None:
+            try:
+                for i in range(300):
+                    logger.warning("t%d %d", n, i)
+                    if i % 50 == 0:
+                        ring.snapshot()
+            except BaseException as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        threads = [threading.Thread(target=spam, args=(n,)) for n in range(6)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(errors, [])
+        self.assertEqual(len(ring.snapshot()), 50)
+
+    def test_a_broken_record_never_raises(self) -> None:
+        self.logger.warning("bad %d format", "not-a-number")  # getMessage raises
+        self.assertEqual(self.ring.snapshot()[-1]["message"], "bad %d format")
+
+
+class SelfReportHeartbeatTests(_SelfReportCase, _APITestCase):
+    def setUp(self) -> None:
+        _SelfReportCase.setUp(self)
+        _APITestCase.setUp(self)
+        self.api.route("POST", "/heartbeat", (204, None))
+        runner._install_log_ring()
+        self.addCleanup(runner.log.removeHandler, runner._log_ring)
+
+    def body(self) -> dict[str, Any]:
+        bodies = [r["body"] for r in self.api.requests if r["path"] == "/api/v1/asr/heartbeat"]
+        self.assertEqual(len(bodies), 1)
+        return bodies[0]
+
+    def test_body_shape(self) -> None:
+        gpu = {"name": "RTX 5090", "vramUsedMb": 5120, "vramTotalMb": 32607, "utilPercent": 87.0}
+        runner._record_last_error(runner.LAST_ERROR_JOB_TRANSIENT, "job j: transient io")
+        # No assertLogs here or below: it swaps the logger's handlers, ring included.
+        with mock.patch.object(runner, "_gpu_stats", return_value=gpu):
+            runner.log.warning("share slow")
+            runner._runner_heartbeat(self.conn)
+        b = self.body()
+        self.assertEqual(set(b), {"version", "runner", "host", "pid", "startedAt", "gpu",
+                                  "lastError", "logTail"})
+        self.assertEqual(b["version"], runner.RUNNER_VERSION)
+        self.assertEqual(b["runner"], runner.RUNNER_IDENTITY)
+        self.assertEqual(b["pid"], os.getpid())
+        self.assertEqual(b["host"], socket.gethostname())
+        self.assertEqual(b["startedAt"], runner.RUNNER_STARTED_AT)
+        self.assertEqual(b["gpu"], gpu)
+        self.assertEqual(set(b["lastError"]), {"message", "at", "kind"})
+        self.assertEqual(b["lastError"]["kind"], "job_transient")
+        self.assertEqual(b["logTail"][-1]["message"], "share slow")
+        self.assertEqual(set(b["logTail"][-1]), {"at", "level", "logger", "message"})
+
+    def test_gpu_failure_is_null(self) -> None:
+        with mock.patch.object(runner, "_probe_gpu", side_effect=RuntimeError("nvml gone")):
+            runner._runner_heartbeat(self.conn)
+        self.assertIsNone(self.body()["gpu"])
+        self.assertIsNone(self.body()["lastError"])
+
+    def test_report_failure_still_sends_liveness(self) -> None:
+        with mock.patch.object(runner, "_self_report", side_effect=RuntimeError("boom")), \
+                self.assertLogs(runner.log, "DEBUG"):
+            runner._runner_heartbeat(self.conn)
+        self.assertEqual(self.body(), {"version": runner.RUNNER_VERSION})
+
+    def test_caps_message_and_total_size(self) -> None:
+        with mock.patch.object(runner, "_gpu_stats", return_value=None):
+            for i in range(60):
+                runner.log.warning("%02d %s", i, "é" * 5000)
+            runner._record_last_error(runner.LAST_ERROR_CLAIM_LOOP, "q" * 9000)
+            runner._runner_heartbeat(self.conn)
+        raw = [r["raw"] for r in self.api.requests if r["path"] == "/api/v1/asr/heartbeat"][0]
+        b = json.loads(raw)
+        self.assertLessEqual(len(raw), runner.REPORT_MAX_BYTES + 200)  # + "version"
+        tail = b["logTail"]
+        self.assertTrue(0 < len(tail) <= runner.REPORT_MAX_LOG_RECORDS)
+        self.assertTrue(all(len(e["message"]) <= runner.REPORT_MAX_MESSAGE for e in tail))
+        self.assertEqual(tail[-1]["message"][:2], "59", "the newest records are kept")
+        self.assertLess(int(tail[0]["message"][:2]), 59)
+        self.assertEqual([int(e["message"][:2]) for e in tail],
+                         list(range(60 - len(tail), 60)), "oldest dropped first, order kept")
+        self.assertEqual(len(b["lastError"]["message"]), runner.REPORT_MAX_MESSAGE)
+        report = runner._self_report()
+        self.assertLessEqual(runner._report_size(report), runner.REPORT_MAX_BYTES)
+
+    def test_nothing_secret_leaves_the_process(self) -> None:
+        with mock.patch.object(runner, "_gpu_stats", return_value=None):
+            runner.log.warning("db postgres://earmark:hunter2@pg/earmark down; token=%s", _TOKEN)
+            runner.log.error("header Authorization: Bearer %s", "zzz-bearer")
+            runner._record_last_error(runner.LAST_ERROR_JOB_FAILED, f"password=pw123 {_TOKEN}")
+            runner._runner_heartbeat(self.conn)
+        req = self.api.last()
+        blob = req["raw"].decode("utf-8")
+        for secret in ("hunter2", _TOKEN, "zzz-bearer", "pw123"):
+            self.assertNotIn(secret, blob)
+        self.assertIn("earmark:***@pg", blob)
+        # …while the request itself still authenticates with the real token.
+        self.assertEqual(req["headers"]["authorization"], f"Bearer {_TOKEN}")
+
+    def test_a_lone_surrogate_does_not_drop_the_report(self) -> None:
+        # A non-UTF-8 file name decoded with surrogateescape reaches a log line;
+        # the report must still encode, gpu and the other records included.
+        gpu = {"name": "RTX 5090", "vramUsedMb": 1.0, "vramTotalMb": 2.0, "utilPercent": 3.0}
+        with mock.patch.object(runner, "_gpu_stats", return_value=gpu):
+            runner.log.warning("before")
+            runner.log.warning("cannot open %s", "/media/bad\udcffname.m4b")
+            runner._record_last_error(runner.LAST_ERROR_JOB_FAILED, "job j: \udcff")
+            runner.log.warning("after")
+            runner._runner_heartbeat(self.conn)
+        b = self.body()
+        self.assertEqual(b["gpu"], gpu)
+        self.assertEqual([e["message"] for e in b["logTail"]],
+                         ["before", "cannot open /media/bad?name.m4b", "after"])
+        self.assertEqual(b["lastError"]["message"], "job j: ?")
+
+    def test_a_lone_surrogate_in_identity_or_gpu_name_does_not_drop_the_report(self) -> None:
+        # RUNNER_IDENTITY and the GPU name come from the environment / driver;
+        # a lone surrogate there must not make the report unserializable.
+        with mock.patch.object(runner, "RUNNER_IDENTITY", "gpu-host\udcff"), \
+                mock.patch.object(runner, "_gpu_from_torch",
+                                  return_value={"name": "RTX\udcff", "vramUsedMb": 1.0,
+                                                "vramTotalMb": 2.0, "utilPercent": 3.0}), \
+                mock.patch.dict(runner._gpu_cache, {"at": None, "value": None}):
+            runner.log.warning("still here")
+            runner._runner_heartbeat(self.conn)
+        b = self.body()
+        self.assertEqual(b["runner"], "gpu-host?")
+        self.assertEqual(b["gpu"]["name"], "RTX?")
+        self.assertEqual(b["logTail"][-1]["message"], "still here")
+
+    def test_a_warning_during_the_heartbeat_does_not_recurse(self) -> None:
+        # A 401 makes _status_error log a WARNING (the auth hint) while the
+        # heartbeat request is in flight; the ring records it, nothing re-sends.
+        self.api.route("POST", "/heartbeat", (401, {"error": "unauthorized"}))
+        runner._api_hint_logged.clear()
+        with mock.patch.object(runner, "_gpu_stats", return_value=None):
+            runner._runner_heartbeat(self.conn)
+        self.assertEqual(len(self.api.requests), 1)
+        self.assertIn("HTTP 401", runner._log_ring.snapshot()[-1]["message"])
+
+
+class GpuProbeTests(_SelfReportCase):
+    def _torch(self, *, fail: bool = False) -> Any:
+        cuda = types.SimpleNamespace(
+            is_available=lambda: True,
+            current_device=lambda: 0,
+            get_device_name=lambda dev: "NVIDIA GeForce RTX 5090",
+            mem_get_info=(mock.Mock(side_effect=RuntimeError("cuda gone")) if fail
+                          else (lambda dev: (28 * 2**30, 32 * 2**30))),
+        )
+        return types.SimpleNamespace(cuda=cuda)
+
+    def _nvml(self) -> Any:
+        return types.SimpleNamespace(
+            nvmlInit=lambda: None, nvmlShutdown=lambda: None,
+            nvmlDeviceGetHandleByIndex=lambda i: "h",
+            nvmlDeviceGetUtilizationRates=lambda h: types.SimpleNamespace(gpu=87),
+            nvmlDeviceGetMemoryInfo=lambda h: types.SimpleNamespace(used=2**30, total=2**31),
+            nvmlDeviceGetName=lambda h: b"nvml-name",
+        )
+
+    def test_torch_plus_pynvml(self) -> None:
+        with mock.patch.dict(sys.modules, {"torch": self._torch(), "pynvml": self._nvml()}), \
+                mock.patch.object(runner.shutil, "which") as which:
+            stats = runner._probe_gpu()
+        self.assertEqual(stats, {"name": "NVIDIA GeForce RTX 5090", "vramUsedMb": 4096,
+                                 "vramTotalMb": 32768, "utilPercent": 87.0})
+        which.assert_not_called()  # pynvml answered: nvidia-smi is not spawned
+
+    def test_nvidia_smi_fallback(self) -> None:
+        done = subprocess.CompletedProcess([], 0, stdout="87, 5120, 32607, NVIDIA GeForce RTX 5090\n")
+        with mock.patch.dict(sys.modules, {"torch": None, "pynvml": None}), \
+                mock.patch.object(runner.shutil, "which", return_value="/usr/bin/nvidia-smi"), \
+                mock.patch.object(runner.subprocess, "run", return_value=done) as run:
+            stats = runner._probe_gpu()
+        self.assertEqual(stats, {"name": "NVIDIA GeForce RTX 5090", "vramUsedMb": 5120.0,
+                                 "vramTotalMb": 32607.0, "utilPercent": 87.0})
+        args, kwargs = run.call_args
+        self.assertIn("--query-gpu=utilization.gpu,memory.used,memory.total,name", args[0])
+        self.assertEqual(kwargs["timeout"], runner.NVIDIA_SMI_TIMEOUT_SECONDS)
+
+    def test_every_source_failing_is_none(self) -> None:
+        with mock.patch.dict(sys.modules, {"torch": self._torch(fail=True), "pynvml": None}), \
+                mock.patch.object(runner.shutil, "which", return_value="/usr/bin/nvidia-smi"), \
+                mock.patch.object(runner.subprocess, "run",
+                                  side_effect=subprocess.TimeoutExpired("nvidia-smi", 5)):
+            self.assertIsNone(runner._probe_gpu())
+        with mock.patch.dict(sys.modules, {"torch": None, "pynvml": None}), \
+                mock.patch.object(runner.shutil, "which", return_value=None):
+            self.assertIsNone(runner._probe_gpu())
+
+    def test_rate_limited_and_cached(self) -> None:
+        with mock.patch.object(runner, "_probe_gpu", return_value={"name": "g"}) as probe:
+            self.assertEqual(runner._gpu_stats(now=1000.0), {"name": "g"})
+            runner._gpu_stats(now=1030.0)
+            self.assertEqual(probe.call_count, 1, "cached within the interval")
+            runner._gpu_stats(now=1000.0 + runner.GPU_STATS_INTERVAL_SECONDS)
+            self.assertEqual(probe.call_count, 2)
+        with mock.patch.object(runner, "_probe_gpu", side_effect=RuntimeError("x")) as probe:
+            self.assertIsNone(runner._gpu_stats(now=5000.0))
+            self.assertIsNone(runner._gpu_stats(now=5001.0))
+            self.assertEqual(probe.call_count, 1, "a failure is cached too")
+
+
+class DBModeSendsNothingNewTests(_MainLoopHarness):
+    """DB mode is unchanged: the same heartbeat SQL, no self-report, no ring."""
+
+    control_row = (False, None)
+    job_row = None
+
+    def test_db_heartbeat_unchanged(self) -> None:
+        conn = FakeConn(control_row=None, job_row=None)
+        with mock.patch.object(runner, "_self_report") as report:
+            runner._runner_heartbeat(conn)
+        report.assert_not_called()
+        self.assertEqual(conn.executed[0][1], (runner.RUNNER_VERSION,))
+
+    def test_db_main_installs_no_ring(self) -> None:
+        def stop(_conn: Any) -> None:
+            runner._shutdown.set()
+            return None
+
+        with mock.patch.object(runner, "API_MODE", False), \
+                mock.patch.object(runner, "_make_provider", return_value=_LoopProvider()), \
+                mock.patch.object(runner, "_claim_job", side_effect=stop), \
+                mock.patch.object(runner, "_install_log_ring") as install, \
+                mock.patch.object(runner, "_self_report") as report, \
+                self.assertLogs(runner.log, "INFO"):
+            runner.main()
+        install.assert_not_called()
+        report.assert_not_called()
+        self.assertNotIn(runner._log_ring, runner.log.handlers)
