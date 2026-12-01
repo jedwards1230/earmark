@@ -2550,8 +2550,14 @@ enters the runner's log buffer and again before the report leaves the
 process: the literal `EARMARK_RUNNER_TOKEN` value, `Bearer <x>`, URL userinfo
 passwords (`scheme://user:pass@` → `scheme://user:***@`), and
 `key=value`/`key: value` pairs whose key ends in `password`, `passwd`, `pwd`,
-`secret`, `token` or `api_key`/`apikey` (case-insensitive) → `key=***`. The
-server does not redact. Log lines still carry operational detail (book paths,
+`secret`, `token` or `api_key`/`apikey` (case-insensitive) → `key=***`. A
+quoted value runs to its closing quote past backslash-escaped characters
+(`"ab\"cd"` is one value); one with no closing quote is masked to the end of
+the text. A huge message is cut to 4× the message cap before the patterns
+run, so the cut cannot expose part of a secret: the token is replaced in the
+whole text first, and URL userinfo whose `@` fell past the cut is masked to
+the end. Lone surrogates (a non-UTF-8 file name) become `?`, so a report
+always encodes. The server does not redact. Log lines still carry operational detail (book paths,
 host names), so the read endpoints are open like the other `/api/v1` reads —
 LAN-only ingress, no token (§2.12) — and the content is capped as above.
 

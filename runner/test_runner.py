@@ -6253,6 +6253,52 @@ class RedactTests(_SelfReportCase):
         self.assertLessEqual(len(out), runner.REPORT_MAX_MESSAGE)
         self.assertEqual(len(runner._report_text("y" * 5000)), runner.REPORT_MAX_MESSAGE)
 
+    def test_escaped_quotes_do_not_end_a_quoted_secret(self) -> None:
+        # The value runs to its closing quote, not the first (escaped) one.
+        for raw, kept in (
+            ('{"api_key": "prefix\\"leaked-suffix"}', '{"api_key": ***}'),
+            ("{'password': 'ab\\'leaked-cd', 'n': 1}", "{'password': ***, 'n': 1}"),
+            ('{"token": "ends-in-backslash\\\\", "n": 1}', '{"token": ***, "n": 1}'),
+        ):
+            with self.subTest(raw=raw):
+                out = runner._redact(raw)
+                self.assertNotIn("leaked", out)
+                self.assertNotIn("backslash", out)
+                self.assertEqual(out, kept)
+
+    def test_unterminated_quoted_secret_is_masked_to_the_end(self) -> None:
+        self.assertEqual(runner._redact('auth failed: {"password": "hunter2 trailing'),
+                         'auth failed: {"password": ***')
+
+    def test_secrets_running_across_the_pre_cut_are_masked(self) -> None:
+        # The pre-cut (4 x limit) can remove a quoted secret's closing quote or
+        # a URL password's "@"; the secret's start is still inside what is kept.
+        limit = runner.REPORT_MAX_MESSAGE
+        pad = "x" * 10
+        secret = "S" * (5 * limit)
+        for raw in (
+            f'{pad} {{"password": "{secret}"}} tail',
+            f"{pad} {{'secret': '{secret}'}} tail",
+            f"{pad} connect postgres://earmark:{secret}@db:5432/x failed",
+            f"{pad} password={secret} tail",
+            f"{pad} Authorization: Bearer {secret} tail",
+        ):
+            with self.subTest(raw=raw[:40]):
+                out = runner._report_text(raw)
+                self.assertNotIn("SSS", out)
+                self.assertLessEqual(len(out), limit)
+                self.assertIn(runner._REDACTED, out)
+        # The runner token is replaced before the cut, wherever it falls.
+        out = runner._report_text("y" * (4 * limit - 3) + _TOKEN)
+        self.assertNotIn(_TOKEN[:3], out.replace("y", ""))
+        # An uncut message keeps an ordinary URL whole.
+        self.assertEqual(runner._report_text("GET http://host:8080/api"), "GET http://host:8080/api")
+
+    def test_lone_surrogates_are_replaced(self) -> None:
+        out = runner._report_text("open /media/bad\udcffname.m4b failed")
+        self.assertEqual(out, "open /media/bad?name.m4b failed")
+        out.encode("utf-8")  # does not raise
+
     def test_huge_messages_stay_cheap(self) -> None:
         # A long word or a long run of URLs must not make the scan quadratic:
         # this runs on the logging path and on every heartbeat.
@@ -6408,6 +6454,22 @@ class SelfReportHeartbeatTests(_SelfReportCase, _APITestCase):
         self.assertIn("earmark:***@pg", blob)
         # …while the request itself still authenticates with the real token.
         self.assertEqual(req["headers"]["authorization"], f"Bearer {_TOKEN}")
+
+    def test_a_lone_surrogate_does_not_drop_the_report(self) -> None:
+        # A non-UTF-8 file name decoded with surrogateescape reaches a log line;
+        # the report must still encode, gpu and the other records included.
+        gpu = {"name": "RTX 5090", "vramUsedMb": 1.0, "vramTotalMb": 2.0, "utilPercent": 3.0}
+        with mock.patch.object(runner, "_gpu_stats", return_value=gpu):
+            runner.log.warning("before")
+            runner.log.warning("cannot open %s", "/media/bad\udcffname.m4b")
+            runner._record_last_error(runner.LAST_ERROR_JOB_FAILED, "job j: \udcff")
+            runner.log.warning("after")
+            runner._runner_heartbeat(self.conn)
+        b = self.body()
+        self.assertEqual(b["gpu"], gpu)
+        self.assertEqual([e["message"] for e in b["logTail"]],
+                         ["before", "cannot open /media/bad?name.m4b", "after"])
+        self.assertEqual(b["lastError"]["message"], "job j: ?")
 
     def test_a_warning_during_the_heartbeat_does_not_recurse(self) -> None:
         # A 401 makes _status_error log a WARNING (the auth hint) while the

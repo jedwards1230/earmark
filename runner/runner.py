@@ -1931,12 +1931,21 @@ _REDACT_BEARER_RE = re.compile(r"(?i)\b(bearer)\s+[^\s'\",;]+")
 # URL userinfo with a password: scheme://user:pass@ → scheme://user:***@ (DSNs too).
 # The scheme is bounded so a long run of letters cannot make the scan quadratic.
 _REDACT_USERINFO_RE = re.compile(r"(?i)\b([a-z][a-z0-9+.\-]{0,31}://[^/\s:@]*):[^@\s]*?@")
+# URL userinfo cut off before its "@": scheme://user:pa<end of text>. Applied
+# only to a message that _report_text pre-cut, where the "@" may have been cut.
+_REDACT_USERINFO_TAIL_RE = re.compile(r"(?i)\b([a-z][a-z0-9+.\-]{0,31}://[^/\s:@]*):[^@\s]*\Z")
 # key=value / key: value pairs whose key ENDS in a secret-ish word (password=…,
 # PGPASSWORD=…, token=…, EARMARK_RUNNER_TOKEN=…, "secret": "…", api_key=…). Only
-# the word is matched, not the key's prefix, which keeps the scan linear.
+# the word is matched, not the key's prefix, which keeps the scan linear. A
+# quoted value runs to its closing quote, skipping backslash-escaped characters
+# ("ab\"cd" is one value), or to the end of the text when it has none (a cut or
+# truncated message): an unterminated quoted secret is masked to the end. Each
+# alternative consumes greedily and cannot fail once the quote matched, so the
+# scan never backtracks.
 _REDACT_PAIR_RE = re.compile(
     r"""(?i)((?:password|passwd|pwd|secret|token|api[_\-]?key)["']?\s*[=:]\s*)"""
-    r"""("[^"]*"|'[^']*'|[^\s&;,"'}\]]+)"""
+    r"""("(?:[^"\\]|\\.?)*"?|'(?:[^'\\]|\\.?)*'?|[^\s&;,"'}\]]+)""",
+    re.DOTALL,
 )
 
 
@@ -1956,9 +1965,21 @@ def _redact(text: Any) -> str:
 def _report_text(text: Any, limit: int = REPORT_MAX_MESSAGE) -> str:
     """Redacted, then capped at `limit` characters (redact first: a cut could
     leave half a secret that no longer matches). The input is pre-cut to 4×
-    `limit` — far past anything kept, so a secret straddling the final cut is
-    still whole when redacted — to bound the work on a huge message."""
-    out = _redact(str(text)[: 4 * limit])
+    `limit` to bound the work on a huge message; the cut is made safe for
+    secrets that run across it: the runner token is replaced in the whole text
+    first (a linear str.replace), an unterminated quoted pair value is masked
+    to the end (_REDACT_PAIR_RE), and so is URL userinfo whose "@" was cut
+    (_REDACT_USERINFO_TAIL_RE). Lone surrogates (a non-UTF-8 file name decoded
+    with surrogateescape) become "?", so the report always encodes."""
+    out = str(text)
+    token = EARMARK_RUNNER_TOKEN
+    if token:
+        out = out.replace(token, _REDACTED)
+    cut = len(out) > 4 * limit
+    out = _redact(out[: 4 * limit])
+    if cut:
+        out = _REDACT_USERINFO_TAIL_RE.sub(r"\1:" + _REDACTED, out)
+    out = out.encode("utf-8", "replace").decode("utf-8")
     return out if len(out) <= limit else out[: limit - 1] + "…"
 
 
