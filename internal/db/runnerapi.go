@@ -14,7 +14,9 @@ package db
 // ArbiterResume.
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"path"
@@ -40,7 +42,110 @@ const RunnerMaxErrorLen = 2000
 // not turn a fail into a 422 that leaves the job claimed — then truncated to
 // RunnerMaxErrorLen characters.
 func runnerErrorText(s string) string {
-	return truncateRunes(strings.ReplaceAll(s, "\x00", ""), RunnerMaxErrorLen)
+	return truncateRunes(dropNUL(s), RunnerMaxErrorLen)
+}
+
+// dropNUL removes every U+0000 from s. Postgres text cannot store one
+// (SQLSTATE 22021).
+func dropNUL(s string) string {
+	if !strings.Contains(s, "\x00") {
+		return s
+	}
+	return strings.ReplaceAll(s, "\x00", "")
+}
+
+// dropNULPtr is dropNUL for a nullable column; nil stays nil.
+func dropNULPtr(s *string) *string {
+	if s == nil || !strings.Contains(*s, "\x00") {
+		return s
+	}
+	t := dropNUL(*s)
+	return &t
+}
+
+// jsonNULEscape is how a U+0000 appears inside a JSON string: JSON has no
+// other spelling for it (a raw control character is invalid JSON).
+var jsonNULEscape = []byte(`\u0000`)
+
+// dropJSONNUL removes U+0000 from every string — values and object keys — of
+// the JSON document b. Postgres jsonb cannot store one (SQLSTATE 22P05). The
+// common case, no `\u0000` anywhere in b, returns b itself: no decode, no copy.
+// Otherwise b is decoded with UseNumber, walked and re-marshalled, so numbers
+// keep their exact text; jsonb normalises key order and whitespace anyway. A
+// document that does not decode is returned unchanged for Postgres to judge.
+func dropJSONNUL(b []byte) []byte {
+	if !bytes.Contains(b, jsonNULEscape) {
+		return b
+	}
+	dec := json.NewDecoder(bytes.NewReader(b))
+	dec.UseNumber()
+	var v any
+	if err := dec.Decode(&v); err != nil {
+		return b
+	}
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(dropNULValue(v)); err != nil {
+		return b
+	}
+	return bytes.TrimSuffix(buf.Bytes(), []byte("\n"))
+}
+
+// dropNULValue is dropJSONNUL's walk over a decoded document, in place for
+// arrays. Two keys that differ only by NULs collapse to one (the last wins, as
+// a duplicate key does in jsonb).
+func dropNULValue(v any) any {
+	switch t := v.(type) {
+	case string:
+		return dropNUL(t)
+	case []any:
+		for i, e := range t {
+			t[i] = dropNULValue(e)
+		}
+		return t
+	case map[string]any:
+		out := make(map[string]any, len(t))
+		for k, e := range t {
+			out[dropNUL(k)] = dropNULValue(e)
+		}
+		return out
+	default: // json.Number, bool, nil
+		return v
+	}
+}
+
+// withoutNUL is r with U+0000 dropped from every text and JSON field
+// (CONTRACT §2.12.3 "complete"): Postgres text and jsonb cannot store one, and
+// a deterministic rejection would cost the whole transcript. The runner
+// identity is left as sent — it is a key, not content. r's metrics are copied,
+// never modified.
+func (r TranscriptResult) withoutNUL() TranscriptResult {
+	r.Language = dropNUL(r.Language)
+	r.RawText = dropNUL(r.RawText)
+	r.ModelName = dropNUL(r.ModelName)
+	r.Segments = dropJSONNUL(r.Segments)
+	r.EmbeddedASIN = dropNULPtr(r.EmbeddedASIN)
+	r.ASRModelSHA256 = dropNULPtr(r.ASRModelSHA256)
+	r.ASRRunnerVersion = dropNULPtr(r.ASRRunnerVersion)
+	r.ASRParams = dropJSONNUL(r.ASRParams)
+	if r.Metrics != nil {
+		m := *r.Metrics
+		m.AudioCodec = dropNULPtr(m.AudioCodec)
+		m.AudioFormat = dropNULPtr(m.AudioFormat)
+		m.TranscribeStartedAt = dropNULPtr(m.TranscribeStartedAt)
+		m.TranscribeFinishedAt = dropNULPtr(m.TranscribeFinishedAt)
+		m.ASRModel = dropNULPtr(m.ASRModel)
+		m.ComputeType = dropNULPtr(m.ComputeType)
+		m.RunnerHost = dropNULPtr(m.RunnerHost)
+		m.ASRFamily = dropNULPtr(m.ASRFamily)
+		m.ASRRuntime = dropNULPtr(m.ASRRuntime)
+		m.CapsApplied = dropJSONNUL(m.CapsApplied)
+		m.CapsRequested = dropJSONNUL(m.CapsRequested)
+		m.CapsSkippedReason = dropJSONNUL(m.CapsSkippedReason)
+		r.Metrics = &m
+	}
+	return r
 }
 
 // Claim outcomes (ClaimResult.Reason).
@@ -204,7 +309,14 @@ type ClaimedJob struct {
 type ClaimResult struct {
 	Job    *ClaimedJob
 	Reason string
+	// Resumed: Job is the caller's own orphaned claim handed back (see
+	// ClaimJob), not a newly claimed pending job.
+	Resumed bool
 }
+
+// ClaimOrphanFailedError is the error a job gets when its own runner asks for
+// work again while still holding it on its last attempt (ClaimJob).
+const ClaimOrphanFailedError = "max attempts reached (claim re-requested by its own runner)"
 
 // claimSQL is runner.py _CLAIM_SQL (CONTRACT §1.3): the oldest pending job
 // under the attempt cap, SKIP LOCKED so concurrent claimers never block.
@@ -225,11 +337,25 @@ const claimSQL = `
 	)
 	RETURNING id::text, file_path, checksum`
 
-// ClaimJob is the gated claim (_claim_job, CONTRACT §1.4 "Gate"), in one
-// transaction: lock the control row, decline when paused or the bounded run is
-// spent, else claim one job and — only when a row was claimed and the run is
-// bounded — decrement run_limit. A missing control row is not paused and
-// unlimited. The book's bias terms are read after the commit, best-effort.
+// ClaimJob is the gated claim (_claim_job, CONTRACT §1.3 "Claim recovery",
+// §1.4 "Gate"), in one transaction:
+//
+//  1. lock the control row; paused → ClaimPaused (nothing else happens);
+//  2. recover the caller's own orphan: a job still 'claimed' by this runner.
+//     A runner works one job at a time and only claims between jobs, so such a
+//     row is a claim whose response was lost (or whose process restarted under
+//     the same RUNNER_IDENTITY). Under the attempt cap it is handed back —
+//     attempts + 1, claimed_at and updated_at stamped, Resumed — without
+//     spending run_limit again (that was spent when it was first claimed), so a
+//     lost claim response costs one attempt, not the job's budget and a stale
+//     sweep. On its last attempt it is marked failed instead and the claim
+//     continues;
+//  3. the bounded run is spent → ClaimRunLimit;
+//  4. claim one pending job and — only when a row was claimed and the run is
+//     bounded — decrement run_limit.
+//
+// A missing control row is not paused and unlimited. The book's bias terms are
+// read after the commit, best-effort.
 func (db *DB) ClaimJob(ctx context.Context, runner string) (ClaimResult, error) {
 	tx, err := db.pool.Begin(ctx)
 	if err != nil {
@@ -246,12 +372,28 @@ func (db *DB) ClaimJob(ctx context.Context, runner string) (ClaimResult, error) 
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return ClaimResult{}, fmt.Errorf("claim: read gate: %w", err)
 	}
-	if paused || (runLimit != nil && *runLimit <= 0) {
+	if paused {
 		if err := tx.Commit(ctx); err != nil { // releases the row lock
 			return ClaimResult{}, fmt.Errorf("claim: commit gate: %w", err)
 		}
-		if paused {
-			return ClaimResult{Reason: ClaimPaused}, nil
+		return ClaimResult{Reason: ClaimPaused}, nil
+	}
+
+	resumed, err := db.recoverOwnClaim(ctx, tx, runner)
+	if err != nil {
+		return ClaimResult{}, err
+	}
+	if resumed != nil {
+		if err := tx.Commit(ctx); err != nil {
+			return ClaimResult{}, fmt.Errorf("claim: commit resume: %w", err)
+		}
+		resumed.BiasTerms = db.bookBiasTerms(ctx, resumed.FilePath)
+		return ClaimResult{Job: resumed, Reason: ClaimClaimed, Resumed: true}, nil
+	}
+
+	if runLimit != nil && *runLimit <= 0 {
+		if err := tx.Commit(ctx); err != nil { // keeps an orphan's failure; releases the lock
+			return ClaimResult{}, fmt.Errorf("claim: commit gate: %w", err)
 		}
 		return ClaimResult{Reason: ClaimRunLimit}, nil
 	}
@@ -276,6 +418,50 @@ func (db *DB) ClaimJob(ctx context.Context, runner string) (ClaimResult, error) 
 	}
 	job.BiasTerms = db.bookBiasTerms(ctx, job.FilePath)
 	return ClaimResult{Job: &job, Reason: ClaimClaimed}, nil
+}
+
+// recoverOwnClaim is ClaimJob's step 2, inside its transaction: the oldest job
+// still 'claimed' by runner, locked. Under RunnerMaxAttempts it is resumed and
+// returned; at the cap it is marked failed (ClaimOrphanFailedError) and nil is
+// returned, as when there is no such job. The lock waits rather than skips: a
+// complete for that very job still in flight commits first, and the row then
+// no longer matches.
+func (db *DB) recoverOwnClaim(ctx context.Context, tx pgx.Tx, runner string) (*ClaimedJob, error) {
+	var (
+		job      ClaimedJob
+		attempts int
+	)
+	err := tx.QueryRow(ctx, `
+		SELECT id::text, file_path, checksum, attempts
+		  FROM transcription_jobs
+		 WHERE status = 'claimed' AND claimed_by = $1
+		 ORDER BY claimed_at ASC NULLS FIRST, id
+		 LIMIT 1
+		 FOR UPDATE`, runner).Scan(&job.ID, &job.FilePath, &job.Checksum, &attempts)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("claim: find own claim: %w", err)
+	}
+	if attempts < RunnerMaxAttempts {
+		if _, err := tx.Exec(ctx, `
+			UPDATE transcription_jobs
+			   SET attempts = attempts + 1, claimed_at = now(), updated_at = now()
+			 WHERE id = $1`, job.ID); err != nil {
+			return nil, fmt.Errorf("claim: resume own claim: %w", err)
+		}
+		return &job, nil
+	}
+	if _, err := tx.Exec(ctx, `
+		UPDATE transcription_jobs
+		   SET status = 'failed', error = $2, updated_at = now()
+		 WHERE id = $1`, job.ID, ClaimOrphanFailedError); err != nil {
+		return nil, fmt.Errorf("claim: fail own claim: %w", err)
+	}
+	db.log.Warn("runner re-requested work while holding its last attempt; job failed",
+		"job_id", job.ID, "runner", runner, "attempts", attempts)
+	return nil, nil
 }
 
 // bookBiasTerms is _fetch_bias_terms' read: book_metadata.bias_terms keyed by
@@ -424,7 +610,9 @@ func upsertRunnerMetrics(ctx context.Context, ex execer, jobID string, m *Runner
 }
 
 // CompleteJob is _mark_done + _write_run_metrics in ONE transaction (CONTRACT
-// §1.3 "Mark done", §1.5):
+// §1.3 "Mark done", §1.5). U+0000 is first dropped from every text and JSON
+// field (withoutNUL): Postgres cannot store it, and rejecting the request would
+// lose a finished transcript to a byte the search index never needed.
 //
 //  1. lock the job row, guarded on the caller's claim;
 //  2. INSERT the transcript (ON CONFLICT (job_id) DO NOTHING);
@@ -445,6 +633,7 @@ func upsertRunnerMetrics(ctx context.Context, ex execer, jobID string, m *Runner
 // (updated_at, completed_at), and the lock just makes the claim check and the
 // writes atomic against the stale sweep.
 func (db *DB) CompleteJob(ctx context.Context, jobID string, r TranscriptResult) (CompleteResult, error) {
+	r = r.withoutNUL()
 	tx, err := db.pool.Begin(ctx)
 	if err != nil {
 		return CompleteResult{}, fmt.Errorf("complete: begin: %w", err)

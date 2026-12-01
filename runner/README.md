@@ -62,19 +62,30 @@ startup and logged once (the URL, never the token or the DSN):
 | one set | | Startup error, also reported by `--self-check`. |
 
 - `EARMARK_API_URL` — the earmark base URL, e.g. `https://earmark.example`
-  (http/https only; a trailing `/` is fine; `user:pass@` in it is a startup
-  error). Redirects are never followed and environment proxies are ignored, so
-  the token goes only to this host: point it at the final `https://` URL. A
-  plain `http://` URL works but logs a warning (the token travels in clear).
+  (a trailing `/` is fine). It must be **`https://`**: the token is on every
+  request, so a plain `http://` URL is a startup (and `--self-check`) error
+  unless `EARMARK_API_ALLOW_HTTP=1` is set — for a trusted local test setup
+  only; the runner then logs a warning that the token travels in clear. Also
+  startup errors: `user:pass@`, a query (`?…`) or a fragment (`#…`) in the URL
+  (the route is appended to it, so either would swallow the route and every
+  call would 404 forever). None of these errors echo the value. Redirects are
+  never followed and environment proxies are ignored, so the token goes only
+  to this host: point it at the final `https://` URL.
 - `EARMARK_RUNNER_TOKEN` — sent as `Authorization: Bearer …`; it must equal the
   server's `RUNNER_API_TOKEN` (not `CONTROL_API_TOKEN` — the two are separate).
+  Printable ASCII without spaces only: a token with inner whitespace, a control
+  character or a non-ASCII character is a startup error that never shows it.
   A `401` or `503` logs a hint naming both variables (`503` also covers a server
   with no runner token configured).
 
 HTTP mode keeps the runner's behaviour: the claim gate (`paused`, `run_limit`)
 runs server-side in one transaction, the transcript, its provenance and the
 `run_metrics` fields go in one `complete` request (so the separate metrics write
-is a no-op), and a lost claim is still a `409` → the job is left alone. Errors
+is a no-op), and a lost claim is still a `409` → the job is left alone. A lost
+*claim response* costs nothing but an attempt: the server hands a job still
+claimed by this `RUNNER_IDENTITY` back on the next poll (`resumed`, logged as
+"resumed claim"; run budget not spent again — CONTRACT §1.3 "Claim recovery"),
+and the job resumes from its checkpoint. Errors
 are classified by status code only: `400`, `413`, `422` (a bad request) are
 permanent; every other status (a `3xx` — redirects are never followed — and
 `401`/`403`/`404` included) and every transport failure is `TRANSIENT_DB` —

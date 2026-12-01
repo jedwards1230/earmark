@@ -5056,6 +5056,53 @@ class TransportConfigTests(unittest.TestCase):
             with self.subTest(url=bad), self.assertRaisesRegex(ValueError, "EARMARK_API_URL"):
                 runner._transport_config({"EARMARK_API_URL": bad, "EARMARK_RUNNER_TOKEN": "t"})
 
+    def test_query_or_fragment_is_rejected_and_never_echoed(self) -> None:
+        # base + "/api/v1/asr/claim" would land in the query or fragment: every
+        # call a 404/405 (transient) forever, the runner silently never claims.
+        for bad in ("https://e.example/?k=s3cret-q", "https://e.example?s3cret-q",
+                    "https://e.example/#s3cret-q", "https://e.example/p?", "https://e.example#",
+                    "http://e.example/?s3cret-q"):
+            with self.subTest(url=bad), self.assertRaises(ValueError) as cm:
+                runner._transport_config({"EARMARK_API_URL": bad, "EARMARK_RUNNER_TOKEN": "t",
+                                          "EARMARK_API_ALLOW_HTTP": "1"})
+            self.assertIn("query", str(cm.exception))
+            self.assertNotIn("s3cret-q", str(cm.exception))
+            self.assertNotIn("e.example/", str(cm.exception))
+
+    def test_plain_http_needs_the_explicit_opt_in(self) -> None:
+        env = {"EARMARK_API_URL": "http://e.example:8081/", "EARMARK_RUNNER_TOKEN": "t"}
+        for allow in (None, "", "0", "true", "yes", "2"):
+            with self.subTest(allow=allow), self.assertRaises(ValueError) as cm:
+                extra = {} if allow is None else {"EARMARK_API_ALLOW_HTTP": allow}
+                runner._transport_config({**env, **extra})
+            self.assertIn("EARMARK_API_ALLOW_HTTP=1", str(cm.exception))
+            self.assertNotIn("e.example", str(cm.exception))
+        self.assertEqual(
+            runner._transport_config({**env, "EARMARK_API_ALLOW_HTTP": " 1 "}),
+            ("http://e.example:8081", "t"),
+        )
+        # https never needs it.
+        self.assertEqual(
+            runner._transport_config({"EARMARK_API_URL": "https://e.example", "EARMARK_RUNNER_TOKEN": "t"}),
+            ("https://e.example", "t"),
+        )
+
+    def test_unsendable_token_is_rejected_and_never_echoed(self) -> None:
+        for bad in ("s3cret tok", "s3cret\ttok", "s3cret\r\nX-Evil: 1", "s3cret\x00tok",
+                    "s3cret\x7ftok", "s3cret-tök", "s3cret\u2028tok"):
+            with self.subTest(token=bad), self.assertRaises(ValueError) as cm:
+                runner._transport_config({"EARMARK_API_URL": "https://e.example",
+                                          "EARMARK_RUNNER_TOKEN": bad})
+            self.assertIn("EARMARK_RUNNER_TOKEN", str(cm.exception))
+            self.assertNotIn("s3cret", str(cm.exception))
+        # Surrounding whitespace is trimmed, every printable ASCII character kept.
+        printable = "".join(chr(c) for c in range(0x21, 0x7F))
+        self.assertEqual(
+            runner._transport_config({"EARMARK_API_URL": "https://e.example",
+                                      "EARMARK_RUNNER_TOKEN": f" {printable}\n"}),
+            ("https://e.example", printable),
+        )
+
     def test_module_imported_in_db_mode(self) -> None:
         self.assertFalse(runner.API_MODE)
         self.assertEqual(runner.DATABASE_URL, os.environ["DATABASE_URL"])
@@ -5104,6 +5151,16 @@ class TransportConfigTests(unittest.TestCase):
         self.assertNotEqual(neither.returncode, 0)
         self.assertIn("DATABASE_URL", neither.stderr)
         self.assertEqual(self_check(DATABASE_URL="postgres://t@h/t").returncode, 0)
+        # http:// fails startup without the opt-in, never echoing the URL.
+        plain = self_check(EARMARK_API_URL="http://e.example/s3cret-path", EARMARK_RUNNER_TOKEN="t")
+        self.assertNotEqual(plain.returncode, 0)
+        self.assertIn("EARMARK_API_ALLOW_HTTP", plain.stderr)
+        self.assertNotIn("s3cret-path", plain.stderr)
+        self.assertEqual(self_check(EARMARK_API_URL="http://e.example", EARMARK_RUNNER_TOKEN="t",
+                                    EARMARK_API_ALLOW_HTTP="1").returncode, 0)
+        bad_token = self_check(EARMARK_API_URL="https://e.example", EARMARK_RUNNER_TOKEN="s3cret tok")
+        self.assertNotEqual(bad_token.returncode, 0)
+        self.assertNotIn("s3cret", bad_token.stderr)
 
 
 class ApiRequestTests(_APITestCase):
@@ -5290,7 +5347,6 @@ class ApiControlTests(_APITestCase):
                 self.api.route("GET", "/control", (status, {"error": "x"}))
                 self.assertEqual(runner._read_gate_inputs(self.conn), (False, None, "idle", False))
                 self.assertIsNone(runner._read_control_row(self.conn))
-                self.assertEqual(runner._read_phase(self.conn), "idle")
                 self.assertFalse(runner._read_arbiter_yield(self.conn))
                 self.assertEqual(runner._read_update_request(self.conn), (None, None))
                 # pending work re-raises, so keep-awake treats it as a failure.
@@ -5322,6 +5378,150 @@ class ApiControlTests(_APITestCase):
         runner._evaluate_keep_awake(self.conn, False, False, None, "idle", keep_awake=ka)
         ka.release.assert_called_once()
         ka.update.assert_not_called()
+
+
+class ApiSelfUpdateTests(_APITestCase):
+    """HTTP API mode: _maybe_self_update takes desired version, state AND phase
+    from ONE control document, and never treats a failed read — or a document
+    without a phase — as 'idle' (that would re-exec and load the model onto a
+    GPU the eval judge owns)."""
+
+    REQUESTED: ClassVar[dict[str, Any]] = {
+        "paused": False, "runLimit": None, "phase": "idle", "arbiterYield": False,
+        "pendingWork": False, "desiredRunnerVersion": "v2.0.0", "runnerUpdateState": "requested",
+    }
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.performed: list[str] = []
+        for name, value in (
+            ("RUNNER_SELF_UPDATE_ENABLED", True),
+            ("RUNNER_VERSION", "v1.0.0"),
+            ("_perform_self_update", self.performed.append),
+            ("_reexec", mock.Mock(side_effect=_ReexecCalled())),
+        ):
+            patcher = mock.patch.object(runner, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.api.route("PUT", "/update-state", (204, None))
+
+    def _controls(self) -> int:
+        return sum(1 for r in self.api.requests if r["path"] == "/api/v1/asr/control")
+
+    def _no_update(self) -> None:
+        self.assertEqual(self.performed, [])
+        runner._reexec.assert_not_called()
+        self.assertFalse([r for r in self.api.requests if r["path"].endswith("/update-state")])
+
+    def test_failed_control_read_never_updates(self) -> None:
+        for status, body in ((502, b"<html>"), (500, {"error": "x"}), (401, {"error": "x"}),
+                             (200, ["not", "an object"])):
+            with self.subTest(status=status):
+                self.api.requests.clear()
+                self.api.route("GET", "/control", (status, body))
+                self.assertFalse(runner._maybe_self_update(self.conn))
+                self._no_update()
+
+    def test_phase_comes_from_the_same_read(self) -> None:
+        # The review's case: a good first read, then a failing one. With a single
+        # read the analyze phase in that first document is what counts.
+        self.api.route("GET", "/control", (200, {**self.REQUESTED, "phase": "analyze"}),
+                       (502, b"<html>"))
+        self.assertFalse(runner._maybe_self_update(self.conn))
+        self._no_update()
+        self.assertEqual(self._controls(), 1)
+
+    def test_document_without_a_phase_defers(self) -> None:
+        for phase in (None, "", 7):
+            with self.subTest(phase=phase):
+                self.api.requests.clear()
+                doc = {k: v for k, v in self.REQUESTED.items() if k != "phase"}
+                if phase is not None:
+                    doc["phase"] = phase
+                self.api.route("GET", "/control", (200, doc))
+                self.assertFalse(runner._maybe_self_update(self.conn))
+                self._no_update()
+
+    def test_idle_phase_updates_after_one_read(self) -> None:
+        self.api.route("GET", "/control", (200, self.REQUESTED), (502, b"<html>"))
+        with self.assertRaises(_ReexecCalled):
+            runner._maybe_self_update(self.conn)
+        self.assertEqual(self.performed, ["v2.0.0"])
+        self.assertEqual(self._controls(), 1)
+        states = [r["body"]["state"] for r in self.api.requests if r["path"].endswith("/update-state")]
+        self.assertEqual(states, ["updating"])
+
+    def test_finalizes_success_without_needing_a_phase(self) -> None:
+        doc = {k: v for k, v in self.REQUESTED.items() if k != "phase"}
+        self.api.route("GET", "/control", (200, {**doc, "desiredRunnerVersion": "v1.0.0",
+                                                 "runnerUpdateState": "updating"}))
+        self.assertFalse(runner._maybe_self_update(self.conn))
+        self.assertEqual(self.performed, [])
+        states = [r["body"]["state"] for r in self.api.requests if r["path"].endswith("/update-state")]
+        self.assertEqual(states, ["success"])
+
+
+class ApiMalformedTokenTests(_APITestCase):
+    """A token http.client cannot put in a header (CR/LF, non-latin-1) makes it
+    raise a ValueError QUOTING the value. The request must turn that into a
+    transient _ApiError naming only the exception type, with no exception chain,
+    so neither the message, a traceback nor a log line ever carries the token."""
+
+    SECRET = "s3cret-token-value"
+
+    def _formatted_logs(self, fn: Any) -> str:
+        import logging
+
+        records: list[str] = []
+        fmt = logging.Formatter("%(levelname)s %(message)s")
+
+        class _H(logging.Handler):
+            def emit(self, record: logging.LogRecord) -> None:
+                records.append(fmt.format(record))
+
+        h = _H(level=logging.DEBUG)
+        logger = logging.getLogger("asr-runner")
+        old = logger.level
+        logger.addHandler(h)
+        logger.setLevel(logging.DEBUG)
+        try:
+            fn()
+        finally:
+            logger.removeHandler(h)
+            logger.setLevel(old)
+        return "\n".join(records)
+
+    def test_unsendable_token_is_a_transient_error_without_the_value(self) -> None:
+        import traceback
+
+        self.api.route("POST", "/heartbeat", (204, None))
+        for token in (f"{self.SECRET}\r\nX-Evil: 1", f"{self.SECRET}\n", f"{self.SECRET}-ő"):
+            with self.subTest(token=token):
+                conn = runner._ApiConn(self.api.url, token, "r")
+                with self.assertRaises(runner._ApiError) as cm:
+                    conn.request("POST", "/heartbeat", {"version": "v"})
+                exc = cm.exception
+                self.assertTrue(exc.transient)
+                self.assertEqual(runner._classify_failure(exc), runner.TRANSIENT_DB)
+                self.assertIsNone(exc.__cause__)
+                self.assertIsNone(exc.__context__)
+                text = "".join(traceback.format_exception(exc))
+                self.assertNotIn(self.SECRET, text)
+                self.assertRegex(str(exc), r"\((ValueError|UnicodeEncodeError)\)")
+
+                # Nor in any log line: the best-effort heartbeat (logs the error)
+                # and a caller logging it with its traceback.
+                def run() -> None:
+                    runner._runner_heartbeat(conn)
+                    try:
+                        conn.request("POST", "/heartbeat", {"version": "v"})
+                    except runner._ApiError:
+                        runner.log.exception("job write failed")
+
+                logged = self._formatted_logs(run)
+                self.assertIn("refused by the HTTP client", logged)
+                self.assertNotIn(self.SECRET, logged)
+        self.assertEqual(self.api.requests, [], "nothing may reach the server")
 
 
 class ApiClaimTests(_APITestCase):
@@ -5356,6 +5556,22 @@ class ApiClaimTests(_APITestCase):
                 self.api.route("POST", "/claim", (200, {"job": job, "reason": "claimed"}))
                 runner._claim_job(self.conn)
                 self.assertIsNone(runner._fetch_bias_terms(self.conn, "/books/A/b.m4b"))
+
+    def test_resumed_claim_is_logged_and_run_like_any_claim(self) -> None:
+        job = {"id": "55555555-5555-5555-5555-555555555555", "filePath": "/books/A/c.m4b",
+               "checksum": "c", "biasTerms": None}
+        self.api.route("POST", "/claim", (200, {"job": job, "reason": "claimed", "resumed": True}))
+        with self.assertLogs("asr-runner", level="INFO") as cm:
+            got = runner._claim_job(self.conn)
+        self.assertEqual(got, {"id": job["id"], "file_path": "/books/A/c.m4b", "checksum": "c"})
+        self.assertTrue(any("resumed claim" in m and job["id"] in m for m in cm.output), cm.output)
+        # A new claim (or an older server without the field) logs nothing of the sort.
+        for doc in ({"job": job, "reason": "claimed", "resumed": False}, {"job": job, "reason": "claimed"}):
+            with self.subTest(doc=doc):
+                self.api.route("POST", "/claim", (200, doc))
+                with mock.patch.object(runner.log, "info") as info:
+                    runner._claim_job(self.conn)
+                self.assertFalse(any("resumed claim" in str(c.args[0]) for c in info.call_args_list))
 
     def test_claim_with_job_null(self) -> None:
         for reason in ("empty", "paused", "run_limit"):

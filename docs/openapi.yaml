@@ -618,8 +618,12 @@ paths:
       summary: Claim one job, honouring the gate
       description: >
         The gated claim (CONTRACT §1.3, §1.4 "Gate") in one transaction: lock
-        `runner_control` FOR UPDATE; paused → `reason: paused`; `run_limit ≤ 0`
-        → `reason: run_limit`; else claim the oldest `pending` job with
+        `runner_control` FOR UPDATE; paused → `reason: paused`; a job still
+        `claimed` by this `runner` (its claim response was lost, or it
+        restarted under the same identity) is handed back — attempts + 1,
+        `run_limit` not spent again, `resumed: true` — or, already at 3
+        attempts, marked failed (CONTRACT §1.3 "Claim recovery");
+        `run_limit ≤ 0` → `reason: run_limit`; else claim the oldest `pending` job with
         `attempts < 3` (FOR UPDATE SKIP LOCKED — concurrent claimers get
         different jobs) for `runner`, incrementing its attempts, and decrement
         a bounded `run_limit` only when a job was claimed. No job →
@@ -642,6 +646,7 @@ paths:
               example:
                 job: { id: "3f1c9a52-6a0e-4a43-9a43-0d2a4f7d9b10", filePath: "/books/Author/Title/01.m4b", checksum: "9f86d0…", biasTerms: ["Muad'Dib"] }
                 reason: claimed
+                resumed: false
         "400": { $ref: "#/components/responses/ASRBadRequest" }
         "401": { $ref: "#/components/responses/RunnerUnauthorized" }
         "408": { $ref: "#/components/responses/RequestTimeout" }
@@ -724,8 +729,12 @@ paths:
         replay after a lost response) is 200 `alreadyDone: true` (metrics still
         upserted, best-effort), anything else — a job another runner finished
         included — is 409. `language` and `modelName` are required (non-empty).
-        The body may be up to 64 MiB; `segments` is stored verbatim. One
-        request peaks at roughly 3–4× its body size in server memory.
+        The body may be up to 64 MiB; `segments` is stored verbatim, except
+        that U+0000 is dropped from every text field and from every string
+        (keys included) in `segments`, `asrParams` and the metrics' JSON —
+        Postgres text and jsonb cannot store it, and rejecting the request
+        would lose the transcript. One request peaks at roughly 3–4× its body
+        size in server memory.
       security:
         - runnerBearer: []
       requestBody:
@@ -1039,8 +1048,8 @@ components:
     ASRUnprocessable:
       description: >
         Postgres rejected the request's own data — a data exception (SQLSTATE
-        class 22, e.g. `22021` a NUL byte in a text field, `22P05` a `\u0000`
-        escape inside `segments`/`asrParams`, `22003` a number out of range) or
+        class 22, e.g. `22021` a NUL byte in a text field, `22P02` malformed
+        JSON such as a lone `\ud800` surrogate, `22003` a number out of range) or
         an integrity violation (class 23). Deterministic, so **permanent**: the
         same request fails the same way every time and must not be retried
         (unlike a 500). Nothing was written; a job keeps its claim. The body
@@ -1110,9 +1119,16 @@ components:
             - run_limit
             - empty
           type: string
+        resumed:
+          description: |
+            `job` is the caller's own claim handed back — it was still `claimed` by this runner (a lost claim
+            response, or a restart under the same RUNNER_IDENTITY): attempts + 1, `run_limit` not spent again
+            (CONTRACT §1.3 "Claim recovery"). `false` for a newly claimed job and when `job` is null.
+          type: boolean
       required:
         - job
         - reason
+        - resumed
       type: object
     ASRClaimedJob:
       description: |
@@ -1165,8 +1181,8 @@ components:
             - "null"
         asrParams:
           description: |
-            The ASR parameters, a JSON object stored verbatim as jsonb; `null` or absent = NULL. Anything but an
-            object or null is a 400.
+            The ASR parameters, a JSON object stored verbatim as jsonb (U+0000 dropped from its strings); `null`
+            or absent = NULL. Anything but an object or null is a 400.
         asrRunnerVersion:
           description: |
             The runner version that produced the transcript.
@@ -1199,7 +1215,7 @@ components:
           type: string
         rawText:
           description: |
-            The full transcript text.
+            The full transcript text. U+0000 is dropped (Postgres text cannot store it).
           type: string
         runner:
           description: |
@@ -1207,7 +1223,8 @@ components:
           type: string
         segments:
           description: |
-            The transcript segments (CONTRACT §1.2.1), stored verbatim as jsonb. Must be a JSON array.
+            The transcript segments (CONTRACT §1.2.1), stored verbatim as jsonb, except that U+0000 is dropped
+            from every string and key (jsonb cannot store it). Must be a JSON array.
           items:
             type: object
           type: array

@@ -152,10 +152,10 @@ The ASR runner's job protocol and gpu-arbiter's resume, served over HTTP so the 
 | `POST` | `/api/v1/asr/heartbeat` | `{"version"}` | `204` liveness (+ version) stamp |
 | `PUT` | `/api/v1/asr/gpu-parked` | `{"parked":bool}` | `204` |
 | `PUT` | `/api/v1/asr/update-state` | `{"state":"updating"\|"success"\|"failed","error"}` | `204`; other states `400` |
-| `POST` | `/api/v1/asr/claim` | `{"runner"}` | `200 {"job":{…,"biasTerms"}\|null,"reason":"claimed"\|"paused"\|"run_limit"\|"empty"}` — the gated claim |
+| `POST` | `/api/v1/asr/claim` | `{"runner"}` | `200 {"job":{…,"biasTerms"}\|null,"reason":"claimed"\|"paused"\|"run_limit"\|"empty","resumed":bool}` — the gated claim; a job still claimed by this runner (a lost response) comes back `resumed:true` without spending `run_limit` again |
 | `GET` | `/api/v1/asr/jobs/{id}` | — | `200 {"id","status"}`; `404` |
 | `POST` | `/api/v1/asr/jobs/{id}/heartbeat` | `{"runner"}` | `204`; `409` claim lost |
-| `POST` | `/api/v1/asr/jobs/{id}/complete` | transcript + `metrics` | `200 {"status":"done","alreadyDone","metricsWritten"}` (`alreadyDone` only for the runner that finished it); `409` claim lost; `422` data rejected |
+| `POST` | `/api/v1/asr/jobs/{id}/complete` | transcript + `metrics` | `200 {"status":"done","alreadyDone","metricsWritten"}` (`alreadyDone` only for the runner that finished it; U+0000 dropped from text and JSON strings); `409` claim lost; `422` data rejected |
 | `POST` | `/api/v1/asr/jobs/{id}/release` | `{"runner"}` | `200 {"released":bool}` (attempt refunded) |
 | `POST` | `/api/v1/asr/jobs/{id}/release-transient` | `{"runner","error"}` | `200 {"status":"pending"\|"failed"\|null}` |
 | `POST` | `/api/v1/asr/jobs/{id}/fail` | `{"runner","error"}` | `200 {"failed":bool}` |

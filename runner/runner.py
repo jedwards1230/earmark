@@ -78,8 +78,13 @@ Control-plane transport (selected at startup, logged once; never the token):
 
 Environment variables (systemd EnvironmentFile on Linux, the service XML on Windows):
     EARMARK_API_URL             HTTP API mode: earmark base URL (e.g. https://earmark.lilbro.cloud;
-                                http/https only; a trailing / is fine; redirects are not followed)
+                                https only — http:// needs EARMARK_API_ALLOW_HTTP=1; no
+                                credentials, query or fragment; a trailing / is fine;
+                                redirects are not followed)
     EARMARK_RUNNER_TOKEN        HTTP API mode: bearer token; the server's RUNNER_API_TOKEN
+                                (printable ASCII without spaces)
+    EARMARK_API_ALLOW_HTTP      default: unset. 1 allows an http:// EARMARK_API_URL (the token
+                                is then sent unencrypted; trusted local setups only)
     DATABASE_URL                required in direct-Postgres mode  PostgreSQL DSN for earmark (earmark-pg)
     ASR_BACKEND                 default: nemo-parakeet (backend selector)
     ASR_FAMILY                  default: nemo-parakeet (CONTRACT §2.13 family id → run_metrics.asr_family)
@@ -179,10 +184,14 @@ def _transport_config(env: Any) -> tuple[str | None, str | None]:
     Both set (non-blank) → (base_url without a trailing '/', token): HTTP API
     mode. Neither → (None, None): direct-Postgres mode, unchanged. Exactly one →
     ValueError, raised at import so a half-configured host fails startup and
-    --self-check loudly instead of silently falling back to the DSN. The error
-    names the variables, never the token's value. Only http/https URLs with a
-    host are accepted (urllib would otherwise open file:// and friends), and
-    never one carrying credentials (user:pass@host): the error does not echo it.
+    --self-check loudly instead of silently falling back to the DSN.
+
+    The URL must be https:// with a host — http:// only with
+    EARMARK_API_ALLOW_HTTP=1, since the bearer token rides on every request —
+    and carry no credentials (user:pass@host), query or fragment: the route is
+    appended to the base, so a '?' or '#' would swallow it and every call would
+    404 forever. The token must be printable ASCII without spaces (anything else
+    cannot go in an HTTP header). No error echoes the URL or the token.
     """
     url = (env.get("EARMARK_API_URL") or "").strip()
     token = (env.get("EARMARK_RUNNER_TOKEN") or "").strip()
@@ -205,11 +214,27 @@ def _transport_config(env: Any) -> tuple[str | None, str | None]:
             "EARMARK_API_URL must not contain credentials (user:pass@host); "
             "the runner authenticates with EARMARK_RUNNER_TOKEN"
         )
-    parts = urllib.parse.urlsplit(url)
-    if parts.scheme not in ("http", "https") or not parts.netloc:
+    if "?" in url or "#" in url:
         raise ValueError(
-            f"EARMARK_API_URL={url!r} is invalid; expected an http(s) base URL "
-            f"such as https://earmark.example"
+            "EARMARK_API_URL must be a plain base URL without a query ('?') or "
+            "fragment ('#'); the runner appends /api/v1/asr/... to it"
+        )
+    parts = urllib.parse.urlsplit(url)
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        raise ValueError(
+            "EARMARK_API_URL is invalid; expected an https base URL such as "
+            "https://earmark.example"
+        )
+    if parts.scheme == "http" and (env.get("EARMARK_API_ALLOW_HTTP") or "").strip() != "1":
+        raise ValueError(
+            "EARMARK_API_URL uses http://, which would send EARMARK_RUNNER_TOKEN "
+            "unencrypted; use https://, or set EARMARK_API_ALLOW_HTTP=1 to accept "
+            "that (trusted local setups only)"
+        )
+    if not all("!" <= c <= "~" for c in token):
+        raise ValueError(
+            "EARMARK_RUNNER_TOKEN contains whitespace, a control character or a "
+            "non-ASCII character; it must be printable ASCII without spaces"
         )
     return url.rstrip("/"), token
 
@@ -901,6 +926,7 @@ class _ApiConn:
         what = f"{method} {_API_PREFIX}{path}"
         status: int
         raw: bytes
+        refused: str | None = None
         try:
             with self._opener.open(req, timeout=timeout) as resp:
                 status = int(resp.status)
@@ -918,6 +944,17 @@ class _ApiConn:
             # RemoteDisconnected, IncompleteRead: the request may or may not
             # have reached the server — retry like a lost DB connection.
             raise _ApiError(f"{what}: transport error: {exc}", None, True) from exc
+        except ValueError as exc:  # UnicodeError included
+            # http.client refuses a header value it cannot send (a CR/LF or a
+            # non-latin-1 character) with a ValueError whose message QUOTES the
+            # value — here, the bearer token. Keep only the type name, and raise
+            # outside this handler so the _ApiError has no __context__ at all:
+            # neither a traceback nor _exc_chain can reach the message.
+            refused = type(exc).__name__
+        if refused is not None:
+            # Transient: never let it discard a finished job (the startup
+            # config check already rejects such a token).
+            raise _ApiError(f"{what}: request refused by the HTTP client ({refused})", None, True)
         if 200 <= status < 300 or status in allow:
             return status, self._decode(what, status, raw)
         raise self._status_error(what, status, raw)
@@ -1737,8 +1774,10 @@ def _api_claim(conn: _ApiConn) -> dict[str, Any] | None:
     HTTP API mode claim: POST /claim runs the whole gated claim (paused,
     run_limit, SKIP LOCKED claim, decrement) server-side in one transaction.
     There is no ungated fallback here — the server owns the gate — so an error
-    raises to the main loop (logged, retried next poll). The book's raw
-    bias_terms ride along and are stashed for _fetch_bias_terms.
+    raises to the main loop (logged, retried next poll). Not retried in place:
+    a claim whose response was lost is recovered by the server on the next poll
+    (the job still claimed by this runner comes back with "resumed": true). The
+    book's raw bias_terms ride along and are stashed for _fetch_bias_terms.
     """
     _, doc = conn.request("POST", "/claim", {"runner": conn.identity})
     doc = doc if isinstance(doc, dict) else {}
@@ -1758,6 +1797,12 @@ def _api_claim(conn: _ApiConn) -> dict[str, Any] | None:
             _release_job(conn, str(job["id"]), reason="malformed claim response")
         raise _ApiError(f"POST {_API_PREFIX}/claim: malformed job {job!r}", None, False)
     file_path = str(job["filePath"])
+    if doc.get("resumed") is True:
+        # The server handed back a job this runner already held: an earlier
+        # claim's response was lost, or this process restarted under the same
+        # RUNNER_IDENTITY (CONTRACT §1.3 "Claim recovery"). It resumes from its
+        # checkpoint like any claim; the attempt counter moved on by one.
+        log.info("resumed claim %s (still claimed by %s)", job["id"], conn.identity)
     conn.claim_bias_terms[file_path] = job.get("biasTerms")
     return {"id": job["id"], "file_path": file_path, "checksum": job.get("checksum")}
 
@@ -2182,7 +2227,20 @@ def _maybe_self_update(conn: psycopg2.extensions.connection) -> bool:
     """
     if not RUNNER_SELF_UPDATE_ENABLED:
         return False
-    desired, state = _read_update_request(conn)
+    # HTTP API mode: desired version, state AND phase come from ONE control
+    # document. Reading the phase separately (_read_phase) would let a failed
+    # second read degrade to 'idle' and re-exec into a GPU the judge owns.
+    phase: str | None = None
+    if _is_api(conn):
+        doc = _api_control(conn)
+        if doc is None:
+            log.debug("self-update check skipped: control read failed")
+            return False
+        desired, state = doc.get("desiredRunnerVersion"), doc.get("runnerUpdateState")
+        raw_phase = doc.get("phase")
+        phase = raw_phase if isinstance(raw_phase, str) and raw_phase else None
+    else:
+        desired, state = _read_update_request(conn)
 
     # We are already the desired version → close out any in-flight update.
     if desired and desired == RUNNER_VERSION:
@@ -2197,7 +2255,15 @@ def _maybe_self_update(conn: psycopg2.extensions.connection) -> bool:
     # Don't reload the model (which the re-exec'd process does at startup) while
     # the eval judge owns the GPU. Other GPU-yield (gaming) is handled by the
     # normal park gate on the next startup; updating while paused is fine (idle).
-    if _read_phase(conn) == "analyze":
+    # HTTP API mode: a control document without a phase is no evidence the GPU
+    # is free → defer, never assume idle.
+    if _is_api(conn):
+        if phase is None:
+            log.info("self-update to %s deferred: the control read carried no phase", desired)
+            return False
+    else:
+        phase = _read_phase(conn)
+    if phase == "analyze":
         log.info("self-update to %s deferred: analyze phase owns the GPU", desired)
         return False
 

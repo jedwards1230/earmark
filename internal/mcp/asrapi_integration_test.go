@@ -41,13 +41,13 @@ func TestIntegrationASRDataErrors(t *testing.T) {
 	id := seedASRJob(t, conn, "it-nul", "claimed", &r1)
 	complete := "/api/v1/asr/jobs/" + id + "/complete"
 
-	// A NUL byte in rawText (22021) and a \u0000 escape in segments (22P05):
-	// 422, nothing written, the claim intact.
+	// Data Postgres rejects — a lone surrogate escape in segments or asrParams
+	// (22P02): 422, nothing written, the claim intact.
 	for name, body := range map[string]string{
-		"NUL in rawText": `{"runner":"r1","language":"en","modelName":"m","durationSeconds":1,
-			"segments":[],"rawText":"hel\u0000lo","metrics":{"runnerHost":"desktop-2"}}`,
-		`\u0000 in segments`: `{"runner":"r1","language":"en","modelName":"m","durationSeconds":1,
-			"segments":[{"text":"a\u0000b"}],"rawText":"ab"}`,
+		"lone surrogate in segments": `{"runner":"r1","language":"en","modelName":"m","durationSeconds":1,
+			"segments":[{"text":"a\ud800b"}],"rawText":"ab","metrics":{"runnerHost":"desktop-2"}}`,
+		"lone surrogate in asrParams": `{"runner":"r1","language":"en","modelName":"m","durationSeconds":1,
+			"segments":[],"rawText":"ab","asrParams":{"k":"\udfff"}}`,
 	} {
 		w := asrDo(t, h, http.MethodPost, complete, testRunnerToken, body)
 		require.Equal(t, http.StatusUnprocessableEntity, w.Code, "%s: %s", name, w.Body)
@@ -69,6 +69,31 @@ func TestIntegrationASRDataErrors(t *testing.T) {
 		`{"runner":"r1","language":"en","modelName":"m","durationSeconds":1,"segments":[],"rawText":"hello"}`)
 	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 	assert.Equal(t, 1, countASR(t, conn, `SELECT count(*) FROM transcripts WHERE job_id = $1`, id))
+}
+
+// TestIntegrationASRCompleteNUL: a \u0000 in rawText and in a segment word —
+// which Postgres text/jsonb cannot store — no longer costs the transcript: 200,
+// stored with the NULs dropped.
+func TestIntegrationASRCompleteNUL(t *testing.T) {
+	d, conn := modelsIntegrationDB(t)
+	_, h := asrServer(d)
+	r1 := "r1"
+	id := seedASRJob(t, conn, "it-nul-ok", "claimed", &r1)
+	w := asrDo(t, h, http.MethodPost, "/api/v1/asr/jobs/"+id+"/complete", testRunnerToken,
+		`{"runner":"r1","language":"en","modelName":"m","durationSeconds":1,
+		  "segments":[{"text":"hello","words":[{"word":"hel\u0000lo","start":0.10}]}],
+		  "rawText":"hel\u0000lo","metrics":{"runnerHost":"desktop-2"}}`)
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	assert.True(t, decodeBody[asrCompleteResponse](t, w).MetricsWritten)
+	var raw, word, start string
+	require.NoError(t, conn.QueryRow(context.Background(), `
+		SELECT raw_text, segments->0->'words'->0->>'word', segments->0->'words'->0->>'start'
+		  FROM transcripts WHERE job_id = $1`, id).Scan(&raw, &word, &start))
+	assert.Equal(t, "hello", raw)
+	assert.Equal(t, "hello", word)
+	assert.Equal(t, "0.10", start)
+	assert.Equal(t, 1, countASR(t, conn,
+		`SELECT count(*) FROM transcription_jobs WHERE id = $1 AND status = 'done'`, id))
 }
 
 func TestIntegrationASRCompleteDoneByAnother(t *testing.T) {

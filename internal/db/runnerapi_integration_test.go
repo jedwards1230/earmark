@@ -107,7 +107,9 @@ func TestIntegrationRunnerClaimGate(t *testing.T) {
 	if n := *runLimit(t, d); n != 1 {
 		t.Fatalf("run_limit after a claim = %d, want 1", n)
 	}
-	if res, _ = d.ClaimJob(ctx, "r1"); res.Job == nil || res.Job.ID != newer {
+	// Each later claim here is another runner: r1 still holds `older`, so its
+	// next claim would resume it (TestIntegrationRunnerClaimResume).
+	if res, _ = d.ClaimJob(ctx, "r2"); res.Job == nil || res.Job.ID != newer {
 		t.Fatalf("second claim: %+v, want %s", res, newer)
 	}
 	if n := *runLimit(t, d); n != 0 {
@@ -116,13 +118,13 @@ func TestIntegrationRunnerClaimGate(t *testing.T) {
 
 	// Spent budget: declined.
 	seedJob(t, d, "pending", 0, nil, 0)
-	if res, err := d.ClaimJob(ctx, "r1"); err != nil || res.Reason != ClaimRunLimit || res.Job != nil {
+	if res, err := d.ClaimJob(ctx, "r3"); err != nil || res.Reason != ClaimRunLimit || res.Job != nil {
 		t.Fatalf("run_limit 0: %+v, %v", res, err)
 	}
 
 	// Unlimited: claims without touching run_limit.
 	setControl(t, d, `UPDATE runner_control SET run_limit = NULL`)
-	if res, err := d.ClaimJob(ctx, "r1"); err != nil || res.Job == nil {
+	if res, err := d.ClaimJob(ctx, "r3"); err != nil || res.Job == nil {
 		t.Fatalf("unlimited: %+v, %v", res, err)
 	}
 	if n := runLimit(t, d); n != nil {
@@ -135,7 +137,7 @@ func TestIntegrationRunnerClaimGate(t *testing.T) {
 	// A missing control row is not paused and unlimited.
 	setControl(t, d, `DELETE FROM runner_control`)
 	seedJob(t, d, "pending", 0, nil, 0)
-	if res, err := d.ClaimJob(ctx, "r1"); err != nil || res.Reason != ClaimClaimed {
+	if res, err := d.ClaimJob(ctx, "r4"); err != nil || res.Reason != ClaimClaimed || res.Resumed {
 		t.Fatalf("missing control row: %+v, %v", res, err)
 	}
 }
@@ -200,6 +202,93 @@ func TestIntegrationRunnerClaimSkipLocked(t *testing.T) {
 	}
 }
 
+// TestIntegrationRunnerClaimResume: a claim whose response was lost leaves
+// the job claimed by the caller; the caller's next claim hands that same job
+// back (attempts + 1, resumed) without spending run_limit again. On its last
+// attempt it is failed instead and the claim moves on; paused leaves it
+// alone; another runner's claim is never touched (CONTRACT §1.3 "Claim
+// recovery").
+func TestIntegrationRunnerClaimResume(t *testing.T) {
+	d := integrationDB(t, newTestDatabase(t))
+	ctx := context.Background()
+	setControl(t, d, `UPDATE runner_control SET run_limit = 2`)
+	first, _ := seedJob(t, d, "pending", 0, nil, 3*time.Hour)
+	second, _ := seedJob(t, d, "pending", 0, nil, 2*time.Hour)
+	other, _ := seedJob(t, d, "claimed", 1, ptr("r2"), 4*time.Hour)
+
+	// The first claim commits; pretend its response was lost.
+	res, err := d.ClaimJob(ctx, "r1")
+	if err != nil || res.Job == nil || res.Job.ID != first || res.Resumed {
+		t.Fatalf("first claim: %+v, %v", res, err)
+	}
+	if n := *runLimit(t, d); n != 1 {
+		t.Fatalf("run_limit after the first claim = %d, want 1", n)
+	}
+
+	// The retry: the same job, resumed, attempts 2, no second decrement.
+	res, err = d.ClaimJob(ctx, "r1")
+	if err != nil || res.Reason != ClaimClaimed || !res.Resumed || res.Job == nil || res.Job.ID != first {
+		t.Fatalf("re-claim: %+v, %v (want %s resumed)", res, err, first)
+	}
+	if j := readJob(t, d, first); j.Status != "claimed" || j.Attempts != 2 || *j.ClaimedBy != "r1" {
+		t.Fatalf("resumed row: %+v", j)
+	}
+	if n := *runLimit(t, d); n != 1 {
+		t.Fatalf("a resume spent budget: run_limit = %d, want 1", n)
+	}
+	if j := readJob(t, d, second); j.Status != "pending" || j.Attempts != 0 {
+		t.Fatalf("a resume also claimed another job: %+v", j)
+	}
+
+	// Paused: nothing handed out, the orphan left as it is.
+	setControl(t, d, `UPDATE runner_control SET paused = true`)
+	if res, err := d.ClaimJob(ctx, "r1"); err != nil || res.Reason != ClaimPaused || res.Job != nil {
+		t.Fatalf("paused: %+v, %v", res, err)
+	}
+	if j := readJob(t, d, first); j.Status != "claimed" || j.Attempts != 2 {
+		t.Fatalf("paused touched the orphan: %+v", j)
+	}
+	setControl(t, d, `UPDATE runner_control SET paused = false`)
+
+	// A spent budget does not block a resume: its run was already paid for.
+	setControl(t, d, `UPDATE runner_control SET run_limit = 0`)
+	res, err = d.ClaimJob(ctx, "r1")
+	if err != nil || !res.Resumed || res.Job == nil || res.Job.ID != first {
+		t.Fatalf("resume at run_limit 0: %+v, %v", res, err)
+	}
+	if j := readJob(t, d, first); j.Attempts != 3 {
+		t.Fatalf("attempts after the second resume = %d, want 3", j.Attempts)
+	}
+	setControl(t, d, `UPDATE runner_control SET run_limit = 1`)
+
+	// At the cap: the orphan fails, and the claim moves on to the next job.
+	res, err = d.ClaimJob(ctx, "r1")
+	if err != nil || res.Resumed || res.Job == nil || res.Job.ID != second {
+		t.Fatalf("claim past a capped orphan: %+v, %v (want %s)", res, err, second)
+	}
+	if j := readJob(t, d, first); j.Status != "failed" || j.Error == nil || *j.Error != ClaimOrphanFailedError {
+		t.Fatalf("capped orphan: %+v", j)
+	}
+	if n := *runLimit(t, d); n != 0 {
+		t.Fatalf("run_limit after the new claim = %d, want 0", n)
+	}
+
+	// Another runner's claim was never a candidate.
+	if j := readJob(t, d, other); j.Status != "claimed" || j.Attempts != 1 || *j.ClaimedBy != "r2" {
+		t.Fatalf("another runner's claim was touched: %+v", j)
+	}
+
+	// A capped orphan with the budget spent: failed, then run_limit.
+	setControl(t, d, `UPDATE transcription_jobs SET attempts = 3 WHERE id = $1`, second)
+	seedJob(t, d, "pending", 0, nil, 0)
+	if res, err := d.ClaimJob(ctx, "r1"); err != nil || res.Reason != ClaimRunLimit || res.Job != nil {
+		t.Fatalf("capped orphan, run_limit 0: %+v, %v", res, err)
+	}
+	if j := readJob(t, d, second); j.Status != "failed" {
+		t.Fatalf("the capped orphan's failure was not committed: %+v", j)
+	}
+}
+
 func TestIntegrationRunnerClaimBiasTerms(t *testing.T) {
 	d := integrationDB(t, newTestDatabase(t))
 	ctx := context.Background()
@@ -217,12 +306,12 @@ func TestIntegrationRunnerClaimBiasTerms(t *testing.T) {
 
 	// No row, and a NULL column: nil.
 	seedJob(t, d, "pending", 0, nil, 0)
-	if res, _ := d.ClaimJob(ctx, "r1"); res.Job == nil || res.Job.BiasTerms != nil {
+	if res, _ := d.ClaimJob(ctx, "r2"); res.Job == nil || res.Job.BiasTerms != nil {
 		t.Fatalf("no book_metadata row: %+v", res.Job)
 	}
 	_, p3 := seedJob(t, d, "pending", 0, nil, -time.Hour)
 	setControl(t, d, `INSERT INTO book_metadata (book_dir) VALUES ($1) ON CONFLICT DO NOTHING`, p3[:strings.LastIndex(p3, "/")])
-	if res, _ := d.ClaimJob(ctx, "r1"); res.Job == nil || res.Job.BiasTerms != nil {
+	if res, _ := d.ClaimJob(ctx, "r3"); res.Job == nil || res.Job.BiasTerms != nil {
 		t.Fatalf("NULL bias_terms: %+v", res.Job)
 	}
 }
@@ -392,22 +481,23 @@ func TestIntegrationRunnerCompleteDoneByAnother(t *testing.T) {
 }
 
 // TestIntegrationRunnerCompleteDataError: Postgres rejecting the request's own
-// data (a NUL byte in text: 22021; a \u0000 escape in jsonb: 22P05) is a
-// data error — the 422 the runner does not retry — and nothing is written: the
-// job is still claimed by the caller, so a corrected request can complete it.
+// data (invalid UTF-8 in text: 22021; a lone surrogate escape in jsonb: 22P02)
+// is a data error — the 422 the runner does not retry — and nothing is
+// written: the job is still claimed by the caller, so a corrected request can
+// complete it. (A NUL is no longer one: TestIntegrationRunnerCompleteNUL.)
 func TestIntegrationRunnerCompleteDataError(t *testing.T) {
 	d := integrationDB(t, newTestDatabase(t))
 	ctx := context.Background()
 	id, _ := seedJob(t, d, "claimed", 1, ptr("r1"), 0)
 
-	nul := sampleResult("r1")
-	nul.RawText = "hel\x00lo"
-	esc := sampleResult("r1")
-	esc.Segments = []byte(`[{"id":0,"start":0,"end":1,"text":"a\u0000b"}]`)
+	utf := sampleResult("r1")
+	utf.RawText = "hel\xfflo"
+	sur := sampleResult("r1")
+	sur.Segments = []byte(`[{"id":0,"start":0,"end":1,"text":"a\ud800b"}]`)
 	for name, tc := range map[string]struct {
 		r    TranscriptResult
 		code string
-	}{"NUL in raw_text": {nul, "22021"}, "\\u0000 in segments": {esc, "22P05"}} {
+	}{"invalid UTF-8 in raw_text": {utf, "22021"}, "lone surrogate in segments": {sur, "22P02"}} {
 		_, err := d.CompleteJob(ctx, id, tc.r)
 		if code, ok := IsDataError(err); !ok || code != tc.code {
 			t.Fatalf("%s: err = %v (sqlstate %q), want a %s data error", name, err, code, tc.code)
@@ -421,6 +511,53 @@ func TestIntegrationRunnerCompleteDataError(t *testing.T) {
 	}
 	if res, err := d.CompleteJob(ctx, id, sampleResult("r1")); err != nil || res.AlreadyDone {
 		t.Fatalf("the corrected complete: %+v, %v", res, err)
+	}
+}
+
+// TestIntegrationRunnerCompleteNUL: a NUL — a raw byte in rawText, a \u0000
+// escape in a segment word, in a segment key, in asrParams and in the metrics —
+// no longer costs the transcript: the complete lands with every NUL dropped
+// and the rest stored as sent (numbers keep their text).
+func TestIntegrationRunnerCompleteNUL(t *testing.T) {
+	d := integrationDB(t, newTestDatabase(t))
+	ctx := context.Background()
+	id, _ := seedJob(t, d, "claimed", 1, ptr("r1"), 0)
+
+	r := sampleResult("r1")
+	r.RawText = "hel\x00lo world"
+	r.Language = "e\x00n"
+	r.Segments = []byte(`[{"id":0,"start":0.10,"end":1.5,"text":"hello world",` +
+		`"words":[{"word":"hel\u0000lo","start":0.10,"end":0.5},{"wo\u0000rd":"world","start":0.6,"end":1.5}]}]`)
+	r.ASRParams = []byte(`{"beam":4,"note":"\u0000"}`)
+	r.Metrics.RunnerHost = ptr("desk\x00top-2")
+	r.Metrics.CapsApplied = []byte(`{"word_timestamps\u0000":true}`)
+
+	res, err := d.CompleteJob(ctx, id, r)
+	if err != nil || res.AlreadyDone || !res.MetricsWritten {
+		t.Fatalf("complete with NULs: %+v, %v", res, err)
+	}
+	if j := readJob(t, d, id); j.Status != "done" {
+		t.Fatalf("job after complete: %+v", j)
+	}
+	var raw, lang, word0, word1Key, start, params, host, caps string
+	if err := d.pool.QueryRow(ctx, `
+		SELECT t.raw_text, t.language,
+		       t.segments->0->'words'->0->>'word',
+		       (SELECT string_agg(k, ',') FROM jsonb_object_keys(t.segments->0->'words'->1) k WHERE k LIKE 'wo%'),
+		       t.segments->0->>'start', t.asr_params::text, m.runner_host, m.caps_applied::text
+		  FROM transcripts t JOIN run_metrics m USING (job_id) WHERE t.job_id = $1`, id).Scan(
+		&raw, &lang, &word0, &word1Key, &start, &params, &host, &caps); err != nil {
+		t.Fatal(err)
+	}
+	for name, tc := range map[string]struct{ got, want string }{
+		"raw_text": {raw, "hello world"}, "language": {lang, "en"}, "segment word": {word0, "hello"},
+		"segment key": {word1Key, "word"}, "number text": {start, "0.10"},
+		"asr_params": {params, `{"beam": 4, "note": ""}`}, "runner_host": {host, "desktop-2"},
+		"caps_applied": {caps, `{"word_timestamps": true}`},
+	} {
+		if tc.got != tc.want {
+			t.Errorf("%s = %q, want %q", name, tc.got, tc.want)
+		}
 	}
 }
 

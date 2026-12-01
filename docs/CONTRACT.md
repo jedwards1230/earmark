@@ -187,8 +187,8 @@ Rules:
 These are the runner's statements. The same claim, heartbeat, mark-done,
 mark-failed and release semantics are also served over HTTP by the ASR runner
 API (§2.12.3), which runs exactly this SQL server-side for a runner in HTTP mode
-(`EARMARK_API_URL`, §2.4); a runner in either mode drives the same rows the same
-way.
+(`EARMARK_API_URL`, §2.4) — plus the claim recovery below; a runner in either
+mode drives the same rows the same way.
 
 #### Atomic claim (Python runner, on startup of each claim cycle)
 
@@ -213,6 +213,37 @@ RETURNING id, file_path, checksum;
 
 If no rows are returned, the runner sleeps and retries (poll interval:
 `RUNNER_POLL_INTERVAL_SECONDS`, default `30`).
+
+#### Claim recovery (runner API claim only)
+
+`POST /api/v1/asr/claim` (§2.12.3) commits the claim, the attempt and the
+`run_limit` decrement before it answers, so a lost or timed-out response would
+leave a job `claimed` by the caller that the caller never heard of, waiting for
+the stale sweep with its run budget spent. The server therefore makes the claim
+**recover the caller's own orphan**, in the same transaction, after the pause
+gate and before the `run_limit` gate: a runner works one job at a time and asks
+for work only between jobs, so a job still `status = 'claimed' AND claimed_by =
+<runner>` is a claim the runner lost (or one held by a process that restarted
+under the same `RUNNER_IDENTITY`). The oldest such row is locked (`FOR UPDATE`,
+waiting: a complete for it still in flight commits first, and the row then no
+longer matches) and:
+
+- `attempts < 3` → `attempts = attempts + 1, claimed_at = now(), updated_at =
+  now()`, returned as the claimed job with `"resumed": true`. `run_limit` is
+  **not** decremented (it was spent when the job was first claimed), and is not
+  consulted: a spent budget does not hold back a job it already paid for. The
+  runner resumes from its checkpoint, if it has one.
+- `attempts >= 3` → `status = 'failed', error = 'max attempts reached (claim
+  re-requested by its own runner)'`, and the claim continues as normal (the
+  `run_limit` gate, then a pending job).
+
+Paused declines before any of this: the orphan is left as it is. Another
+runner's claims are never candidates. No schema change, and no client retry: a
+lost claim response is recovered by the runner's next poll. `RUNNER_IDENTITY`
+must therefore be unique per runner process (the default,
+`earmark-runner-pid-<pid>`, is; a restart under the default gets a new identity
+and leaves the old claim to the stale sweep). The direct-Postgres claim above is
+unchanged.
 
 #### Heartbeat
 
@@ -2627,8 +2658,9 @@ vars are new and **optional** — see §2.13 for the vocabulary.
 | Variable | Required | Default / Notes |
 |----------|----------|-----------------|
 | `DATABASE_URL` | yes unless `EARMARK_API_URL` + `EARMARK_RUNNER_TOKEN` set | Same DSN as Go service — DB mode: the runner connects directly to the CNPG rw endpoint (or a LAN route to it). Ignored (logged once) in HTTP mode. |
-| `EARMARK_API_URL` | no | Base URL of the earmark MCP pod's HTTP surface, e.g. `https://earmark.example.com` (a trailing `/` is tolerated). With `EARMARK_RUNNER_TOKEN` it switches the runner to **HTTP mode**: every claim / heartbeat / done / fail / release / control read goes through the ASR runner API (§2.12.3) instead of Postgres. Setting exactly one of the pair is a startup (and `--self-check`) error; neither = DB mode exactly as before, so the server and the runner deploy in either order. |
-| `EARMARK_RUNNER_TOKEN` | no | The bearer token for the runner API — the server's `RUNNER_API_TOKEN` (1Password `k8s-earmark-earmark-runner-token`, field `API_TOKEN`). Required with `EARMARK_API_URL` (see above). |
+| `EARMARK_API_URL` | no | Base URL of the earmark MCP pod's HTTP surface, e.g. `https://earmark.example.com` (a trailing `/` is tolerated). With `EARMARK_RUNNER_TOKEN` it switches the runner to **HTTP mode**: every claim / heartbeat / done / fail / release / control read goes through the ASR runner API (§2.12.3) instead of Postgres. Setting exactly one of the pair is a startup (and `--self-check`) error; neither = DB mode exactly as before, so the server and the runner deploy in either order. Must be **`https://`** — the bearer token rides on every request, so `http://` is a startup and `--self-check` error unless `EARMARK_API_ALLOW_HTTP=1`. Also an error: credentials (`user:pass@`), a query (`?`) or a fragment (`#`) — the runner appends the route to the base, so either would swallow it and every call would 404 forever. The errors never echo the value. |
+| `EARMARK_RUNNER_TOKEN` | no | The bearer token for the runner API — the server's `RUNNER_API_TOKEN` (1Password `k8s-earmark-earmark-runner-token`, field `API_TOKEN`). Required with `EARMARK_API_URL` (see above). Printable ASCII without spaces only (`!`–`~`): anything else — whitespace inside it, a control character, non-ASCII — cannot be sent as a header and is a startup and `--self-check` error that never echoes the value (surrounding whitespace is trimmed). |
+| `EARMARK_API_ALLOW_HTTP` | no | `1` lets `EARMARK_API_URL` be `http://` — the token then crosses the network in cleartext (the runner logs a warning at startup). For a trusted local test setup only; any other value, or unset, refuses `http://`. |
 | `RUNNER_IDENTITY` | no | `asr-runner` (included in `claimed_by`) |
 | `RUNNER_POLL_INTERVAL_SECONDS` | no | `30` |
 | `RUNNER_HEARTBEAT_SECONDS` | no | `60` |
@@ -3286,8 +3318,13 @@ transition, served over HTTP by the same MCP pod, so the runner host needs no
 route to Postgres. Every statement is the runner's own SQL moved server-side
 (`internal/db/runnerapi.go`) with the same semantics, so a runner in HTTP mode
 and a runner still on `DATABASE_URL` drive the same rows the same way and can be
-deployed in either order; no schema change. The runner picks the mode from its
-environment (§2.4): `EARMARK_API_URL` + `EARMARK_RUNNER_TOKEN` → HTTP.
+deployed in either order; no schema change. The one addition is the claim's
+recovery of the caller's own orphaned claim (§1.3 "Claim recovery"). The runner
+picks the mode from its environment (§2.4): `EARMARK_API_URL` +
+`EARMARK_RUNNER_TOKEN` → HTTP. **HTTPS only**: the runner refuses an `http://`
+base URL unless `EARMARK_API_ALLOW_HTTP=1` (the token is on every request, so it
+would cross the network in cleartext before any redirect could help — and the
+runner never follows a redirect anyway).
 
 **Auth.** Every route — reads included — requires
 `Authorization: Bearer <RUNNER_API_TOKEN>` (§2.4), compared in constant time,
@@ -3320,8 +3357,8 @@ so it never bounds the database work). A database error is a
 logged `500` that echoes nothing — except, on the write routes (heartbeat,
 gpu-parked, update-state, claim, and every `jobs/{id}` POST), a write Postgres
 rejects for the request's **own data**: a data exception (SQLSTATE class 22 —
-`22021` a NUL byte in a text field, `22P05` a `\u0000` escape inside
-`segments`/`asrParams`, `22003` a number out of range) or an integrity
+`22021` a NUL byte in a text field, `22P02` malformed JSON such as a lone
+`\ud800` surrogate in `segments`/`asrParams`, `22003` a number out of range) or an integrity
 violation (class 23) is **`422 {"error":"request data rejected by the database
 (SQLSTATE <code>)"}`**. Such an error is deterministic — the same request fails
 the same way every time — so it must not look transient. Nothing is written (a
@@ -3352,7 +3389,7 @@ the status code alone, never the body (see Auth):
 | `POST` | `/api/v1/asr/heartbeat` | `{"version":string}` | `204` — `runner_heartbeat_at = now()`, plus `runner_version` when `version` is non-empty (empty/absent = liveness only). |
 | `PUT` | `/api/v1/asr/gpu-parked` | `{"parked":bool}` (required) | `204` — `runner_gpu_parked = parked` (§1.4 "Acknowledgement"). |
 | `PUT` | `/api/v1/asr/update-state` | `{"state":"updating"\|"success"\|"failed","error":string\|null}` | `204` — `runner_update_state`, `runner_update_error` (NUL bytes dropped, truncated to 2000 characters), `runner_update_at = now()`. Any other state, `requested` and `idle` included (the control API's), → `400`. |
-| `POST` | `/api/v1/asr/claim` | `{"runner"}` | `200 {"job":{"id","filePath","checksum","biasTerms":[string]\|null}\|null,"reason":"claimed"\|"paused"\|"run_limit"\|"empty"}` — the gated claim of §1.4 in **one transaction**: `runner_control` row `FOR UPDATE` (missing → not paused, unlimited); paused → `paused`; `run_limit ≤ 0` → `run_limit`; else the §1.3 claim (`FOR UPDATE SKIP LOCKED`, `attempts < 3`, oldest first) and, only when a row was claimed and the run is bounded, `run_limit - 1`. `biasTerms` is `book_metadata.bias_terms` for the track's directory, as stored (the runner strips/filters), read after the commit, best-effort (error → logged, null). |
+| `POST` | `/api/v1/asr/claim` | `{"runner"}` | `200 {"job":{"id","filePath","checksum","biasTerms":[string]\|null}\|null,"reason":"claimed"\|"paused"\|"run_limit"\|"empty","resumed":bool}` — the gated claim of §1.4 in **one transaction**: `runner_control` row `FOR UPDATE` (missing → not paused, unlimited); paused → `paused`; a job still `claimed` by this runner is recovered (§1.3 "Claim recovery": under 3 attempts it is returned with `attempts + 1` and `resumed:true`, `run_limit` untouched; at 3 it is failed and the claim continues); `run_limit ≤ 0` → `run_limit`; else the §1.3 claim (`FOR UPDATE SKIP LOCKED`, `attempts < 3`, oldest first) and, only when a row was claimed and the run is bounded, `run_limit - 1`. `biasTerms` is `book_metadata.bias_terms` for the track's directory, as stored (the runner strips/filters), read after the commit, best-effort (error → logged, null). |
 | `GET` | `/api/v1/asr/jobs/{id}` | — | `200 {"id","status"}`; `404` unknown job. |
 | `POST` | `/api/v1/asr/jobs/{id}/heartbeat` | `{"runner"}` | `204` stamped (`updated_at = now()` guarded on `status='claimed' AND claimed_by`); **`409 {"error":"claim lost"}`** when nothing matched. |
 | `POST` | `/api/v1/asr/jobs/{id}/complete` | see below | `200 {"status":"done","alreadyDone":bool,"metricsWritten":bool}`; **`409`** claim lost. |
@@ -3366,6 +3403,14 @@ non-empty), "durationSeconds" (required),
 "speakerCount"|null, "segments" (required, a JSON array stored verbatim as
 jsonb), "rawText", "embeddedAsin"|null, "asrModelSha256"|null,
 "asrRunnerVersion"|null, "asrParams" (object|null), "metrics" (object|null)}`.
+**U+0000 is dropped** before the write, from every text field (`rawText`,
+`language`, `modelName`, the provenance and metrics strings) and from every
+string — values and object keys — inside `segments`, `asrParams` and the
+metrics' JSON values: Postgres text (SQLSTATE `22021`) and jsonb (`22P05`)
+cannot store it, and rejecting the complete would cost a finished transcript
+for a byte the index never needs. A JSON value is only decoded and re-encoded
+when its bytes contain a `\u0000` escape (numbers keep their exact text);
+otherwise it is stored byte for byte. `runner` is a key and is not altered.
 `metrics` carries exactly the runner-owned `run_metrics` columns of §1.5, every
 key optional/nullable: `audioBytes, audioChannels, audioSampleRate, audioCodec,
 audioFormat, transcribeStartedAt, transcribeFinishedAt` (RFC 3339), `asrModel,

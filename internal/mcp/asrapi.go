@@ -180,10 +180,12 @@ type asrClaimedJob struct {
 }
 
 // asrClaimResponse is POST /api/v1/asr/claim. job is set exactly when reason
-// is "claimed".
+// is "claimed"; resumed says that job is the caller's own claim handed back
+// (db.ClaimJob).
 type asrClaimResponse struct {
-	Job    *asrClaimedJob `json:"job"`
-	Reason string         `json:"reason"`
+	Job     *asrClaimedJob `json:"job"`
+	Reason  string         `json:"reason"`
+	Resumed bool           `json:"resumed"`
 }
 
 // asrCompleteRequest is POST /api/v1/asr/jobs/{id}/complete. file_path and
@@ -672,14 +674,14 @@ func (s *MCPServer) handleASRClaim(w http.ResponseWriter, r *http.Request) {
 		s.asrWriteError(w, "claim", err)
 		return
 	}
-	out := asrClaimResponse{Reason: res.Reason}
+	out := asrClaimResponse{Reason: res.Reason, Resumed: res.Resumed}
 	if res.Job != nil {
 		out.Job = &asrClaimedJob{
 			ID: res.Job.ID, FilePath: res.Job.FilePath, Checksum: res.Job.Checksum,
 			BiasTerms: res.Job.BiasTerms,
 		}
 		s.logger.Info("asr job claimed", "job_id", res.Job.ID, "runner", body.Runner,
-			"file", res.Job.FilePath, "bias_terms", len(res.Job.BiasTerms))
+			"file", res.Job.FilePath, "bias_terms", len(res.Job.BiasTerms), "resumed", res.Resumed)
 	}
 	writeJSON(w, http.StatusOK, out)
 }

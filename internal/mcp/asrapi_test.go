@@ -595,8 +595,16 @@ func TestASRClaimMapping(t *testing.T) {
 
 	f.claim = db.ClaimResult{Reason: db.ClaimClaimed, Job: &db.ClaimedJob{ID: testJobID}}
 	w = asrDo(t, h, "POST", "/api/v1/asr/claim", testRunnerToken, `{"runner":"r"}`)
-	if !strings.Contains(w.Body.String(), `"biasTerms":null`) {
-		t.Errorf("no bias terms must be null: %s", w.Body)
+	if !strings.Contains(w.Body.String(), `"biasTerms":null`) || !strings.Contains(w.Body.String(), `"resumed":false`) {
+		t.Errorf("no bias terms must be null, a new claim resumed:false: %s", w.Body)
+	}
+
+	// The caller's own orphaned claim handed back: reason claimed, resumed:true.
+	f.claim = db.ClaimResult{Reason: db.ClaimClaimed, Resumed: true, Job: &db.ClaimedJob{ID: testJobID}}
+	w = asrDo(t, h, "POST", "/api/v1/asr/claim", testRunnerToken, `{"runner":"r"}`)
+	if got := decodeBody[asrClaimResponse](t, w); w.Code != 200 || got.Reason != "claimed" || !got.Resumed ||
+		got.Job == nil || got.Job.ID != testJobID {
+		t.Errorf("resumed claim: %d %s", w.Code, w.Body)
 	}
 }
 
