@@ -61,7 +61,8 @@ separately as `unaligned_hyp_words`.
 | `nemo` | parakeet-tdt-0.6b-v2/v3, parakeet-tdt-1.1b, parakeet-ctc-*, canary-1b-v2 | 300 s | GPU-PB boosting tree, the same recipe as the production runner (key-phrases file, `depth_scaling` 2.0, `--bias-alpha` 2.5) |
 | `salm` | canary-qwen-2.5b | 38 s | names in the prompt |
 | `granite` | granite-speech-4.1-2b, granite-speech-5.0-2b | 60 s | `Keywords: …`, as on the model card |
-| `qwen3` | Qwen3-ASR-1.7B (`qwen-asr` package) | 300 s | `context=` (kwarg unverified; it fails loudly if wrong) |
+| `qwen3` | Qwen3-ASR-1.7B (`qwen-asr` 0.0.6) | 300 s | `context=` (one string, sent as the system message) |
+| `nemotron` | Nemotron 3.5 Transcribe 30B-A4B (NVFP4 GGUF) through a running `nemo-speech serve` (NeMo-Speech.cpp) | 1200 s | `Context terms: …` in the instruction |
 
 Every model is cut at the same places: silence midpoints from `prepare.py`, packed up
 to the window length. Differences in the results therefore come from the model, not
@@ -88,7 +89,15 @@ run.
   - `nemo` → production's `C:\Program Files\earmark-asr\venv` (NeMo 2.7.3).
   - `granite` → `C:\Program Files\earmark-asr-pilot\venv-granite`.
   - `salm` → `...\earmark-asr-pilot\venv-canary`.
-- **`qwen3` needs a new venv** (`qwen-asr`). That is a homelab-ansible change.
+- **`qwen3` and `nemotron`** need the runtimes from the homelab-ansible role
+  `asr_bench_windows` (jedwards1230/homelab-ansible#482):
+  - `C:\Program Files\earmark-bench\venv-qwen3` (torch cu130 + `qwen-asr`), with Qwen weights in
+    `C:\ProgramData\earmark-bench\hf`;
+  - NeMo-Speech.cpp under `C:\Program Files\earmark-bench\nemo-speech`, with the two Nemotron
+    GGUFs in `C:\ProgramData\earmark-bench\models\nemotron-3.5-transcribe`.
+
+  For `nemotron`, start `nemo-speech serve --asr-model <NVFP4.gguf> --host 127.0.0.1 --port 8080`
+  first. `run.py` talks to it over HTTP, so any venv with numpy can drive it.
 - **Audio.** The work dir (`core` is ~520 MB of 16 kHz WAV) is copied over with
   `win_copy`. `run.py` reads WAV with the stdlib, so no backend venv needs an audio
   library.
