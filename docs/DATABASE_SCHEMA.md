@@ -1,6 +1,6 @@
 # Database Schema Reference
 
-> **See CONTRACT.md §§1.1, 1.2, 1.4, 1.5, 1.6, 1.8, 1.9, 1.12, 2.15, 2.17, 2.20 and 3 for authoritative definitions.**
+> **See CONTRACT.md §§1.1, 1.2, 1.4, 1.5, 1.6, 1.8, 1.9, 1.11, 1.12, 2.15, 2.17, 2.20 and 3 for authoritative definitions.**
 > This document summarises the current schema; CONTRACT.md wins on any discrepancy.
 
 ## Migrations
@@ -27,7 +27,11 @@ version is in `goose_db_version`.
 | 13 | `00013_audit_lineage.sql` | `judge_passes` (per transcript × judge recipe; `legacy` rows backfilled) and `transcript_archive` (a requeue's replaced transcript); on `transcript_findings`: `judge_pass_id`, `fn_call_id`, `origin_transcript_id` (filled on insert, frozen), generated `correction_key`, `duplicate_of`, the `duplicate` patch state; `finding_events.anchor_offset` + the `transcript_findings_record_reanchor` trigger; transitions read `earmark.reason`; `stale_work` propose arm skips duplicates |
 | 14 | `00014_finding_labels_scorecard.sql` | `finding_labels` (append-only quality labels; generated `correction_key` via `finding_correction_key()` and `target`); views `finding_label_current`, `recipe_scorecard`, `decide_scorecard`; Down refuses while labels exist unless `earmark.allow_data_loss = 'on'` |
 | 15 | `00015_decide_duplicates.sql` | `finding_events.outcome` gains `duplicate` (CHECK: a duplicate decision names its representative); `finding_events.related_finding_id` (plain UUID, no FK) + partial index `finding_events_related_idx`. Locks `finding_events` only; the representative CHECK is `NOT VALID` so Up after an opted-in Down succeeds; Down takes the lock before its refusal check. Merges after 14 (jedwards1230/earmark#193) |
+| 17 | `00017_asr_pilot.sql` | `pilot_transcripts` (second-ASR pilot output, written by the since-removed `runner/pilot.py`) and `finding_asr_votes`; see 23 |
 | 22 | `00022_runner_reports.sql` | `runner_reports` (the latest ASR runner self-report per runner identity, written by the HTTP heartbeat) + `runner_reports_reported_at_idx`. New table only; Down drops it unguarded (the next heartbeat re-sends every row). No version 20 (goose allows gaps); merge order jedwards1230/earmark#242 → #243 (00021) → #244 (00022) → #245 (00023) |
+| 23 | `00023_pilot_texts.sql` | `pilot_texts` (the pilot rows' id, track, model, revision, scope, raw text and created_at, copied verbatim); `finding_asr_votes.model_revision` (and `model_id`) set from each vote's pilot row, its foreign key moved to `pilot_texts`; `pilot_transcripts` dropped. Down recreates it empty and refuses while either table has rows unless `earmark.allow_data_loss = 'on'`. Follows 21 and 22 (jedwards1230/earmark#243, #244) |
+
+Versions not listed here (16, 18–21) are in CONTRACT §1.8's table.
 
 New schema = a new numbered file. Never edit a shipped migration. Run the
 Postgres proofs locally with:
@@ -928,6 +932,41 @@ of a dead runner survives). Every message is capped at 1000 characters and
 redacted by the runner before it is sent (tokens, `Bearer`, URL passwords,
 `password=`-style pairs). No foreign keys.
 
+### 17. `pilot_texts` / `finding_asr_votes` — Retired second-ASR pilot (CONTRACT §1.11)
+
+What the decide step still reads from the finished second-ASR pilot. Nothing
+writes either table. The full `pilot_transcripts` table (segments, timings,
+VRAM) was dropped by migration 23; its last contents are in a `pg_dump` on
+nas-1 (path and sha256 in CONTRACT §1.11).
+
+```sql
+CREATE TABLE pilot_texts (
+    id                       BIGINT      PRIMARY KEY,   -- = the former pilot_transcripts id
+    file_path                TEXT        NOT NULL,
+    production_transcript_id UUID        NOT NULL REFERENCES transcripts (id) ON DELETE CASCADE,
+    model_id                 TEXT        NOT NULL,
+    model_revision           TEXT        NOT NULL,
+    scope                    TEXT        NOT NULL DEFAULT 'full',  -- full | findings
+    raw_text                 TEXT        NOT NULL,
+    created_at               TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (file_path, model_id, model_revision, scope)
+);
+-- index: pilot_texts_production_idx (production_transcript_id)
+
+-- finding_asr_votes: one second-ASR vote per (finding, pilot row)
+--   finding_id → transcript_findings (ON DELETE CASCADE)
+--   pilot_transcript_id → pilot_texts (ON DELETE CASCADE)
+--   model_id, model_revision (the pilot row's), chunk_text_sha256, span_start_sec/span_end_sec,
+--   vote (heard_replacement | heard_original | neither | unmappable | style_only),
+--   heard_text, detail JSONB (detail.rule = the vote procedure), created_at, updated_at
+--   UNIQUE (finding_id, pilot_transcript_id)
+```
+
+The spelling pass reads the newest `full` row per (track, model) of a book
+(`db.StreamPilotText`); the audio-vote rung reads the votes
+(`db.AudioVoteWork`, `db.CurrentASRVotes`). A requeue deletes a track's
+pilot texts and, through them, their votes (`earmark requeue` warns first).
+
 ## Relationships
 
 ```
@@ -945,6 +984,8 @@ transcript_archive.transcript_id ←·· transcript_findings.origin_transcript_i
         (1) ←── fn_calls (N, via nullable recipe_id)
 fn_calls (1) ←── fn_calls (N cache-hit rows, via cached_from)
 transcripts (1) ←── chunk_scan (N, ON DELETE CASCADE; addressed by chunk_index + text hash)
+transcripts (1) ←── pilot_texts (N, ON DELETE CASCADE) (1) ←── finding_asr_votes (N, ON DELETE CASCADE)
+transcript_findings (1) ←── finding_asr_votes (N, ON DELETE CASCADE)
 recipes (1) ←── chunk_scan (N);  fn_calls (1) ←── chunk_scan (N, nullable fn_call_id)
 ```
 

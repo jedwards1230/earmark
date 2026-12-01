@@ -209,7 +209,7 @@ config:
   #       embed:   {expected_model: nomic-embed-text, revision: "sha256:0a109f422b47"}
   # audio_vote configures `earmark decide --audio-vote` (CONTRACT §2.19
   # "Audio-vote rung"): the vote rule it counts and the second-ASR pilot models
-  # (pilot_transcripts.model_id + model_revision) that must all agree, at least
+  # (finding_asr_votes.model_id + model_revision) that must all agree, at least
   # two. Without it the rung refuses to run unless given --audio-rule and
   # --audio-model. The pilots this deployment runs:
   #     audio_vote:

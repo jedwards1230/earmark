@@ -836,3 +836,91 @@ func TestRunnerReportsMigration(t *testing.T) {
 		t.Error("resetSQL must drop runner_reports (every migration-created table is reset)")
 	}
 }
+
+// TestPilotTextsMigration pins 00023 (CONTRACT §1.11): lock timeout, then
+// transcripts, pilot_transcripts and finding_asr_votes locked ACCESS EXCLUSIVE
+// in that order (DROP TABLE pilot_transcripts removes transcripts' RI
+// triggers) before any DDL; pilot_texts keeps the ids, the scope CHECK, the
+// unique key and the cascade from the production transcript; the votes get
+// model_revision (and model_id) from their pilot row before it is dropped,
+// and their foreign key moves to pilot_texts. Down refuses unless
+// earmark.allow_data_loss is on, locks before the check, and restores 17's
+// pilot_transcripts and foreign key; resetSQL drops pilot_texts.
+func TestPilotTextsMigration(t *testing.T) {
+	b, err := migrationFiles.ReadFile("migrations/00023_pilot_texts.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawUp, rawDown, ok := strings.Cut(string(b), "-- +goose Down")
+	if !ok {
+		t.Fatal("no Down section")
+	}
+	up, down := norm(stripSQLComments(rawUp)), norm(stripSQLComments(rawDown))
+	i := strings.Index(up, "SET LOCAL lock_timeout = '5s';")
+	l := strings.Index(up, "LOCK TABLE transcripts, pilot_transcripts, finding_asr_votes IN ACCESS EXCLUSIVE MODE;")
+	c := strings.Index(up, "CREATE ")
+	if i < 0 || l < i || c < l {
+		t.Error("Up: want lock_timeout, then LOCK transcripts, pilot_transcripts, finding_asr_votes, before any DDL")
+	}
+	steps := []string{
+		"CREATE TABLE pilot_texts",
+		"INSERT INTO pilot_texts (id, file_path, production_transcript_id, model_id, model_revision, scope, raw_text, created_at) " +
+			"SELECT id, file_path, production_transcript_id, model_id, model_revision, scope, raw_text, created_at FROM pilot_transcripts;",
+		"ALTER TABLE finding_asr_votes ADD COLUMN model_revision TEXT;",
+		"SET model_id = p.model_id, model_revision = p.model_revision FROM pilot_transcripts p WHERE p.id = v.pilot_transcript_id;",
+		"ALTER TABLE finding_asr_votes ALTER COLUMN model_revision SET NOT NULL;",
+		"ALTER TABLE finding_asr_votes DROP CONSTRAINT finding_asr_votes_pilot_transcript_id_fkey;",
+		"ALTER TABLE finding_asr_votes ADD CONSTRAINT finding_asr_votes_pilot_text_fkey FOREIGN KEY (pilot_transcript_id) REFERENCES pilot_texts (id) ON DELETE CASCADE;",
+		"DROP TABLE pilot_transcripts;",
+	}
+	at := 0
+	for _, want := range steps {
+		n := strings.Index(up[at:], want)
+		if n < 0 {
+			t.Errorf("00023 Up is missing %q (or it is out of order)", want)
+			continue
+		}
+		at += n + len(want)
+	}
+	for _, want := range []string{
+		"id BIGINT PRIMARY KEY",
+		"production_transcript_id UUID NOT NULL REFERENCES transcripts (id) ON DELETE CASCADE",
+		"scope TEXT NOT NULL DEFAULT 'full' CONSTRAINT pilot_texts_scope_valid CHECK (scope IN ('full', 'findings'))",
+		"raw_text TEXT NOT NULL",
+		"created_at TIMESTAMPTZ NOT NULL DEFAULT now()",
+		"CONSTRAINT pilot_texts_track_model_unique UNIQUE (file_path, model_id, model_revision, scope)",
+		"CREATE INDEX pilot_texts_production_idx ON pilot_texts (production_transcript_id);",
+	} {
+		if !strings.Contains(up, want) {
+			t.Errorf("00023 Up is missing %q", want)
+		}
+	}
+	if strings.Contains(up, "segments") || strings.Contains(up, "updated_at") {
+		t.Error("00023 Up must not carry segments over, nor touch a vote's updated_at (the rung orders by it)")
+	}
+	lk := strings.Index(down, "LOCK TABLE transcripts, pilot_texts, finding_asr_votes IN ACCESS EXCLUSIVE MODE;")
+	if dk := strings.Index(down, "DO $$"); lk < 0 || dk < lk {
+		t.Error("00023 Down must lock its tables before the refusal check (no row may land between count and drop)")
+	}
+	for _, want := range []string{
+		"SET LOCAL lock_timeout = '5s'",
+		"refusing to roll back migration 23",
+		"current_setting('earmark.allow_data_loss', true)",
+		"DELETE FROM finding_asr_votes;",
+		"CREATE TABLE pilot_transcripts",
+		"CONSTRAINT pilot_transcripts_segments_array CHECK (jsonb_typeof(segments) = 'array')",
+		"CONSTRAINT pilot_transcripts_track_model_unique UNIQUE (file_path, model_id, model_revision, scope)",
+		"CREATE INDEX pilot_transcripts_production_idx ON pilot_transcripts (production_transcript_id);",
+		"CREATE INDEX pilot_transcripts_model_idx ON pilot_transcripts (model_id, model_revision);",
+		"ALTER TABLE finding_asr_votes ADD CONSTRAINT finding_asr_votes_pilot_transcript_id_fkey FOREIGN KEY (pilot_transcript_id) REFERENCES pilot_transcripts (id) ON DELETE CASCADE;",
+		"ALTER TABLE finding_asr_votes DROP COLUMN model_revision;",
+		"DROP TABLE pilot_texts;",
+	} {
+		if !strings.Contains(down, want) {
+			t.Errorf("00023 Down is missing %q", want)
+		}
+	}
+	if !strings.Contains(resetSQL, "DROP TABLE    IF EXISTS pilot_texts") {
+		t.Error("resetSQL is missing pilot_texts (every migration-created object is reset)")
+	}
+}

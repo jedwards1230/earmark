@@ -2,7 +2,7 @@ package db
 
 // Postgres proof of the spelling pass's per-book loaders: scoped to one book
 // directory with LIKE metacharacters escaped, live findings only, the newest
-// full pilot transcript per (track, model), and the caps enforced.
+// full pilot text per (track, model), and the caps enforced.
 
 import (
 	"context"
@@ -94,9 +94,9 @@ func TestIntegrationSpellingLoaders(t *testing.T) {
 	}
 
 	pilot := func(tID, path, model, rev, scope, text string) {
-		if _, err := d.pool.Exec(ctx, `INSERT INTO pilot_transcripts (file_path, production_transcript_id, backend,
-			model_id, model_revision, scope, has_word_times, segments, raw_text)
-			VALUES ($1, $2, 'b', $3, $4, $5, false, '[]', $6)`, path, tID, model, rev, scope, text); err != nil {
+		if _, err := d.pool.Exec(ctx, `INSERT INTO pilot_texts (id, file_path, production_transcript_id,
+			model_id, model_revision, scope, raw_text)
+			SELECT COALESCE(max(id), 0) + 1, $1, $2, $3, $4, $5, $6 FROM pilot_texts`, path, tID, model, rev, scope, text); err != nil {
 			t.Fatalf("seed pilot: %v", err)
 		}
 	}

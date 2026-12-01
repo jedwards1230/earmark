@@ -165,7 +165,7 @@ func TestRun_WarnsAboutPilotRows(t *testing.T) {
 	if err := run(context.Background(), &out, f, "Dune", options{}); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(out.String(), "3 ASR-pilot transcript(s) and 41 asr vote(s)") || len(f.ids) != 1 || f.ids[0] != "j1" {
+	if !strings.Contains(out.String(), "3 ASR-pilot text(s) and 41 asr vote(s)") || len(f.ids) != 1 || f.ids[0] != "j1" {
 		t.Errorf("no pilot warning (ids %v):\n%s", f.ids, out.String())
 	}
 	f.ids = nil
