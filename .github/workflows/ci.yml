@@ -87,12 +87,13 @@ jobs:
           python-version: "3.12"
 
       - name: Install test dependencies
-        # test_runner.py and test_pilot.py import only stdlib + psycopg2 (no
-        # torch/NeMo/transformers), so the GPU runtime stack is not needed.
+        # test_runner.py and test_pilot.py import only stdlib + psycopg2, and
+        # bench/asr/test_bench.py only stdlib (no torch/NeMo/transformers), so
+        # the GPU runtime stack is not needed.
         run: pip install psycopg2-binary pytest
 
       - name: Run runner unit tests
-        run: python -m pytest runner/test_runner.py runner/test_pilot.py -v
+        run: python -m pytest runner/test_runner.py runner/test_pilot.py bench/asr/test_bench.py -v
 
   lint:
     name: Lint

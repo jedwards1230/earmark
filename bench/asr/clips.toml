@@ -1,0 +1,35 @@
+# ASR bench clip set: public-domain books in the library, scored against Project
+# Gutenberg text. `dir` is the book's directory under the books root, as it appears
+# in transcription_jobs.file_path after the "/books/" prefix; `core` names tracks
+# by their " - NN - " number.
+#
+# Sets:
+#   core — two whole chapters per book, 4.7 h. Whole tracks on purpose: long-form
+#          drift, skipped passages and window seams are what production hits.
+#   full — every track of the four books (111 tracks, 52.8 h).
+#
+# Edition notes (narration must match the reference, or the "errors" are edits):
+#   frankenstein — the Audible edition (Dan Stevens) reads the 1831 revision (PG 84):
+#                  production scores 1.2% WER against it, 12.1% against the 1818
+#                  text (PG 41445). Its tracks are still split into three volumes.
+#   dorian-gray  — 20 chapters + preface = the 1891 book (PG 174), not 1890 (PG 4078).
+
+[books.frankenstein]
+gutenberg = 84
+dir = "audio-libation/Mary Shelley/Frankenstein"
+core = ["07", "19"]
+
+[books.dracula]
+gutenberg = 345
+dir = "audio-libation/Bram Stoker/Dracula"
+core = ["05", "14"]
+
+[books.dorian-gray]
+gutenberg = 174
+dir = "audio-libation/Oscar Wilde/The Picture of Dorian Gray [B075VF1R27]"
+core = ["03", "16"]
+
+[books.worm-ouroboros]
+gutenberg = 67090
+dir = "audio-libation/E. R. Eddison/The Worm Ouroboros [B07CMCG4RL]"
+core = ["02", "08"]
