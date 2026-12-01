@@ -1835,8 +1835,14 @@ row"}` (`db.FnCallPrunedMarker`) when, and only when:
 c.cache_hit AND c.cached_from IS NOT NULL AND c.error_class IS NULL
 AND c.created_at < <now() - --older-than> AND c.input <> <marker>
 AND EXISTS (SELECT 1 FROM fn_calls s WHERE s.id = c.cached_from
-            AND NOT s.cache_hit AND s.output IS NOT NULL AND s.input <> <marker>)
+            AND NOT s.cache_hit AND s.error_class IS NULL AND s.output IS NOT NULL
+            AND s.input <> <marker>
+            AND s.input = c.input AND s.output = c.output)
 ```
+
+The last line makes the marker's claim checked rather than assumed: the
+writers copy both bodies, but nothing in the schema enforces it, so a hit
+whose bodies differ from its source's keeps them.
 
 - **Never a source row, never a delete.** A non-hit row's `output` is the cache
   entry: NULLing or replacing it would make the lookup miss, and the next paid

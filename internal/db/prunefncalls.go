@@ -33,8 +33,12 @@ const FnCallPrunedMarker = `{"pruned": "cache_hit; body on cached_from row"}`
 //     an error row);
 //   - it is older than the cutoff and not already pruned;
 //   - its source row still holds the body: a successful non-hit row with an
-//     output, not itself a marker. A hit whose source cannot answer for it
-//     keeps its own copy.
+//     output, not itself a marker;
+//   - and holds THE SAME body: both of the hit's bodies are JSONB-equal to the
+//     source's, so the marker's "body on cached_from row" is checked, not
+//     assumed (the writers copy them, but nothing in the schema enforces it).
+//
+// A hit whose source cannot answer for it keeps its own copy.
 const fnCallPruneEligibleSQL = `
 	    c.cache_hit
 	AND c.cached_from IS NOT NULL
@@ -44,8 +48,11 @@ const fnCallPruneEligibleSQL = `
 	AND EXISTS (SELECT 1 FROM fn_calls s
 	             WHERE s.id = c.cached_from
 	               AND NOT s.cache_hit
+	               AND s.error_class IS NULL
 	               AND s.output IS NOT NULL
-	               AND s.input <> $2::jsonb)`
+	               AND s.input <> $2::jsonb
+	               AND s.input = c.input
+	               AND s.output = c.output)`
 
 // fnCallPruneHeadSQL pins a run: the database's clock (cutoff = now() minus
 // $1 microseconds), the ceiling id the walk stops at, and the table's on-disk

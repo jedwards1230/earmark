@@ -180,8 +180,10 @@ func TestRun_WindowErrorStops(t *testing.T) {
 	if got := strings.Join(f.calls, ","); got != "prune,prune" {
 		t.Errorf("calls = %s, want a stop at the failing window and no VACUUM", got)
 	}
-	if !strings.Contains(out.String(), "Updated 4 row(s) in 1 window(s)") {
-		t.Errorf("progress not reported:\n%s", out.String())
+	for _, want := range []string{"ids (70, 90]: outcome unknown", "Updated 4 row(s) in 1 window(s)"} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("output missing %q:\n%s", want, out.String())
+		}
 	}
 }
 

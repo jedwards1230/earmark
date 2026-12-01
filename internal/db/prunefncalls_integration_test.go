@@ -93,6 +93,10 @@ func TestIntegrationPruneFnCalls(t *testing.T) {
 		t.Fatal(err)
 	}
 	hitN := call("should_apply", "n", "", `{"noul":0.5}`, old, &srcN)
+	// Hits whose bodies differ from their source's (the schema allows it): the
+	// marker would claim a body the source does not hold, so they keep theirs.
+	hitDiffOut := call("should_apply", "a", "", `{"noul":0.5}`, old, &srcA)
+	hitDiffIn := call("should_apply", "a-other", "", `{"noul":0.91}`, old, &srcA)
 
 	// A chunk_scan row citing a hit row: the foreign key keeps resolving.
 	if _, err := d.pool.Exec(ctx, `
@@ -154,7 +158,7 @@ func TestIntegrationPruneFnCalls(t *testing.T) {
 	}
 
 	pruned := map[int64]bool{hitA1: true, hitA2: true, hitJ: true}
-	for _, id := range []int64{srcA, hitA1, hitA2, hitNew, hitErr, errRow, lone, srcJ, hitJ, srcN, hitN} {
+	for _, id := range []int64{srcA, hitA1, hitA2, hitNew, hitErr, errRow, lone, srcJ, hitJ, srcN, hitN, hitDiffOut, hitDiffIn} {
 		var isMarker bool
 		if err := d.pool.QueryRow(ctx, `
 			SELECT input = $2::jsonb AND output IS NOT DISTINCT FROM $2::jsonb FROM fn_calls WHERE id = $1`,

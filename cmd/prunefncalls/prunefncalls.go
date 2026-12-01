@@ -68,8 +68,9 @@ recipe, latency, created_at — and every reference to it stay.
 
 A row is pruned only when it is a successful cache hit older than
 --older-than, not already pruned, and its cached_from row is a successful
-non-hit row that still holds an output. Source rows, error rows and recent
-rows are never touched; nothing is deleted. A re-run updates nothing new.
+non-hit row that still holds an output and the SAME input and output (JSONB
+equality). Source rows, error rows and recent rows are never touched; nothing
+is deleted. A re-run updates nothing new.
 
 The walk goes over the primary key in windows of --batch ids, one short
 transaction each (lock_timeout 5s, statement_timeout 30s), up to the highest
@@ -207,6 +208,9 @@ func walk(ctx context.Context, out io.Writer, p Pruner, scope db.FnCallPruneScop
 		hi := min(lo+o.batch, end)
 		b, err := p.PruneFnCallBodies(ctx, scope.Cutoff, lo, hi)
 		if err != nil {
+			// The commit may have landed with its reply lost: this window is
+			// not counted above, and a re-run settles it (pruned rows are skipped).
+			pf("  ids (%d, %d]: outcome unknown (not counted below) — re-run to settle it\n", lo, hi)
 			return t, err
 		}
 		t.windows++

@@ -22,12 +22,16 @@ func TestPruneFnCallsSQL_Shape(t *testing.T) {
 	if !strings.Contains(pruneFnCallsSQL, "SET input = $2::jsonb, output = $2::jsonb\n") {
 		t.Errorf("pruneFnCallsSQL must set only input and output, to the bound marker:\n%s", pruneFnCallsSQL)
 	}
-	for _, banned := range []string{"DELETE ", "INSERT ", "TRUNCATE ", "DROP ", "CACHE_HIT =", "CACHED_FROM =", "ERROR_CLASS =", "S.OUTPUT =", "S.INPUT ="} {
+	for _, banned := range []string{"DELETE ", "INSERT ", "TRUNCATE ", "DROP ", "CACHE_HIT =", "CACHED_FROM =", "ERROR_CLASS ="} {
 		for name, sql := range map[string]string{"pruneFnCallsSQL": pruneFnCallsSQL, "fnCallPruneScopeSQL": fnCallPruneScopeSQL} {
 			if strings.Contains(strings.ToUpper(sql), banned) {
 				t.Errorf("%s must not contain %q:\n%s", name, banned, sql)
 			}
 		}
+	}
+	// One SET clause, on the target row c — never on the source s.
+	if strings.Count(upper, " SET ") != 1 {
+		t.Errorf("pruneFnCallsSQL must have exactly one SET clause:\n%s", pruneFnCallsSQL)
 	}
 	if !strings.Contains(pruneFnCallsSQL, "c.id > $3 AND c.id <= $4") {
 		t.Errorf("pruneFnCallsSQL must be scoped to one id window:\n%s", pruneFnCallsSQL)
@@ -40,8 +44,12 @@ func TestPruneFnCallsSQL_Shape(t *testing.T) {
 		"c.input <> $2::jsonb",
 		"s.id = c.cached_from",
 		"NOT s.cache_hit",
+		"s.error_class IS NULL",
 		"s.output IS NOT NULL",
 		"s.input <> $2::jsonb",
+		// The marker's claim is checked: the source holds the same bodies.
+		"s.input = c.input",
+		"s.output = c.output",
 	} {
 		if !strings.Contains(fnCallPruneEligibleSQL, must) {
 			t.Errorf("eligibility predicate lacks %q:\n%s", must, fnCallPruneEligibleSQL)

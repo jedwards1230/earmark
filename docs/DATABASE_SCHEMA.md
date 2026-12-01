@@ -575,8 +575,8 @@ A cache-hit row copies both bodies from its `cached_from` row. `earmark
 prune-fn-calls` (dry-run unless `--yes`; CONTRACT §1.9 "Pruning cache-hit
 bodies") overwrites `input` and `output` of successful cache-hit rows older than
 `--older-than` (default 24h) with `{"pruned": "cache_hit; body on cached_from
-row"}`, only while the `cached_from` row is a non-hit row that still has an
-output. It never touches a non-hit row (that would poison the cache slot), never
+row"}`, only while the `cached_from` row is a successful non-hit row that still
+holds the same `input` and `output` (JSONB equality). It never touches a non-hit row (that would poison the cache slot), never
 changes another column and never deletes: four foreign keys point here
 (`cached_from`, `finding_events.fn_call_id`, `transcript_findings.fn_call_id`,
 `chunk_scan.fn_call_id`). A pruned row's bodies are on its `cached_from` row.
