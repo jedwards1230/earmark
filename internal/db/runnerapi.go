@@ -201,8 +201,10 @@ type RunnerControlState struct {
 	ArbiterYield         bool
 	ArbiterYieldAt       *time.Time
 	DesiredRunnerVersion *string
-	RunnerUpdateState    *string
-	RunnerVersion        *string
+	// DesiredRunnerVersionSource: "operator", "follow" or nil (migration 00021).
+	DesiredRunnerVersionSource *string
+	RunnerUpdateState          *string
+	RunnerVersion              *string
 	// GPUParked is runner_gpu_parked: nil = not stamped (treat as NOT parked).
 	GPUParked *bool
 	// HeartbeatAgeSeconds is now() - runner_heartbeat_at; nil = never stamped.
@@ -222,7 +224,8 @@ func (db *DB) RunnerControl(ctx context.Context) (RunnerControlState, error) {
 	err := db.pool.QueryRow(ctx, `
 		SELECT COALESCE(rc.paused, false), rc.run_limit, rc.phase,
 		       COALESCE(rc.arbiter_yield, false), rc.arbiter_yield_at,
-		       rc.desired_runner_version, rc.runner_update_state, rc.runner_version,
+		       rc.desired_runner_version, rc.desired_runner_version_source,
+		       rc.runner_update_state, rc.runner_version,
 		       rc.runner_gpu_parked,
 		       EXTRACT(EPOCH FROM (now() - rc.runner_heartbeat_at))::float8,
 		       EXISTS (SELECT 1 FROM transcription_jobs
@@ -231,7 +234,7 @@ func (db *DB) RunnerControl(ctx context.Context) (RunnerControlState, error) {
 		  LEFT JOIN runner_control rc ON rc.id = 1`, RunnerMaxAttempts).Scan(
 		&st.Paused, &st.RunLimit, &phase,
 		&st.ArbiterYield, &st.ArbiterYieldAt,
-		&st.DesiredRunnerVersion, &st.RunnerUpdateState, &st.RunnerVersion,
+		&st.DesiredRunnerVersion, &st.DesiredRunnerVersionSource, &st.RunnerUpdateState, &st.RunnerVersion,
 		&st.GPUParked, &st.HeartbeatAgeSeconds, &st.PendingWork)
 	if err != nil {
 		return RunnerControlState{}, fmt.Errorf("read runner control: %w", err)
@@ -277,20 +280,34 @@ var RunnerReportedUpdateStates = map[string]bool{"updating": true, "success": tr
 
 // SetRunnerUpdateState records a self-update transition (_set_update_state).
 // errMsg is stored as runnerErrorText; nil clears it.
-func (db *DB) SetRunnerUpdateState(ctx context.Context, state string, errMsg *string) error {
+//
+// version is the target the transition belongs to (CONTRACT §1.4 "Following
+// the server version"): when non-nil the write applies only while
+// desired_runner_version IS NOT DISTINCT FROM it, so a runner finishing an
+// attempt at a target that was replaced meanwhile (by the follower or an
+// operator) cannot stamp the new target updating/success/failed. nil is the
+// legacy unconditional write (runners that predate the field). Reports whether
+// the row was written; a target mismatch (or a missing row) is not an error.
+func (db *DB) SetRunnerUpdateState(ctx context.Context, state string, errMsg, version *string) (bool, error) {
 	if !RunnerReportedUpdateStates[state] {
-		return fmt.Errorf("invalid runner update state %q", state)
+		return false, fmt.Errorf("invalid runner update state %q", state)
 	}
 	if errMsg != nil {
 		t := runnerErrorText(*errMsg)
 		errMsg = &t
 	}
-	if _, err := db.pool.Exec(ctx, `
+	// NUL-free like every runner-sent string; Postgres text rejects U+0000
+	// (a real tag or SHA never carries one).
+	version = dropNULPtr(version)
+	ct, err := db.pool.Exec(ctx, `
 		UPDATE runner_control SET runner_update_state = $1,
-		       runner_update_error = $2, runner_update_at = now()`, state, errMsg); err != nil {
-		return fmt.Errorf("set runner update state: %w", err)
+		       runner_update_error = $2, runner_update_at = now()
+		 WHERE $3::text IS NULL OR desired_runner_version IS NOT DISTINCT FROM $3::text`,
+		state, errMsg, version)
+	if err != nil {
+		return false, fmt.Errorf("set runner update state: %w", err)
 	}
-	return nil
+	return ct.RowsAffected() > 0, nil
 }
 
 // ClaimedJob is a job ClaimJob handed to the runner.

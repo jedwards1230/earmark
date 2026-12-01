@@ -40,6 +40,7 @@ type fakeASRStore struct {
 	status     string
 	resume     db.ArbiterResumeResult
 	schemaVer  int64
+	staleState bool  // SetRunnerUpdateState reports a target mismatch (not applied)
 	err        error // returned by every method when set
 	completeIn db.TranscriptResult
 	// claimHook, when set, runs inside ClaimJob with the handler's context.
@@ -71,9 +72,9 @@ func (f *fakeASRStore) SetRunnerGPUParked(_ context.Context, p bool) error {
 	return f.err
 }
 
-func (f *fakeASRStore) SetRunnerUpdateState(_ context.Context, s string, e *string) error {
-	f.rec("SetRunnerUpdateState", s, e)
-	return f.err
+func (f *fakeASRStore) SetRunnerUpdateState(_ context.Context, s string, e, v *string) (bool, error) {
+	f.rec("SetRunnerUpdateState", s, e, v)
+	return !f.staleState, f.err
 }
 
 func (f *fakeASRStore) ClaimJob(ctx context.Context, runner string) (db.ClaimResult, error) {
@@ -506,10 +507,10 @@ func TestASRControlMapping(t *testing.T) {
 	f := newFakeASR()
 	limit, age, parked := 3, 12.5, true
 	at := time.Date(2026, 11, 30, 10, 0, 0, 0, time.FixedZone("x", 3600))
-	ver, state := "v1.2.3", "requested"
+	ver, state, src := "v1.2.3", "requested", db.RunnerVersionSourceFollow
 	f.control = db.RunnerControlState{
 		Paused: true, RunLimit: &limit, Phase: "analyze", ArbiterYield: true, ArbiterYieldAt: &at,
-		DesiredRunnerVersion: &ver, RunnerUpdateState: &state, RunnerVersion: &ver,
+		DesiredRunnerVersion: &ver, DesiredRunnerVersionSource: &src, RunnerUpdateState: &state, RunnerVersion: &ver,
 		GPUParked: &parked, HeartbeatAgeSeconds: &age, PendingWork: true,
 	}
 	_, h := asrServer(f)
@@ -525,7 +526,7 @@ func TestASRControlMapping(t *testing.T) {
 		"paused": true, "runLimit": 3.0, "phase": "analyze", "arbiterYield": true,
 		"arbiterYieldAt": "2026-11-30T09:00:00Z", "pendingWork": true,
 		"desiredRunnerVersion": "v1.2.3", "runnerUpdateState": "requested", "runnerVersion": "v1.2.3",
-		"gpuParked": true, "heartbeatAgeSeconds": 12.5,
+		"gpuParked": true, "heartbeatAgeSeconds": 12.5, "desiredRunnerVersionSource": "follow",
 	}
 	for k, v := range want {
 		if got[k] != v {
@@ -541,7 +542,7 @@ func TestASRControlMapping(t *testing.T) {
 	w = asrDo(t, h, "GET", "/api/v1/asr/control", testRunnerToken, "")
 	got = nil
 	_ = json.Unmarshal(w.Body.Bytes(), &got)
-	for _, k := range []string{"runLimit", "arbiterYieldAt", "gpuParked", "heartbeatAgeSeconds", "runnerVersion"} {
+	for _, k := range []string{"runLimit", "arbiterYieldAt", "gpuParked", "heartbeatAgeSeconds", "runnerVersion", "desiredRunnerVersionSource"} {
 		if v, ok := got[k]; !ok || v != nil {
 			t.Errorf("%s = %v (present %v), want null", k, v, ok)
 		}
@@ -747,8 +748,37 @@ func TestASRSmallWritesMapping(t *testing.T) {
 	if f.args[0].([]any)[0] != "v9" || f.args[1].([]any)[0] != true {
 		t.Errorf("args %v", f.args)
 	}
-	if a := f.args[2].([]any); a[0] != "success" || a[1].(*string) != nil {
+	if a := f.args[2].([]any); a[0] != "success" || a[1].(*string) != nil || a[2].(*string) != nil {
 		t.Errorf("update-state args %v", a)
+	}
+}
+
+// TestASRUpdateStateVersion: the optional version is passed through as the
+// target the stamp belongs to (absent or null → nil, the legacy unconditional
+// write), and a stamp for a target that is no longer desired is still a 204.
+func TestASRUpdateStateVersion(t *testing.T) {
+	for _, tc := range []struct {
+		name, body string
+		want       *string
+		stale      bool
+	}{
+		{"legacy runner, no version", `{"state":"failed","error":"boom"}`, nil, false},
+		{"explicit null", `{"state":"failed","error":"boom","version":null}`, nil, false},
+		{"target-scoped", `{"state":"updating","error":null,"version":"v1.0.0"}`, sp("v1.0.0"), false},
+		{"target replaced meanwhile", `{"state":"failed","error":"boom","version":"v1.0.0"}`, sp("v1.0.0"), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFakeASR()
+			f.staleState = tc.stale
+			_, h := asrServer(f)
+			if w := asrDo(t, h, "PUT", "/api/v1/asr/update-state", testRunnerToken, tc.body); w.Code != http.StatusNoContent {
+				t.Fatalf("status %d: %s", w.Code, w.Body)
+			}
+			got := f.args[0].([]any)[2].(*string)
+			if (got == nil) != (tc.want == nil) || (got != nil && *got != *tc.want) {
+				t.Errorf("version passed = %v, want %v", got, tc.want)
+			}
+		})
 	}
 }
 

@@ -414,6 +414,9 @@ CREATE TABLE IF NOT EXISTS runner_control (
     runner_heartbeat_at TIMESTAMPTZ,  -- liveness stamp; runner writes it every poll cycle
     runner_version         TEXT,         -- tag the runner reports it is RUNNING (stamped on heartbeat)
     desired_runner_version TEXT,         -- tag the dashboard asks it to run (self-update target)
+    desired_runner_version_source TEXT   CHECK (desired_runner_version_source IS NULL OR
+                                            desired_runner_version_source IN ('operator','follow')),
+                                         -- who set it (00021): operator request | the server's own release
     runner_update_state    TEXT          CHECK (runner_update_state IS NULL OR runner_update_state IN
                                             ('idle','requested','updating','success','failed')),
     runner_update_error    TEXT,         -- failure detail for the last update attempt
@@ -443,10 +446,13 @@ INSERT INTO runner_control (id, paused) VALUES (1, false) ON CONFLICT (id) DO NO
   is **running** (stamped alongside the heartbeat; resolved from a
   `/opt/asr-runner/VERSION` file written by a self-update, else the
   `RUNNER_VERSION` env the ansible role renders from `asr_runner_source_ref`).
-  `desired_runner_version` is the tag the dashboard button asks it to run. Skew =
+  `desired_runner_version` is the tag the dashboard button asks it to run — or,
+  under `RUNNER_FOLLOW_SERVER_VERSION`, the server's own release tag
+  (`desired_runner_version_source`, see "Following the server version" below). Skew =
   `desired_runner_version` set and ≠ `runner_version`. The runner reads the
   desired version every poll cycle and, **between jobs** (no claimed job) and not
-  in `analyze` phase, fetches `runner/runner.py` at that tag from
+  in `analyze` phase, fetches `runner/runner.py` at that ref (a release tag, or a
+  full commit SHA — the ref must match `[A-Za-z0-9._-]+`) from
   `raw.githubusercontent.com` (mirroring the ansible `get_url`), runs it with
   `--self-check` (parse/import, no model load), atomically swaps it in (keeping a
   `.backup`), writes the `VERSION` file, and re-execs. Updating while `paused` is
@@ -458,8 +464,16 @@ INSERT INTO runner_control (id, paused) VALUES (1, false) ON CONFLICT (id) DO NO
   `success` (the re-exec'd new version stamped its version) | `failed`
   (`runner_update_error` carries why; the running version is unchanged — the swap
   is atomic and self-check-gated, so a broken candidate never replaces a good
-  one). No retry until the button is pressed again (which resets to `requested`).
-  `runner_update_at` timestamps the last transition. **Precondition:** the
+  one). No retry until the button is pressed again (which resets to `requested`)
+  — or, for a target the server is following, until the server's release changes
+  or an operator clears the request (see "Following the server version").
+  `runner_update_at` timestamps the last transition. **The runner's stamps are
+  target-scoped:** each carries the desired version it is attempting (or has
+  reached) and applies only `WHERE desired_runner_version IS NOT DISTINCT FROM`
+  it, so an attempt at a target that was replaced meanwhile (by the follower or
+  an operator) never marks the new target `updating` / `success` / `failed` — the
+  new target stays `requested` and is picked up on the next poll. A runner that
+  predates this stamps unconditionally (HTTP mode: no `version` field, §2.12.3). **Precondition:** the
   runner's install dir must be writable by the runner's user (the swap renames
   `runner.py.new` into it); a non-writable dir fails fast with an actionable
   `failed` error before any fetch, rather than a cryptic mid-swap `EACCES`.
@@ -661,6 +675,122 @@ The Go service exposes these write shapes (see §2.7 Control API):
 
 resume/run set `run_limit` **before** flipping `paused=false`, so the runner is
 never momentarily unbounded.
+
+#### Following the server version — `desired_runner_version_source` (migration 00021)
+
+With `RUNNER_FOLLOW_SERVER_VERSION=true` (§2.4; chart `mcp.runnerFollowServerVersion`)
+the server's own release becomes the runner's desired version, so merge → release →
+chart/image bump → the runner updates itself, with no re-pin on the runner host. It
+works for DB-mode and HTTP-mode runners alike because it is **materialised in
+`runner_control`**: the runner's self-update above is unchanged and reads the same
+`desired_runner_version` / `runner_update_state` either way.
+
+- **Writer.** `earmark mcp` with the HTTP transport (the deployed pod that also serves
+  the runner API; a stdio session never writes) runs one tick at startup and one every
+  60 s (`internal/runnerfollow`): one primary-key read of `runner_control`, and a write
+  only when the rules below call for one. Only a **release build** follows: the build
+  version must be `X.Y.Z` or `vX.Y.Z` (the release workflow stamps the image tag,
+  `X.Y.Z`); the tag requested is the git tag `vX.Y.Z`. `dev`, a `-dirty` build, a
+  pre-release suffix — anything else — writes nothing (logged once at startup).
+- **What it writes.** `desired_runner_version = 'vX.Y.Z'`,
+  `desired_runner_version_source = 'follow'`, `runner_update_state = 'requested'`,
+  `runner_update_error = NULL`, `runner_update_at = now()` — **never** `paused`,
+  `run_limit`, `phase`, `updated_at` or `updated_by`. `updated_by` is the other writers'
+  audit column (the batch coordinator, the pause controls, gpu-arbiter's legacy hold,
+  which its resume reads), so it is not the ownership marker; the source column is.
+- **Ownership — an operator request wins.** The operator writes
+  (`POST /api/v1/runner/update`, `/actions/runner-update`) set
+  `desired_runner_version_source = 'operator'`; a clear sets the version **and** the
+  source to `NULL` (state `idle`, except mid-attempt — see "Never mid-attempt"). The
+  follower writes only when
+  1. no version is desired (`desired_runner_version` NULL/empty — never set, or
+     cleared), or
+  2. the desired version is the follower's own (`source = 'follow'`) **and** the
+     server's tag is a **strictly newer** release than it.
+
+  So an operator's request (a commit SHA to test a branch, an older tag to roll back)
+  stands across any number of server releases until it is cleared; after a clear the
+  next tick (≤ 60 s) requests the server tag again. A desired version with source
+  `NULL` and a value — written by a server predating 00021 — counts as an operator's.
+- **No automatic retry loop — a clear is the retry.** Ticks never request the same tag
+  twice: once the follower's target ends `failed` (or `success`) no tick touches it
+  until the server's release changes or an operator requests something. **Clearing
+  re-arms following**: the clear empties the request, so the next tick (≤ 60 s)
+  requests the server tag again — the same tag that just failed included (a clear
+  while an attempt is in flight re-arms following only once that attempt is past the
+  in-flight bound — see "Never mid-attempt"). That is
+  deliberate: with following on, "clear" is the operator's "retry the server release",
+  not a dismissal. To stop the runner from following, pin a version (or turn
+  `RUNNER_FOLLOW_SERVER_VERSION` off) instead of clearing.
+- **Never mid-attempt.** While `runner_update_state = 'updating'` and
+  `runner_update_at` is younger than **15 minutes** (`db.RunnerUpdateInFlightBound`,
+  measured on the database clock) the follower writes nothing — not even into an empty
+  request: the runner is fetching / swapping / restarting into its target, and the
+  attempt finishes against it. Past the bound the attempt is presumed crashed (a runner
+  that dies mid-update never stamps `success` / `failed`), so a stale `updating` does
+  not block following forever. Together with the target-scoped stamps above, a release
+  landing mid-attempt is requested once the attempt ends, and a failure of the old
+  target never marks the new one. **A clear does not lift the guard.** A clear cannot
+  stop an attempt the runner already started (it has read its target and is fetching /
+  swapping), so `ClearRunnerUpdate` empties the request and its source but, while the
+  `updating` stamp is younger than the bound, keeps it — `runner_update_state` stays
+  `updating` and `runner_update_at` keeps the attempt's own timestamp (otherwise
+  `idle` and `now()`, as before). The follower therefore writes nothing into the
+  emptied request mid-swap. The attempt's closing stamp is target-scoped and the
+  request is now empty, so it does not land; following resumes (≤ 60 s) once the
+  stamp ages past the bound, i.e. at most 15 minutes after the attempt started.
+  Meanwhile the API reports `state: updating` with no desired version (the Models page
+  shows no update line without a desired version). An operator **request** (not a
+  clear) mid-attempt still overrides as before — it sets `requested` outright.
+- **Forward only.** Replacing its own target only with a *newer* release keeps two
+  replicas of different versions (a rolling update) from flapping the runner between
+  them. Rolling the server back therefore does **not** roll the runner back; pin the
+  older tag as an operator for that.
+- **Concurrency.** The write is a compare-and-set: it applies only if
+  `(desired_runner_version, desired_runner_version_source)` still holds what the tick
+  read and no attempt is in flight (`INSERT … ON CONFLICT (id) DO UPDATE … WHERE … IS
+  NOT DISTINCT FROM … AND NOT <in flight>`; a missing row is created). Any number of
+  replicas, a concurrent operator write and an attempt starting between the read and
+  the write are safe: at most one write lands, never over an operator's, never
+  mid-attempt. A failed tick is logged and retried on the next interval.
+- **Success marking is unchanged.** The runner stamps `updating` → `success` |
+  `failed` exactly as above (target-scoped); the source column is carried through
+  untouched.
+- **Rollout — every writer first.** Turn `RUNNER_FOLLOW_SERVER_VERSION` on only once
+  **every** `earmark mcp` replica (every server that serves `POST /api/v1/runner/update`
+  or the dashboard) runs a release that has it, i.e. ≥ the one that added migration
+  00021. A server predating 00021 writes `desired_runner_version` without touching
+  `desired_runner_version_source`, so an operator request made through it over a
+  follower-owned target keeps the `follow` marker and the follower can overwrite it
+  (operator precedence lost). The follower narrows this where it can: a value under a
+  `follow` marker that is not a `vX.Y.Z` release tag (a commit SHA) is one it could
+  never have written, so it is treated as a legacy writer's (an operator's) and left
+  alone. An older **release tag** pinned through a legacy server, though, is
+  indistinguishable from the follower's own target and is replaced by the newer
+  server release. Enable following in
+  a separate change after the upgrade has rolled out. The chart's mcp Deployment is
+  single-replica by default; its rolling update overlaps the old and new pod briefly,
+  and the follower's first write happens only after the new pod's startup tick, so the
+  only exposure is an operator write through the old pod in that overlap window.
+- **Readers.** `GET /api/v1/asr/control` returns `desiredRunnerVersionSource`;
+  `GET /api/v1/status` and `POST /api/v1/runner/update` return `runnerUpdate.desiredSource`
+  (§2.12); the Models page notes "(following the server release)". The runner logs the
+  source when it starts an update; its decision does not depend on it, so runners that
+  predate 00021 follow too.
+
+**What does not follow.** Self-update replaces `runner/runner.py` and nothing else.
+Everything the runner host's deployment tooling installs stays at whatever that tooling
+last applied: the Python venv and its packages (a `runner.py` that needs a new
+dependency cannot self-update into it — its `--self-check` fails the import and the
+update ends `failed`, the running file untouched), the gpu-arbiter gate helper, the
+stop/reap helpers, and the service wrapper's configuration and environment. A
+self-update **rollback to a runner tag that predates the HTTP API** (§2.12.3) on a host
+in HTTP mode silently falls back to `DATABASE_URL` if that is still set in the service
+env — it ignores `EARMARK_API_URL` / `EARMARK_RUNNER_TOKEN` and talks to Postgres
+directly again. With `DATABASE_URL` removed (the cutover step), such a candidate cannot
+even import (it reads `DATABASE_URL` at import time), so its `--self-check` fails and
+the update ends `failed` with the running file untouched. Remove `DATABASE_URL` after
+the HTTP cutover.
 
 #### gpu-arbiter yield — `runner_control.arbiter_yield` (migration 00018)
 
@@ -1391,6 +1521,7 @@ there is no other schema code. The version is recorded in `goose_db_version`.
 | 17 | `00017_asr_pilot.sql` | The second-ASR pilot (§1.11): `pilot_transcripts` (one row per track × model × revision × scope, written by `runner/pilot.py`; `production_transcript_id` → `transcripts(id) ON DELETE CASCADE`) and `finding_asr_votes` (one asr_vote per finding × pilot transcript — `heard_replacement`, `heard_original`, `neither`, `unmappable` or `style_only` — written by `earmark asr-pilot vote --yes`; cascades from both the finding and the pilot transcript). Two new tables, no ALTER, no backfill; the two foreign keys take SHARE ROW EXCLUSIVE on `transcript_findings` then `transcripts`, locked up front (`lock_timeout` 5s) in the order that cannot deadlock against a requeue (which row-locks transcripts, writes findings, then deletes transcripts). Down refuses while `pilot_transcripts` has rows unless `earmark.allow_data_loss = 'on'`. |
 | 18 | `00018_runner_arbiter_yield.sql` | (Version 16 is unused: it was planned for this migration, which merged after 17.) gpu-arbiter's own yield request (§1.4 "gpu-arbiter yield"): `runner_control.arbiter_yield BOOLEAN NOT NULL DEFAULT false` and `arbiter_yield_at TIMESTAMPTZ`, both `ADD COLUMN IF NOT EXISTS` (Down `DROP COLUMN IF EXISTS`). A constant default rewrites nothing; ACCESS EXCLUSIVE on the one-row `runner_control` only, `lock_timeout` 5s. |
 | 19 | `00019_finding_events_detail.sql` | The audio-vote rung's audit record (§2.17 "Version history", §2.19 "Audio-vote rung"): `finding_events.detail JSONB`, nullable, with `CHECK (detail IS NULL OR jsonb_typeof(detail) = 'object')` added `NOT VALID` (every existing row is NULL, so a validating scan under the lock would prove nothing). No default, no rewrite, no backfill; neither statement is `IF NOT EXISTS`-guarded (goose applies the version once, in one transaction); ACCESS EXCLUSIVE on `finding_events` for a moment, `lock_timeout` 5s; the append-only triggers are row triggers and do not fire for DDL. Ends 17's "nothing reads it in decide": the rung reads `finding_asr_votes`. Down refuses while any row carries a detail unless `earmark.allow_data_loss = 'on'`. |
+| 21 | `00021_runner_desired_version_source.sql` | (There is no version 20; goose allows gaps, as with 16. Versions are applied in order, so merge order is jedwards1230/earmark#242 → #243 (this, 21) → #244 (22) → #245 (23).) Who set the runner's desired version (§1.4 "Following the server version"): `runner_control.desired_runner_version_source TEXT`, nullable, `CHECK (… IS NULL OR … IN ('operator','follow'))`, `ADD COLUMN IF NOT EXISTS` (Down `DROP COLUMN IF EXISTS`). No default, no rewrite, no backfill — `NULL` reads as an operator's (or no) request. ACCESS EXCLUSIVE on the one-row `runner_control` only, `lock_timeout` 5s. |
 
 **Rules.** Schema changes are new numbered files; a migration that has shipped
 is never edited. **Migrations are merged and deployed strictly in version
@@ -2645,6 +2776,7 @@ All env var names are fixed. No synonyms, no alternatives.
 | `LIBRARY_COLLECTIONS` | no | JSON array describing each library root's shape, for the dashboard's author/title labels (see below). Empty → generic fallback. |
 | `CONTROL_API_TOKEN` | no | Bearer token required on the mutating control-API endpoints (§2.7). Empty → those endpoints fail closed (`503`); read endpoints are always open. |
 | `RUNNER_API_TOKEN` | no | Bearer token required on **every** ASR runner API route (`/api/v1/asr/*`, §2.12.3) — the runner's job protocol and gpu-arbiter's resume over HTTP. A separate secret from `CONTROL_API_TOKEN`; neither opens the other's routes, and `earmark mcp` **refuses to start** when both are set to the same value (the error names the two variables, never the value). Empty → every runner route fails closed (`503`) and runners stay on `DATABASE_URL`. Read by `earmark mcp` (chart: `secrets.runnerApiToken`). |
+| `RUNNER_FOLLOW_SERVER_VERSION` | no | `false`. When `true`, `earmark mcp` (HTTP transport only) makes **its own release tag** the runner's desired version: at startup and every 60 s it writes `desired_runner_version = v<X.Y.Z>`, `desired_runner_version_source = 'follow'`, `runner_update_state = 'requested'` into `runner_control`, so a release deployed to the cluster updates the runner with no runner-host re-pin (§1.4 "Following the server version"). Only a release build follows: a version that is not `X.Y.Z` / `vX.Y.Z` (a `dev` or dirty build) writes nothing. An operator request (`POST /api/v1/runner/update`, the dashboard) always wins until it is cleared. **Enable only once every `earmark mcp` replica runs a release ≥ the one that added it** (§1.4 "Following the server version", "Rollout"). Accepts `strconv.ParseBool` values; anything else is **fatal** at startup. Chart: `mcp.runnerFollowServerVersion`. |
 | `EVAL_MAX_FINDINGS_PER_CHUNK` | no | `12`. Cap on findings kept per chunk by the eval judge (highest-confidence retained; the judge over-flags). `<= 0` disables the cap. See §2.15. |
 | `EVAL_REASONING_EFFORT` | no | `auto`. The judge request's `reasoning_effort`, for every judge model. `auto`: `"none"` for local models, omitted when the model id contains `anthropic/`, `openrouter/` or `openai/` (aliases that hide the provider need `omit`); `omit`: never sent; any other value is sent verbatim. A propose model setting's `reasoning_effort` param outranks it. See §2.15. |
 | `EVAL_CHAT_TEMPLATE_KWARGS` | no | `auto`. The judge request's `chat_template_kwargs`, for every judge model. `auto`: `{"enable_thinking": false}` for local models, omitted when the model id contains `anthropic/`, `openrouter/` or `openai/` (aliases that hide the provider need `omit`); `omit`: never sent; a JSON object is sent verbatim. Anything else is a configuration error (the eval client fails to resolve). A propose model setting's `chat_template_kwargs` param outranks it. See §2.15. |
@@ -2977,7 +3109,7 @@ actions (`/actions/*`, guarded by the `HX-Request` header). It writes the
 | `PUT` | `/api/v1/pipeline/pause` | bearer | `{"paused":bool}` | `200` current state (`paused:false` resumes + clears bound) |
 | `POST` | `/api/v1/pipeline/run` | bearer | `{"limit":N}` (N≥1) | `202 {"paused":false,"runLimit":N}` — run N then auto-pause |
 | `DELETE` | `/api/v1/pipeline/run` | bearer | — | `200` clears the bounded run (`run_limit→NULL`) |
-| `POST` | `/api/v1/runner/update` | bearer | `{"version":"<tag>"}` (empty/omitted clears) | `202 {runningVersion,desiredVersion,state,updateAvailable,…}` — request the runner self-update to `<tag>` (sets `desired_runner_version` + `'requested'`); the runner performs the swap (§1.4) |
+| `POST` | `/api/v1/runner/update` | bearer | `{"version":"<tag or 40-char SHA>"}` (empty/omitted clears) | `202 {runningVersion,desiredVersion,desiredSource,state,updateAvailable,…}` — request the runner self-update to that ref (sets `desired_runner_version` + `'requested'`, source `operator`); the runner performs the swap (§1.4). An operator request wins over `RUNNER_FOLLOW_SERVER_VERSION` until cleared; clearing resumes following (§1.4 "Following the server version") |
 | `GET` | `/api/v1/openapi.yaml` | none | — | `200` this API's OpenAPI 3.1 contract (`application/yaml`), served verbatim from bytes embedded in the binary so a deployed instance is self-describing |
 | `*` | `/api/v1/asr/*` | runner bearer | JSON | The ASR runner API — the runner's claim / heartbeat / done / fail / release protocol and gpu-arbiter's resume, 13 operations under `RUNNER_API_TOKEN`: §2.12.3 |
 
@@ -3132,6 +3264,57 @@ curl -fsS -X POST https://<host>/api/v1/pipeline/run \
   -H "Authorization: Bearer $CONTROL_API_TOKEN" \
   -H 'Content-Type: application/json' -d '{"limit":1}'
 ```
+
+**Runner versions: try a branch, watch, roll back.** The runner self-updates to
+whatever `desired_runner_version` names (§1.4; on by default on the runner host,
+`RUNNER_SELF_UPDATE_ENABLED`). With `RUNNER_FOLLOW_SERVER_VERSION=true` the server keeps
+that at its own release tag; an operator request overrides it until cleared.
+
+Try a pull request's runner on the GPU host — pin the PR head's **full 40-character
+commit SHA** (a branch name has a `/`, which the runner's ref check refuses; the commit
+must be pushed to the repository the runner fetches from, `RUNNER_SOURCE_REPO`):
+
+```bash
+curl -fsS -X POST https://<host>/api/v1/runner/update \
+  -H "Authorization: Bearer $CONTROL_API_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"version":"<40-char sha>"}'
+```
+
+Watch it (open, no token) — `runnerUpdate` in the status:
+
+```bash
+curl -fsS https://<host>/api/v1/status | jq .runnerUpdate
+# {"runningVersion":"v0.51.0","desiredVersion":"<sha>","desiredSource":"operator",
+#  "state":"requested","updateAvailable":true,"updatedAt":"…"}
+```
+
+or, with the runner token, `GET /api/v1/asr/control` (`desiredRunnerVersion`,
+`desiredRunnerVersionSource`, `runnerUpdateState`, `runnerVersion`,
+`heartbeatAgeSeconds`). Expect `state` to go `requested` → `updating` → `success` and
+`runningVersion` to become the SHA within a poll interval or two (30 s by default) —
+but only **between jobs** and never in the `analyze` phase, so a job in flight or a
+batch analyze holds it. `failed` carries the reason in `error` (fetch error,
+`--self-check` failure — e.g. a missing dependency, a non-writable install dir); the
+running file is then unchanged. A `heartbeatAgeSeconds` that keeps growing after
+`updating` means the restarted runner is not coming back — check the host's service.
+The Models page shows the same line ("runner version: running … · requested …").
+
+Roll back:
+
+- **Back to following the server** — clear the request (`-d '{"version":""}'`, or
+  the dashboard's clear). With `RUNNER_FOLLOW_SERVER_VERSION` on, the server requests
+  its own release tag again within a minute and the runner updates to it; with it
+  off, the runner simply stays on what it runs now.
+- **Pin an older release** — `-d '{"version":"v0.50.0"}'`. It stays pinned across
+  server releases until cleared.
+
+The host's deployment tooling can still install `runner.py` at its own pinned ref.
+No follower tick re-requests a target that already ended `success` or `failed`, so
+after such a re-pin the runner stays on it until the next server release, or until an
+operator clears (→ the server tag is requested again: the clear is the retry) or pins. What self-update does **not**
+carry — the venv, the gate helper, the stop/reap helpers, the service wrapper's
+config — is listed under "What does not follow" in §1.4.
 
 **Dashboard mutating actions** (`/actions/*`) are the htmx-driven counterpart to
 the JSON API above: each is guarded by the `HX-Request` header (so a cross-origin
@@ -3452,10 +3635,10 @@ the status code alone, never the body (see Auth):
 | Method | Path | Body | Success |
 |---|---|---|---|
 | `GET` | `/api/v1/asr/info` | — | `200 {"apiVersion":1,"serverVersion":"<build>","schemaVersion":<goose version>,"features":[…]}` — discovery; `features` names the supported route groups: `control`, `heartbeat`, `gpu-parked`, `update-state`, `claim`, `jobs`, `arbiter-resume`. Replaces a client's direct check for migration 00018's columns (any server serving this route is far past 00018). |
-| `GET` | `/api/v1/asr/control` | — | `200 {"paused","runLimit","phase","arbiterYield","arbiterYieldAt","pendingWork","desiredRunnerVersion","runnerUpdateState","runnerVersion","gpuParked","heartbeatAgeSeconds"}` — one unlocked read of `runner_control` (missing row → not paused, `runLimit` null, `phase` `"idle"`, no yield, versions null; NULL phase → `"idle"`) plus `EXISTS (pending AND attempts < 3)`. `gpuParked` is `runner_gpu_parked` (only a definite `true` means parked); `heartbeatAgeSeconds` is `now() - runner_heartbeat_at` (null = never stamped); `arbiterYieldAt` RFC 3339. Advisory, like the runner's own reads. |
+| `GET` | `/api/v1/asr/control` | — | `200 {"paused","runLimit","phase","arbiterYield","arbiterYieldAt","pendingWork","desiredRunnerVersion","runnerUpdateState","runnerVersion","gpuParked","heartbeatAgeSeconds","desiredRunnerVersionSource"}` — one unlocked read of `runner_control` (missing row → not paused, `runLimit` null, `phase` `"idle"`, no yield, versions null; NULL phase → `"idle"`) plus `EXISTS (pending AND attempts < 3)`. `gpuParked` is `runner_gpu_parked` (only a definite `true` means parked); `heartbeatAgeSeconds` is `now() - runner_heartbeat_at` (null = never stamped); `arbiterYieldAt` RFC 3339; `desiredRunnerVersionSource` (added with migration 00021) is `operator`, `follow` or null — who set `desiredRunnerVersion` (§1.4 "Following the server version"), informational. Advisory, like the runner's own reads. |
 | `POST` | `/api/v1/asr/heartbeat` | `{"version":string}` | `204` — `runner_heartbeat_at = now()`, plus `runner_version` when `version` is non-empty (empty/absent = liveness only). |
 | `PUT` | `/api/v1/asr/gpu-parked` | `{"parked":bool}` (required) | `204` — `runner_gpu_parked = parked` (§1.4 "Acknowledgement"). |
-| `PUT` | `/api/v1/asr/update-state` | `{"state":"updating"\|"success"\|"failed","error":string\|null}` | `204` — `runner_update_state`, `runner_update_error` (NUL bytes dropped, truncated to 2000 characters), `runner_update_at = now()`. Any other state, `requested` and `idle` included (the control API's), → `400`. |
+| `PUT` | `/api/v1/asr/update-state` | `{"state":"updating"\|"success"\|"failed","error":string\|null,"version"?:string\|null}` | `204` — `runner_update_state`, `runner_update_error` (NUL bytes dropped, truncated to 2000 characters), `runner_update_at = now()`. Any other state, `requested` and `idle` included (the control API's), → `400`. `version` (optional, additive) is the target the transition belongs to: when present the write applies only `WHERE desired_runner_version IS NOT DISTINCT FROM version` and is otherwise a **no-op that still answers `204`** (the target was replaced meanwhile; nothing to retry — §1.4 "Following the server version"); absent or `null` is the legacy unconditional write (older runners). A server that predates the field ignores it (unknown fields are ignored) and writes unconditionally. |
 | `POST` | `/api/v1/asr/claim` | `{"runner"}` | `200 {"job":{"id","filePath","checksum","biasTerms":[string]\|null}\|null,"reason":"claimed"\|"paused"\|"run_limit"\|"empty","resumed":bool}` — the gated claim of §1.4 in **one transaction**: `runner_control` row `FOR UPDATE` (missing → not paused, unlimited); paused → `paused`; a job still `claimed` by this runner is recovered (§1.3 "Claim recovery": under 3 attempts it is returned with `attempts + 1` and `resumed:true`, `run_limit` untouched; at 3 it is failed and the claim continues); `run_limit ≤ 0` → `run_limit`; else the §1.3 claim (`FOR UPDATE SKIP LOCKED`, `attempts < 3`, oldest first) and, only when a row was claimed and the run is bounded, `run_limit - 1`. `biasTerms` is `book_metadata.bias_terms` for the track's directory, as stored (the runner strips/filters), read after the commit, best-effort (error → logged, null). |
 | `GET` | `/api/v1/asr/jobs/{id}` | — | `200 {"id","status"}`; `404` unknown job. |
 | `POST` | `/api/v1/asr/jobs/{id}/heartbeat` | `{"runner"}` | `204` stamped (`updated_at = now()` guarded on `status='claimed' AND claimed_by`); **`409 {"error":"claim lost"}`** when nothing matched. |
@@ -3531,8 +3714,10 @@ object is **additive-only within `apiVersion` 1**: clients MUST ignore unknown
 fields; the server MAY add fields, routes and `features` entries. A breaking
 change (a removed or renamed field, changed semantics, a changed status code)
 needs a new `apiVersion` **and** a new path prefix. Planned scope — runner
-configuration served by the server, the runner following the server's version —
-arrives as new fields, features and routes, never as changes to these. Clients
+configuration served by the server — arrives as new fields, features and routes,
+never as changes to these. The runner following the server's version arrived that
+way: it needed no new route (the server writes the desired version the runner already
+reads) and only added `desiredRunnerVersionSource` to `GET /api/v1/asr/control`. Clients
 identify themselves: the runner sends `User-Agent: earmark-asr-runner/<version>`,
 the gate `earmark-gpu-gate/<role>`.
 

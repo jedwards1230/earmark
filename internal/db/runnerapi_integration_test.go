@@ -696,7 +696,7 @@ func TestIntegrationRunnerErrorTextNUL(t *testing.T) {
 
 	setControl(t, d, `INSERT INTO runner_control (id) VALUES (1) ON CONFLICT (id) DO NOTHING`)
 	m := msg
-	if err := d.SetRunnerUpdateState(ctx, "failed", &m); err != nil {
+	if _, err := d.SetRunnerUpdateState(ctx, "failed", &m, nil); err != nil {
 		t.Fatalf("update state with a NUL: %v", err)
 	}
 	var stored *string
@@ -883,10 +883,10 @@ func TestIntegrationRunnerControlRead(t *testing.T) {
 	if err := d.SetRunnerGPUParked(ctx, true); err != nil {
 		t.Fatal(err)
 	}
-	if err := d.SetRunnerUpdateState(ctx, "failed", ptr(strings.Repeat("x", 3000))); err != nil {
+	if _, err := d.SetRunnerUpdateState(ctx, "failed", ptr(strings.Repeat("x", 3000)), nil); err != nil {
 		t.Fatal(err)
 	}
-	if err := d.SetRunnerUpdateState(ctx, "requested", nil); err == nil {
+	if _, err := d.SetRunnerUpdateState(ctx, "requested", nil, nil); err == nil {
 		t.Fatal("the runner must not write 'requested'")
 	}
 	setControl(t, d, `UPDATE runner_control SET paused = true, run_limit = 4, phase = 'analyze',

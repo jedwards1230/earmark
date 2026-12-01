@@ -14,7 +14,9 @@ import (
 	"github.com/jedwards1230/earmark/internal/db"
 	elog "github.com/jedwards1230/earmark/internal/log"
 	"github.com/jedwards1230/earmark/internal/mcp"
+	"github.com/jedwards1230/earmark/internal/runnerfollow"
 	"github.com/jedwards1230/earmark/internal/telemetry"
+	"github.com/jedwards1230/earmark/internal/version"
 	"github.com/spf13/cobra"
 )
 
@@ -101,6 +103,19 @@ func runMCP(cmd *cobra.Command, args []string) {
 	transport := os.Getenv("MCP_TRANSPORT")
 	if transport == "" {
 		transport = "stdio"
+	}
+
+	// RUNNER_FOLLOW_SERVER_VERSION (CONTRACT §1.4 "Following the server
+	// version"): the HTTP server — the deployed pod that also serves the
+	// runner API — requests its own release tag as the runner's desired
+	// version, at startup and every runnerfollow.Interval. A stdio server is a
+	// local client session and never writes runner_control.
+	if cfg.RunnerFollowServerVersion {
+		if transport == "http" {
+			go runnerfollow.Run(watchCtx, database, version.Version, runnerfollow.Interval)
+		} else {
+			log.Printf("RUNNER_FOLLOW_SERVER_VERSION ignored: only the http transport follows (transport %q)", transport)
+		}
 	}
 
 	// Startup diagnostics: write to stderr for stdio transport so we don't

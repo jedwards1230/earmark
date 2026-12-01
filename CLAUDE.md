@@ -146,6 +146,11 @@ plus gpu-arbiter's resume) is served under `/api/v1/asr/*` with its **own**
 token, `RUNNER_API_TOKEN` (every route, fail-closed; `internal/mcp/asrapi.go` →
 `internal/db/runnerapi.go`, the runner's SQL moved server-side; CONTRACT
 §2.12.3). The two tokens are not interchangeable.
+With `RUNNER_FOLLOW_SERVER_VERSION=true` (chart `mcp.runnerFollowServerVersion`),
+`earmark mcp` requests its own release tag as the runner's desired version
+(`internal/runnerfollow`; `runner_control.desired_runner_version_source`,
+migration 00021): an operator's `POST /api/v1/runner/update` wins until cleared,
+dev builds never write (CONTRACT §1.4 "Following the server version").
 
 ## Visual Verification
 
@@ -260,6 +265,7 @@ Debug-only (both must be set):
 | `internal/worker` | Polls completed transcripts, chunks via segments, embeds, stores |
 | `internal/monitor` | Walks BOOKS_DIR, inserts pending jobs (dedup by SHA-256) |
 | `internal/mcp` | MCP server (8 tools: 6 read-only, 2 correction-review writes), status dashboard, control API, `/servers` Models page (role board). See [`internal/mcp/README.md`](internal/mcp/README.md) and [`docs/API_REFERENCE.md`](docs/API_REFERENCE.md) for full details. |
+| `internal/runnerfollow` | `RUNNER_FOLLOW_SERVER_VERSION` (CONTRACT §1.4 "Following the server version"): the mcp server's startup + 60 s tick that writes its release tag (`vX.Y.Z`; dev builds never) into `runner_control.desired_runner_version` with source `follow`. Pure `Decide` (empty request → follow; operator/NULL source wins; own target replaced only by a strictly newer release; ticks never re-request it after `failed` — an operator's clear re-arms following and is the retry; nothing written while the runner reports a fresh `updating`, bound `db.RunnerUpdateInFlightBound` 15 min) + a compare-and-set write (`db.FollowRunnerVersion`), so replicas, concurrent operator writes and an attempt starting mid-tick are safe. The runner's update-state stamps are target-scoped (`version`). Enable only after every mcp replica runs a release that has it (staged rollout). |
 | `internal/chunker` | Token-based text splitter |
 | `internal/openai` | OpenAI-compatible embeddings client; resolves its endpoint through the AI registry's `embeddings` role (CONTRACT §2.14) |
 | `internal/asr` | ASR backend capability vocabulary (CONTRACT §2.13): closed capability enum + `ParseCapabilities` (drops unknown keys), recommended `family`/`runtime` ids + `KnownFamily`/`KnownRuntime` label helpers. Pure leaf package (no DB/HTTP deps). |

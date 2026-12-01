@@ -371,6 +371,81 @@ class SelfUpdateTests(unittest.TestCase):
                 for s, p in conn.executed)
         )
 
+    def test_read_update_source_db_mode(self) -> None:
+        class _SrcCursor(_UpdCursor):
+            def fetchone(self) -> object:
+                return self.conn.update_row
+
+        class _SrcConn(_UpdConn):
+            def cursor(self) -> _UpdCursor:
+                return _SrcCursor(self)
+
+        for row, want in ((("follow",), "follow"), (("operator",), "operator"),
+                          ((None,), None), (None, None), (("bogus",), None),
+                          ({"desired_runner_version_source": "follow"}, "follow")):
+            with self.subTest(row=row):
+                conn = _SrcConn(update_row=row)
+                self.assertEqual(runner._read_update_source(conn), want)
+                self.assertIn("desired_runner_version_source", conn.executed[0][0])
+
+        # A schema predating 00021: the read fails, is rolled back, and is None.
+        class _BoomCursor(_UpdCursor):
+            def execute(self, sql: str, params: object = None) -> None:
+                raise RuntimeError('column "desired_runner_version_source" does not exist')
+
+        class _BoomConn(_UpdConn):
+            def cursor(self) -> _UpdCursor:
+                return _BoomCursor(self)
+
+        conn = _BoomConn(update_row=None)
+        self.assertIsNone(runner._read_update_source(conn))
+        self.assertEqual(conn.rollbacks, 1)
+
+    def test_maybe_update_logs_the_source(self) -> None:
+        runner.RUNNER_VERSION = "v1.0.0"
+        runner._perform_self_update = lambda v: None
+
+        def _boom() -> None:
+            raise _ReexecCalled()
+
+        runner._reexec = _boom
+        conn = _UpdConn(update_row=("v2.0.0", "requested"), phase="idle")
+        with mock.patch.object(runner, "_read_update_source", return_value="follow"), \
+                self.assertLogs(runner.log, level="INFO") as logs, \
+                self.assertRaises(_ReexecCalled):
+            runner._maybe_self_update(conn)
+        self.assertTrue(any("v1.0.0 -> v2.0.0 (requested by: follow)" in m for m in logs.output),
+                        logs.output)
+
+    def test_fetch_accepts_a_full_commit_sha(self) -> None:
+        # POST /api/v1/runner/update with a PR's 40-character commit SHA is the
+        # documented way to try a branch's runner: the ref whitelist passes it
+        # into the raw URL unchanged.
+        sha = "9f1c2d3e4b5a69788796a5b4c3d2e1f001122334"
+        seen: list[str] = []
+
+        class _Resp:
+            status = 200
+
+            def __enter__(self) -> "_Resp":
+                return self
+
+            def __exit__(self, *exc: object) -> None:
+                return None
+
+            def read(self) -> bytes:
+                return _GOOD_SOURCE
+
+        def _urlopen(req: object, timeout: float = 0) -> _Resp:
+            seen.append(req.full_url)  # type: ignore[attr-defined]
+            return _Resp()
+
+        with mock.patch.object(runner.urllib.request, "urlopen", _urlopen):
+            self.assertEqual(runner._fetch_runner_source(sha), _GOOD_SOURCE)
+        self.assertEqual(
+            seen, [f"https://raw.githubusercontent.com/{runner.RUNNER_SOURCE_REPO}/{sha}/runner/runner.py"]
+        )
+
     def test_maybe_update_defers_in_analyze_phase(self) -> None:
         runner.RUNNER_VERSION = "v1.0.0"
         calls: list[str] = []
@@ -392,6 +467,47 @@ class SelfUpdateTests(unittest.TestCase):
             any("runner_update_state" in s and p and p[0] == "failed"
                 for s, p in conn.executed)
         )
+
+    # ── target-scoped state stamps (CONTRACT §1.4 "Following the server version")
+    @staticmethod
+    def _stamps(conn: "_UpdConn") -> list[tuple[str, object]]:
+        return [(s, p) for s, p in conn.executed
+                if s.startswith("UPDATE runner_control SET runner_update_state")]
+
+    def test_set_update_state_scoped_to_target(self) -> None:
+        # With a version the write applies only while that version is still
+        # desired, so a replaced target is never stamped by an older attempt.
+        conn = _UpdConn(update_row=None)
+        runner._set_update_state(conn, runner.UPDATE_STATE_FAILED, "boom", "v1.0.0")
+        (sql, params), = self._stamps(conn)
+        self.assertIn("WHERE desired_runner_version IS NOT DISTINCT FROM %s", sql)
+        self.assertEqual(params, ("failed", "boom", "v1.0.0"))
+
+    def test_set_update_state_without_version_is_unconditional(self) -> None:
+        conn = _UpdConn(update_row=None)
+        runner._set_update_state(conn, runner.UPDATE_STATE_FAILED, "boom")
+        (sql, params), = self._stamps(conn)
+        self.assertNotIn("WHERE", sql)
+        self.assertEqual(params, ("failed", "boom"))
+
+    def test_maybe_update_stamps_carry_the_attempted_target(self) -> None:
+        runner.RUNNER_VERSION = "v1.0.0"
+
+        def _raise(v: str) -> None:
+            raise RuntimeError("fetch exploded")
+
+        runner._perform_self_update = _raise
+        conn = _UpdConn(update_row=("v2.0.0", "requested"), phase="idle")
+        self.assertFalse(runner._maybe_self_update(conn))
+        stamps = [p for _, p in self._stamps(conn)]
+        self.assertEqual([(p[0], p[-1]) for p in stamps],
+                         [("updating", "v2.0.0"), ("failed", "v2.0.0")])
+
+    def test_maybe_update_success_carries_the_reached_target(self) -> None:
+        conn = _UpdConn(update_row=(runner.RUNNER_VERSION, "updating"))
+        self.assertFalse(runner._maybe_self_update(conn))
+        (_, params), = self._stamps(conn)
+        self.assertEqual(params, ("success", None, runner.RUNNER_VERSION))
 
 
 class GateTests(unittest.TestCase):
@@ -5189,6 +5305,18 @@ class ApiRequestTests(_APITestCase):
         runner._set_update_state(self.conn, runner.UPDATE_STATE_FAILED, "boom")
         self.assertEqual(self.api.last()["body"], {"state": "failed", "error": "boom"})
 
+    def test_update_state_put_carries_the_target(self) -> None:
+        # The optional additive `version` field scopes the write to the target
+        # (a 204 either way); omitted when there is none, like older runners.
+        self.api.route("PUT", "/update-state", (204, None))
+        runner._set_update_state(
+            self.conn, runner.UPDATE_STATE_UPDATING, None, "v1.0.0"
+        )
+        self.assertEqual(
+            self.api.last()["body"],
+            {"state": "updating", "error": None, "version": "v1.0.0"},
+        )
+
     def test_status_errors_classify_by_code_not_body(self) -> None:
         # Permanent ONLY when the request itself is bad (400/413/422).
         # Everything else — a redirect (never followed), auth, a
@@ -5336,6 +5464,20 @@ class ApiControlTests(_APITestCase):
         self.assertTrue(runner._pending_work_exists(self.conn))
         self.assertEqual(runner._read_update_request(self.conn), ("v9.9.9", "requested"))
 
+    def test_update_source_is_read_from_control(self) -> None:
+        # desiredRunnerVersionSource (migration 00021) is informational: the
+        # two owners pass through, anything else — absent (an older server),
+        # null, an unknown token, a failed read — is None.
+        for value, want in (("follow", "follow"), ("operator", "operator"),
+                            (None, None), ("someone", None), (7, None)):
+            with self.subTest(value=value):
+                self.api.route("GET", "/control", (200, {**self.CONTROL, "desiredRunnerVersionSource": value}))
+                self.assertEqual(runner._read_update_source(self.conn), want)
+        self.api.route("GET", "/control", (200, self.CONTROL))  # field absent
+        self.assertIsNone(runner._read_update_source(self.conn))
+        self.api.route("GET", "/control", (500, {"error": "x"}))
+        self.assertIsNone(runner._read_update_source(self.conn))
+
     def test_null_phase_and_run_limit(self) -> None:
         self.api.route("GET", "/control", (200, {**self.CONTROL, "phase": None, "runLimit": None,
                                                  "paused": False, "arbiterYield": False}))
@@ -5451,14 +5593,35 @@ class ApiSelfUpdateTests(_APITestCase):
         states = [r["body"]["state"] for r in self.api.requests if r["path"].endswith("/update-state")]
         self.assertEqual(states, ["updating"])
 
+    def test_source_comes_from_the_same_read(self) -> None:
+        # The "requested by" source is folded into the one control document:
+        # no second /control read, even for the log line.
+        self.api.route("GET", "/control", (200, {**self.REQUESTED, "desiredRunnerVersionSource": "follow"}),
+                       (502, b"<html>"))
+        with self.assertLogs(runner.log, level="INFO") as logs, self.assertRaises(_ReexecCalled):
+            runner._maybe_self_update(self.conn)
+        self.assertEqual(self._controls(), 1)
+        self.assertTrue(any("v1.0.0 -> v2.0.0 (requested by: follow)" in m for m in logs.output),
+                        logs.output)
+
+    def test_stamps_carry_the_attempted_target(self) -> None:
+        # Target-scoped stamps (CONTRACT §1.4 "Following the server version"):
+        # every PUT /update-state names the version it belongs to.
+        self.api.route("GET", "/control", (200, self.REQUESTED))
+        with mock.patch.object(runner, "_perform_self_update", side_effect=RuntimeError("fetch exploded")):
+            self.assertFalse(runner._maybe_self_update(self.conn))
+        bodies = [r["body"] for r in self.api.requests if r["path"].endswith("/update-state")]
+        self.assertEqual([(b["state"], b["version"]) for b in bodies],
+                         [("updating", "v2.0.0"), ("failed", "v2.0.0")])
+
     def test_finalizes_success_without_needing_a_phase(self) -> None:
         doc = {k: v for k, v in self.REQUESTED.items() if k != "phase"}
         self.api.route("GET", "/control", (200, {**doc, "desiredRunnerVersion": "v1.0.0",
                                                  "runnerUpdateState": "updating"}))
         self.assertFalse(runner._maybe_self_update(self.conn))
         self.assertEqual(self.performed, [])
-        states = [r["body"]["state"] for r in self.api.requests if r["path"].endswith("/update-state")]
-        self.assertEqual(states, ["success"])
+        bodies = [r["body"] for r in self.api.requests if r["path"].endswith("/update-state")]
+        self.assertEqual([(b["state"], b["version"]) for b in bodies], [("success", "v1.0.0")])
 
 
 class ApiMalformedTokenTests(_APITestCase):

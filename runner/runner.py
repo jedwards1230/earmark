@@ -2025,24 +2025,85 @@ def _read_update_request(
     return row[0], row[1]
 
 
+# Who set desired_runner_version (migration 00021; CONTRACT §1.4 "Following the
+# server version"): an operator's explicit request, or the server following its
+# own release tag (RUNNER_FOLLOW_SERVER_VERSION). Informational only — the
+# update rule above does not depend on it; it goes in the self-update log line.
+UPDATE_SOURCES: tuple[str, ...] = ("operator", "follow")
+
+
+def _update_source(value: object) -> str | None:
+    """A desired_runner_version_source value if it names a known owner, else
+    None (absent on an older server/schema, null, an unknown token)."""
+    return value if isinstance(value, str) and value in UPDATE_SOURCES else None
+
+
+def _read_update_source(conn: psycopg2.extensions.connection) -> str | None:
+    """Best-effort read of desired_runner_version_source; None when unknown (a
+    server/schema predating it, a read error, or no request). HTTP API mode:
+    the desiredRunnerVersionSource field of GET /control — _maybe_self_update
+    takes it from its own single control document instead of calling this."""
+    if _is_api(conn):
+        doc = _api_control(conn)
+        value = doc.get("desiredRunnerVersionSource") if doc else None
+    else:
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT desired_runner_version_source "
+                    "FROM runner_control WHERE id = 1"
+                )
+                row = cur.fetchone()
+            conn.commit()
+        except Exception as exc:  # noqa: BLE001 — informational; pre-00021 schema
+            log.debug("update-source read failed (%s) — unknown", exc)
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            return None
+        if isinstance(row, dict):
+            value = row.get("desired_runner_version_source")
+        else:
+            value = row[0] if row else None
+    return _update_source(value)
+
+
 def _set_update_state(
-    conn: psycopg2.extensions.connection, state: str, error: str | None
+    conn: psycopg2.extensions.connection,
+    state: str,
+    error: str | None,
+    version: str | None = None,
 ) -> None:
     """Record the self-update state machine transition (best-effort).
-    HTTP API mode: PUT /update-state."""
+
+    `version` is the target the transition belongs to (the desired version
+    being attempted or reached): the write then applies only while that is
+    still desired_runner_version, so an attempt at a target the server's
+    follower (or an operator) replaced meanwhile cannot stamp the new target
+    (CONTRACT §1.4 "Following the server version"). None = unconditional.
+    HTTP API mode: PUT /update-state with the optional `version` field (a
+    server that predates it ignores it and writes unconditionally)."""
     if _is_api(conn):
+        body: dict[str, str | None] = {"state": state, "error": error}
+        if version is not None:
+            body["version"] = version
         try:
-            conn.request("PUT", "/update-state", {"state": state, "error": error})
+            conn.request("PUT", "/update-state", body)
         except Exception as exc:  # noqa: BLE001 — best-effort, like the SQL path
             log.debug("update-state write failed (non-fatal): %s", exc)
         return
+    sql = (
+        "UPDATE runner_control SET runner_update_state = %s, "
+        "runner_update_error = %s, runner_update_at = now()"
+    )
+    params: tuple[str | None, ...] = (state, error)
+    if version is not None:
+        sql += " WHERE desired_runner_version IS NOT DISTINCT FROM %s"
+        params += (version,)
     try:
         with conn.cursor() as cur:
-            cur.execute(
-                "UPDATE runner_control SET runner_update_state = %s, "
-                "runner_update_error = %s, runner_update_at = now()",
-                (state, error),
-            )
+            cur.execute(sql, params)
         conn.commit()
     except Exception as exc:
         log.debug("update-state write failed (non-fatal): %s", exc)
@@ -2227,10 +2288,12 @@ def _maybe_self_update(conn: psycopg2.extensions.connection) -> bool:
     """
     if not RUNNER_SELF_UPDATE_ENABLED:
         return False
-    # HTTP API mode: desired version, state AND phase come from ONE control
-    # document. Reading the phase separately (_read_phase) would let a failed
-    # second read degrade to 'idle' and re-exec into a GPU the judge owns.
+    # HTTP API mode: desired version, state, phase AND the update source come
+    # from ONE control document. Reading the phase separately (_read_phase)
+    # would let a failed second read degrade to 'idle' and re-exec into a GPU
+    # the judge owns.
     phase: str | None = None
+    source: str | None = None
     if _is_api(conn):
         doc = _api_control(conn)
         if doc is None:
@@ -2239,6 +2302,7 @@ def _maybe_self_update(conn: psycopg2.extensions.connection) -> bool:
         desired, state = doc.get("desiredRunnerVersion"), doc.get("runnerUpdateState")
         raw_phase = doc.get("phase")
         phase = raw_phase if isinstance(raw_phase, str) and raw_phase else None
+        source = _update_source(doc.get("desiredRunnerVersionSource"))
     else:
         desired, state = _read_update_request(conn)
 
@@ -2246,7 +2310,7 @@ def _maybe_self_update(conn: psycopg2.extensions.connection) -> bool:
     if desired and desired == RUNNER_VERSION:
         if state in UPDATE_STATES_IN_FLIGHT:
             log.info("self-update to %s complete", desired)
-            _set_update_state(conn, UPDATE_STATE_SUCCESS, None)
+            _set_update_state(conn, UPDATE_STATE_SUCCESS, None, desired)
         return False
 
     if not _should_self_update(RUNNER_VERSION, desired, state):
@@ -2263,17 +2327,25 @@ def _maybe_self_update(conn: psycopg2.extensions.connection) -> bool:
             return False
     else:
         phase = _read_phase(conn)
+        source = _read_update_source(conn)
     if phase == "analyze":
         log.info("self-update to %s deferred: analyze phase owns the GPU", desired)
         return False
 
-    log.info("self-update requested: %s -> %s", RUNNER_VERSION, desired)
-    _set_update_state(conn, UPDATE_STATE_UPDATING, None)
+    log.info(
+        "self-update requested: %s -> %s (requested by: %s)",
+        RUNNER_VERSION,
+        desired,
+        source or "unrecorded",
+    )
+    _set_update_state(conn, UPDATE_STATE_UPDATING, None, desired)
     try:
         _perform_self_update(desired)  # type: ignore[arg-type]
     except Exception as exc:
         log.exception("self-update to %s failed", desired)
-        _set_update_state(conn, UPDATE_STATE_FAILED, str(exc)[:MAX_ERROR_LEN])
+        _set_update_state(
+            conn, UPDATE_STATE_FAILED, str(exc)[:MAX_ERROR_LEN], desired
+        )
         return False
 
     log.info("self-update staged (%s -> %s); re-execing", RUNNER_VERSION, desired)

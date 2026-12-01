@@ -119,7 +119,7 @@ JSON endpoints on the same `:8081` port as the MCP server. Read endpoints are al
 | `PUT` | `/api/v1/pipeline/pause` | bearer | `{"paused":bool}` | `200` current state (`paused:false` also clears any run bound) |
 | `POST` | `/api/v1/pipeline/run` | bearer | `{"limit":N}` (N≥1) | `202 {"paused":false,"runLimit":N}` |
 | `DELETE` | `/api/v1/pipeline/run` | bearer | — | `200` clears the bounded run (`run_limit→NULL`) |
-| `POST` | `/api/v1/runner/update` | bearer | `{"version":"<tag>"}` (empty clears) | `202` runner-update state — requests the runner self-update |
+| `POST` | `/api/v1/runner/update` | bearer | `{"version":"<tag or 40-char SHA>"}` (empty clears) | `202` runner-update state — requests the runner self-update; wins over `RUNNER_FOLLOW_SERVER_VERSION` until cleared (CONTRACT §1.4, §2.12) |
 | `GET` | `/api/v1/openapi.yaml` | none | — | `200` the OpenAPI 3.1 contract for this API (`application/yaml`), embedded in the binary |
 
 **Single-job smoke test**:
@@ -151,7 +151,7 @@ The ASR runner's job protocol and gpu-arbiter's resume, served over HTTP so the 
 | `GET` | `/api/v1/asr/control` | — | `200` `runner_control` + `pendingWork`, `gpuParked`, `heartbeatAgeSeconds`, `runnerVersion`, `arbiterYieldAt` |
 | `POST` | `/api/v1/asr/heartbeat` | `{"version"}` | `204` liveness (+ version) stamp |
 | `PUT` | `/api/v1/asr/gpu-parked` | `{"parked":bool}` | `204` |
-| `PUT` | `/api/v1/asr/update-state` | `{"state":"updating"\|"success"\|"failed","error"}` | `204`; other states `400` |
+| `PUT` | `/api/v1/asr/update-state` | `{"state":"updating"\|"success"\|"failed","error","version"?}` | `204`; other states `400`. With `version` the write applies only while it is still the desired version (else a no-op, still `204`) |
 | `POST` | `/api/v1/asr/claim` | `{"runner"}` | `200 {"job":{…,"biasTerms"}\|null,"reason":"claimed"\|"paused"\|"run_limit"\|"empty","resumed":bool}` — the gated claim; a job still claimed by this runner (a lost response) comes back `resumed:true` without spending `run_limit` again |
 | `GET` | `/api/v1/asr/jobs/{id}` | — | `200 {"id","status"}`; `404` |
 | `POST` | `/api/v1/asr/jobs/{id}/heartbeat` | `{"runner"}` | `204`; `409` claim lost |

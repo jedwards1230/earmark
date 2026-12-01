@@ -142,6 +142,75 @@ self-update check and GPU gate keep running every poll.
 | `RUNNER_FFMPEG_TIMEOUT_FACTOR` | `0.5` | ffmpeg timeout = max(floor, factor × seconds of audio decoded) |
 | `RUNNER_CHECKPOINT_DIR` | `C:\ProgramData\earmark-asr\checkpoints` (Windows), `<RUNNER_TMP_DIR>/earmark-asr-checkpoints` (else) | resume checkpoints; `off` disables; pruned after 7 days |
 
+## Self-update: following the server, trying a branch, rolling back
+
+Each poll, between jobs and outside the `analyze` phase, the runner compares the
+version it runs (`VERSION` file, else `RUNNER_VERSION`) with
+`runner_control.desired_runner_version`. When they differ and the update state is
+`requested`, it fetches `runner/runner.py` at that ref from
+`raw.githubusercontent.com/<RUNNER_SOURCE_REPO>/<ref>/`, runs the candidate's
+`--self-check`, swaps it in atomically (keeping `runner.py.backup`), writes
+`VERSION` and restarts, reporting `updating` → `success` | `failed` (CONTRACT
+§1.4). It works the same in DB and HTTP mode. `RUNNER_SELF_UPDATE_ENABLED=false`
+pins a host to its deployment tooling.
+
+**Following the server.** With `RUNNER_FOLLOW_SERVER_VERSION=true` on the
+earmark server (chart `mcp.runnerFollowServerVersion: true`), the server
+writes its own release tag (`vX.Y.Z`) as the desired version at startup and
+every minute, so a released and deployed earmark updates the runner with no
+re-pin on the runner host. A non-release server build (`dev`, dirty) writes
+nothing. An operator's explicit request always wins until it is cleared; a
+follow target that failed is not requested again automatically until the
+server's release changes — clearing the request re-arms following, which is how
+you retry it. The runner's update-state stamps carry the target they belong to,
+so an attempt at a target the server replaced meanwhile never marks the new
+one, and the server does not replace a target while an attempt is in flight —
+a clear made mid-attempt keeps the `updating` state, so following resumes only
+once that attempt is past the 15-minute in-flight bound (CONTRACT §1.4
+"Following the server version").
+
+**Try a pull request's runner** — pin the PR head's full 40-character commit
+SHA (branch names contain `/`, which the runner's ref check refuses):
+
+```bash
+curl -fsS -X POST https://earmark.example/api/v1/runner/update \
+  -H "Authorization: Bearer $CONTROL_API_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"version":"<40-char sha>"}'
+```
+
+**Watch it** — `curl -fsS https://earmark.example/api/v1/status | jq .runnerUpdate`
+(open), or `GET /api/v1/asr/control` with the runner token. Look for `state`
+going `requested` → `updating` → `success`, `runningVersion` (`runnerVersion`)
+becoming the SHA, and `desiredSource` (`desiredRunnerVersionSource`) =
+`operator`. A job in flight or a batch analyze phase delays the swap until the
+next between-jobs poll. `failed` comes with the reason in `error` (fetch
+failure, `--self-check` failure, a non-writable install dir) and leaves the
+running file unchanged. The host's service log has the same story: `self-update
+requested: <old> -> <new> (requested by: operator)`, the fetched file's
+sha256, and the restart.
+
+**Roll back** — clear the request (`-d '{"version":""}'` or the Models page's
+clear): with follow mode on, the server requests its release tag again within a
+minute and the runner returns to it. Or pin an explicit older tag
+(`-d '{"version":"v0.50.0"}'`), which stays until cleared. Rolling the server
+back does not roll a following runner back (it only ever moves forward on its
+own); pin the older tag for that.
+
+**What does not follow.** Self-update replaces `runner.py` only. Everything the
+host's deployment tooling installs stays as that tooling last applied it:
+
+- the venv and its pip requirements — a `runner.py` that needs a new dependency
+  cannot self-update into it (its `--self-check` fails the import, the update
+  ends `failed`); ship the dependency through the host tooling first;
+- the gpu-arbiter gate helper, the stop/reap helpers, and the service wrapper's
+  configuration and environment (including `RUNNER_VERSION`).
+
+Rolling an HTTP-mode host back to a runner tag **older than the HTTP API**
+silently returns it to direct Postgres if `DATABASE_URL` is still in its service
+env. Once it is removed (the cutover step above), such a candidate cannot import
+and its `--self-check` refuses it.
+
 ## Running the tests
 
 ```bash

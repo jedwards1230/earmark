@@ -570,6 +570,13 @@ type Config struct {
 	// surface. Empty → every runner route fails closed (503).
 	RunnerAPIToken string
 
+	// RUNNER_FOLLOW_SERVER_VERSION — when true, `earmark mcp` (HTTP transport)
+	// writes its own release tag as the runner's desired version, so the
+	// runner self-updates to follow the server (internal/runnerfollow, CONTRACT
+	// §1.4 "Following the server version"). Default false. An operator request
+	// wins until cleared; a non-release (dev/dirty) build never writes.
+	RunnerFollowServerVersion bool
+
 	// METADATA_PROVIDER — which MetadataProvider to use.
 	// "path" (default) — PathProvider: derives author/title from the directory
 	//   layout defined by LIBRARY_COLLECTIONS. Byte-identical to pre-PR behaviour.
@@ -669,6 +676,15 @@ func LoadConfig() (*Config, error) {
 	cfg.LibraryCollections = os.Getenv("LIBRARY_COLLECTIONS")
 	cfg.ControlAPIToken = os.Getenv("CONTROL_API_TOKEN")
 	cfg.RunnerAPIToken = os.Getenv("RUNNER_API_TOKEN")
+	// RUNNER_FOLLOW_SERVER_VERSION writes runner_control, so an unreadable
+	// value is fatal rather than silently off (CONTRACT §2.4).
+	if v := strings.TrimSpace(os.Getenv("RUNNER_FOLLOW_SERVER_VERSION")); v != "" {
+		b, err := strconv.ParseBool(v)
+		if err != nil {
+			return nil, fmt.Errorf("RUNNER_FOLLOW_SERVER_VERSION %q: must be a boolean (true/false)", v)
+		}
+		cfg.RunnerFollowServerVersion = b
+	}
 	cfg.MetadataProvider = getEnvOrDefault("METADATA_PROVIDER", "path")
 	cfg.ABSURL = os.Getenv("ABS_URL")
 	cfg.ABSToken = os.Getenv("ABS_TOKEN")
@@ -960,6 +976,7 @@ func (c *Config) PrintEnvVars() {
 	logger.Debug("Library Collections", "value", c.LibraryCollections)
 	logger.Debug("Control API Token", "value", MaskSecret(c.ControlAPIToken))
 	logger.Debug("Runner API Token", "value", MaskSecret(c.RunnerAPIToken))
+	logger.Debug("Runner Follow Server Version", "value", c.RunnerFollowServerVersion)
 	logger.Debug("Stale Job Timeout", "value", c.StaleJobTimeout)
 	logger.Debug("Scan Interval", "value", c.ScanInterval)
 	logger.Debug("Chunk Size", "value", c.ChunkSize)

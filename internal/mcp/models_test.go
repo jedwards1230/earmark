@@ -388,6 +388,7 @@ func TestServersDataScenarios(t *testing.T) {
 				`<th scope="row" class="mono">propose</th>`, `<h2 class="section-title"`,
 				"○ Not configured: Format", "Not tracked: asr (provenance per transcript), propagate, format",
 				`class="badge mismatch" title="a different version is requested">update requested`,
+				"requested <code>v0.33.0</code> <span title=\"RUNNER_FOLLOW_SERVER_VERSION", "(following the server release)",
 				`title="converges only by re-judging"`, "Avg / job", "Precision", `aria-labelledby="recipes-note"`},
 			wantAbsent: []string{"counts unavailable", "FAILING", "about-page", "Family", "Size", "<form",
 				"1 transcripts", `<div class="server-sub err" title="chat completion`, "gpu-retired", "NOT ALLOWED",
@@ -402,7 +403,10 @@ func TestServersDataScenarios(t *testing.T) {
 			scenario: "failed",
 			wantContains: []string{"✗ FAILING", "invalid LiteLLM virtual key", "12 transcripts currently failing", "see error below",
 				`<div class="server-sub err mono err-clamp" title="401 Unauthorized`,
-				"last should_apply call failed", "ago (timeout)", "7 failed (24h)"},
+				"last should_apply call failed", "ago (timeout)", "7 failed (24h)",
+				"requested <code>v0.33.0</code>"},
+			// An operator's request: no follow note.
+			wantAbsent: []string{"following the server release"},
 		},
 		{
 			scenario: "stale",

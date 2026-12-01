@@ -313,6 +313,7 @@ func TestDeploymentExtraEnvCollisionFails(t *testing.T) {
 		{"mcp.extraEnv", "MCP_HTTP_ADDR"},
 		{"mcp.extraEnv", "CONTROL_API_TOKEN"},
 		{"mcp.extraEnv", "RUNNER_API_TOKEN"},
+		{"mcp.extraEnv", "RUNNER_FOLLOW_SERVER_VERSION"},
 		{"ingest.extraEnv", "DATABASE_URL"},
 		{"ingest.extraEnv", "LOG_FORMAT"},
 		{"ingest.extraEnv", "INGEST_HTTP_ADDR"},
@@ -371,6 +372,47 @@ func TestRunnerAPITokenWired(t *testing.T) {
 	for _, e := range deployEnv(t, off, "earmark-mcp") {
 		assert.NotEqual(t, "RUNNER_API_TOKEN", e.(map[string]any)["name"])
 	}
+}
+
+// TestRunnerFollowServerVersion: off by default (no env at all, so the default
+// render is unchanged); mcp.runnerFollowServerVersion=true sets
+// RUNNER_FOLLOW_SERVER_VERSION=true on the mcp pod only — the ingest pod and
+// the CronJobs never write runner_control's desired version (CONTRACT §1.4).
+func TestRunnerFollowServerVersion(t *testing.T) {
+	for _, e := range deployEnv(t, render(t), "earmark-mcp") {
+		assert.NotEqual(t, "RUNNER_FOLLOW_SERVER_VERSION", e.(map[string]any)["name"])
+	}
+
+	docs := render(t, "mcp.runnerFollowServerVersion=true", "batch.enabled=true", "evalBackfill.enabled=true")
+	follow := hasNamed(t, deployEnv(t, docs, "earmark-mcp"), "RUNNER_FOLLOW_SERVER_VERSION")
+	require.NotNil(t, follow, "RUNNER_FOLLOW_SERVER_VERSION not on the mcp pod")
+	assert.Equal(t, "true", follow["value"])
+	// LoadConfig must accept the rendered value.
+	t.Setenv("DATABASE_URL", "postgres://u:p@h:5432/db")
+	t.Setenv("RUNNER_FOLLOW_SERVER_VERSION", follow["value"].(string))
+	cfg, err := config.LoadConfig()
+	require.NoError(t, err)
+	assert.True(t, cfg.RunnerFollowServerVersion)
+
+	for name, spec := range podSpecs(t, docs) {
+		if name == "Deployment/earmark-mcp" {
+			continue
+		}
+		for _, c := range dig(t, spec, "containers").([]any) {
+			_, ok := envValue(t, c, "RUNNER_FOLLOW_SERVER_VERSION")
+			assert.False(t, ok, "%s must not follow", name)
+		}
+	}
+}
+
+func TestRunnerFollowServerVersionSchemaRejectsBadValues(t *testing.T) {
+	if _, err := exec.LookPath("helm"); err != nil {
+		t.Skip("helm not on PATH")
+	}
+	out, err := exec.Command("helm", "template", "earmark", chartDir,
+		"--set-string", "mcp.runnerFollowServerVersion=yes").CombinedOutput()
+	require.Error(t, err, "expected schema rejection, got:\n%s", out)
+	assert.Contains(t, string(out), "/mcp/runnerFollowServerVersion")
 }
 
 func TestRunnerAPITokenSchemaRejectsBadValues(t *testing.T) {

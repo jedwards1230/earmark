@@ -1999,11 +1999,14 @@ type QueueStats struct {
 	// is the tag the dashboard asked it to run; RunnerUpdateState is the state
 	// machine token (idle|requested|updating|success|failed) and RunnerUpdateError
 	// carries the failure detail. All nil/"" until the feature is exercised.
-	RunnerVersion        *string
-	DesiredRunnerVersion *string
-	RunnerUpdateState    *string
-	RunnerUpdateError    *string
-	RunnerUpdateAt       *time.Time
+	// DesiredRunnerVersionSource says who set DesiredRunnerVersion: "operator",
+	// "follow" (RUNNER_FOLLOW_SERVER_VERSION), or nil (none / a pre-00021 write).
+	RunnerVersion              *string
+	DesiredRunnerVersion       *string
+	DesiredRunnerVersionSource *string
+	RunnerUpdateState          *string
+	RunnerUpdateError          *string
+	RunnerUpdateAt             *time.Time
 
 	// EvalCoverageDone is the number of done jobs whose run_metrics row has a
 	// non-NULL eval_finished_at (i.e. has been judged). Paired with Done it gives
@@ -2181,12 +2184,12 @@ func (db *DB) GetServiceStatus(ctx context.Context) (*QueueStats, error) {
 	// init seed normally guarantees it exists.
 	if err := db.pool.QueryRow(ctx,
 		`SELECT paused, run_limit, runner_heartbeat_at,
-		        runner_version, desired_runner_version,
+		        runner_version, desired_runner_version, desired_runner_version_source,
 		        runner_update_state, runner_update_error, runner_update_at,
 		        arbiter_yield, arbiter_yield_at
 		 FROM runner_control WHERE id = 1`,
 	).Scan(&q.Paused, &q.RunLimit, &q.RunnerHeartbeatAt,
-		&q.RunnerVersion, &q.DesiredRunnerVersion,
+		&q.RunnerVersion, &q.DesiredRunnerVersion, &q.DesiredRunnerVersionSource,
 		&q.RunnerUpdateState, &q.RunnerUpdateError, &q.RunnerUpdateAt,
 		&q.ArbiterYield, &q.ArbiterYieldAt,
 	); err != nil && !errors.Is(err, pgx.ErrNoRows) {
@@ -2640,13 +2643,16 @@ func (db *DB) SetPaused(ctx context.Context, paused bool, by string) error {
 // 'requested'. The runner reads desired_runner_version each cycle and, when it
 // differs from the version it is running, self-updates (CONTRACT §1.4). by
 // records who requested it. Upserts the singleton so it works even if the seed
-// insert was skipped.
+// insert was skipped. The request is the operator's (desired_runner_version_source
+// 'operator', migration 00021): it wins over RUNNER_FOLLOW_SERVER_VERSION until
+// ClearRunnerUpdate (CONTRACT §1.4 "Following the server version").
 func (db *DB) SetDesiredRunnerVersion(ctx context.Context, version, by string) error {
 	_, err := db.pool.Exec(ctx, `
-		INSERT INTO runner_control (id, desired_runner_version, runner_update_state, runner_update_error, runner_update_at, updated_at, updated_by)
-		VALUES (1, $1, 'requested', NULL, now(), now(), $2)
+		INSERT INTO runner_control (id, desired_runner_version, desired_runner_version_source, runner_update_state, runner_update_error, runner_update_at, updated_at, updated_by)
+		VALUES (1, $1, 'operator', 'requested', NULL, now(), now(), $2)
 		ON CONFLICT (id) DO UPDATE
 			SET desired_runner_version = EXCLUDED.desired_runner_version,
+			    desired_runner_version_source = 'operator',
 			    runner_update_state = 'requested',
 			    runner_update_error = NULL,
 			    runner_update_at = now(),
@@ -2661,18 +2667,18 @@ func (db *DB) SetDesiredRunnerVersion(ctx context.Context, version, by string) e
 
 // ClearRunnerUpdate cancels/acknowledges an update request: clears the desired
 // version and resets the state machine to 'idle'. Used by the dashboard's
-// clear/abort affordance after a success or to dismiss a failure.
+// clear/abort affordance after a success or to dismiss a failure. Clearing also
+// drops the ownership marker, so a server following its own release tag
+// (RUNNER_FOLLOW_SERVER_VERSION) requests that tag again on its next tick.
+//
+// A clear cannot stop an attempt the runner has already started, so while one
+// is in flight (an 'updating' stamp younger than RunnerUpdateInFlightBound) the
+// clear keeps that stamp — runner_update_state and runner_update_at — and only
+// empties the request: the follower's in-flight guard still holds, so it does
+// not request a new target mid-swap; it re-requests once the attempt ages past
+// the bound (CONTRACT §1.4 "Following the server version").
 func (db *DB) ClearRunnerUpdate(ctx context.Context, by string) error {
-	_, err := db.pool.Exec(ctx, `
-		UPDATE runner_control
-		SET desired_runner_version = NULL,
-		    runner_update_state = 'idle',
-		    runner_update_error = NULL,
-		    runner_update_at = now(),
-		    updated_at = now(),
-		    updated_by = $1
-		WHERE id = 1
-	`, by)
+	_, err := db.pool.Exec(ctx, clearRunnerUpdateSQL, by, RunnerUpdateInFlightBound.Seconds())
 	if err != nil {
 		return fmt.Errorf("clear runner update: %w", err)
 	}

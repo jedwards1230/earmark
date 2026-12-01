@@ -30,6 +30,7 @@
       "additionalProperties": false,
       "properties": {
         "replicaCount": { "type": "integer", "minimum": 1 },
+        "runnerFollowServerVersion": { "type": "boolean" },
         "extraEnv": {
           "type": "array",
           "items": { "type": "object", "required": ["name"] }

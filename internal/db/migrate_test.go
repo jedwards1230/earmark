@@ -747,3 +747,47 @@ func TestFindingEventsDetailMigration(t *testing.T) {
 		}
 	}
 }
+
+// TestRunnerDesiredVersionSourceMigration pins 00021 (CONTRACT §1.4
+// "Following the server version", §1.8): one additive, nullable, idempotent
+// column on runner_control naming who set desired_runner_version, with its
+// CHECK, under the 5s lock timeout — no default, no backfill, and nothing that
+// touches updated_by (the follower's ownership marker is this column, never
+// updated_by).
+func TestRunnerDesiredVersionSourceMigration(t *testing.T) {
+	b, err := migrationFiles.ReadFile("migrations/00021_runner_desired_version_source.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawUp, rawDown, ok := strings.Cut(string(b), "-- +goose Down")
+	if !ok {
+		t.Fatal("no Down section")
+	}
+	up, down := norm(stripSQLComments(rawUp)), norm(stripSQLComments(rawDown))
+	for name, part := range map[string]string{"Up": up, "Down": down} {
+		i := strings.Index(part, "SET LOCAL lock_timeout = '5s';")
+		a := strings.Index(part, "ALTER TABLE")
+		if i < 0 || a < i {
+			t.Errorf("%s: want SET LOCAL lock_timeout before any ALTER", name)
+		}
+		if n := strings.Count(part, "ALTER TABLE"); n != 1 || strings.Count(part, "ALTER TABLE runner_control") != 1 {
+			t.Errorf("%s: want exactly one ALTER, on runner_control; got %q", name, part)
+		}
+	}
+	for _, want := range []string{
+		"ALTER TABLE runner_control ADD COLUMN IF NOT EXISTS desired_runner_version_source TEXT",
+		"CHECK (desired_runner_version_source IS NULL OR desired_runner_version_source IN ('operator', 'follow'));",
+	} {
+		if !strings.Contains(up, want) {
+			t.Errorf("Up lacks %q", want)
+		}
+	}
+	if !strings.Contains(down, "ALTER TABLE runner_control DROP COLUMN IF EXISTS desired_runner_version_source;") {
+		t.Errorf("Down lacks the DROP COLUMN: %q", down)
+	}
+	for _, banned := range []string{"UPDATE ", "DELETE ", "DEFAULT", "NOT NULL", "updated_by"} {
+		if strings.Contains(up, banned) {
+			t.Errorf("Up must be purely additive; found %q", banned)
+		}
+	}
+}
