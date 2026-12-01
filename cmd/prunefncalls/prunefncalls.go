@@ -208,9 +208,13 @@ func walk(ctx context.Context, out io.Writer, p Pruner, scope db.FnCallPruneScop
 		hi := min(lo+o.batch, end)
 		b, err := p.PruneFnCallBodies(ctx, scope.Cutoff, lo, hi)
 		if err != nil {
-			// The commit may have landed with its reply lost: this window is
-			// not counted above, and a re-run settles it (pruned rows are skipped).
-			pf("  ids (%d, %d]: outcome unknown (not counted below) — re-run to settle it\n", lo, hi)
+			if errors.Is(err, db.ErrFnCallPruneCommitUnknown) {
+				// The commit may have landed with its reply lost; a re-run
+				// settles it (pruned rows are skipped).
+				pf("  ids (%d, %d]: outcome unknown (the commit failed; not counted below) — re-run to settle it\n", lo, hi)
+			} else {
+				pf("  ids (%d, %d]: not committed\n", lo, hi)
+			}
 			return t, err
 		}
 		t.windows++

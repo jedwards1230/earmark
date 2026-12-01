@@ -17,10 +17,13 @@ import (
 	"github.com/jedwards1230/earmark/internal/recipe"
 )
 
-// fnCallsFingerprint hashes every fn_calls row: the metadata (all columns but
-// the bodies) and, separately, the bodies.
-func fnCallsFingerprint(t *testing.T, d *DB) (meta, bodies string) {
+// fnCallsFingerprint hashes the fn_calls rows not in except: the metadata
+// (all columns but the bodies) and, separately, the bodies.
+func fnCallsFingerprint(t *testing.T, d *DB, except ...int64) (meta, bodies string) {
 	t.Helper()
+	if except == nil {
+		except = []int64{}
+	}
 	if err := d.pool.QueryRow(context.Background(), `
 		SELECT md5(string_agg(format('%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s',
 		                             id, fn, prompt_version, prompt_sha256, model_alias, model_resolved,
@@ -28,7 +31,8 @@ func fnCallsFingerprint(t *testing.T, d *DB) (meta, bodies string) {
 		                             input_tokens, output_tokens, cost_usd, cache_hit, cached_from,
 		                             created_at), ',' ORDER BY id)),
 		       md5(string_agg(format('%s|%s|%s', id, input, output), ',' ORDER BY id))
-		  FROM fn_calls`).Scan(&meta, &bodies); err != nil {
+		  FROM fn_calls
+		 WHERE NOT (id = ANY($1))`, except).Scan(&meta, &bodies); err != nil {
 		t.Fatalf("fingerprint fn_calls: %v", err)
 	}
 	return meta, bodies
@@ -120,6 +124,8 @@ func TestIntegrationPruneFnCalls(t *testing.T) {
 		t.Fatal(err)
 	}
 	metaBefore, bodiesBefore := fnCallsFingerprint(t, d)
+	// The bodies of every row the prune must not touch.
+	_, keptBodiesBefore := fnCallsFingerprint(t, d, hitA1, hitA2, hitJ)
 
 	// Dry run: measures, writes nothing.
 	scope, err := d.MeasureFnCallPrune(ctx, 24*time.Hour)
@@ -184,6 +190,9 @@ func TestIntegrationPruneFnCalls(t *testing.T) {
 	// Metadata, and every aggregate over it, unchanged; the citing row resolves.
 	if m, _ := fnCallsFingerprint(t, d); m != metaBefore {
 		t.Error("the prune changed fn_calls metadata")
+	}
+	if _, b := fnCallsFingerprint(t, d, hitA1, hitA2, hitJ); b != keptBodiesBefore {
+		t.Error("the prune changed the bodies of a row that was not eligible")
 	}
 	if a, err := d.FnRoleActivity(ctx); err != nil || !reflect.DeepEqual(a, activityBefore) {
 		t.Errorf("FnRoleActivity = %+v, %v; want %+v", a, err, activityBefore)

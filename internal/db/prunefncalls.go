@@ -104,6 +104,11 @@ const (
 // shrink the file (that is VACUUM FULL: CONTRACT §1.9).
 const vacuumFnCallsSQL = `VACUUM (ANALYZE) fn_calls`
 
+// ErrFnCallPruneCommitUnknown marks a window whose COMMIT failed: it may have
+// landed with only the reply lost, so the window's outcome is unknown. Any
+// earlier failure (begin, SET LOCAL, the UPDATE) rolls back and commits nothing.
+var ErrFnCallPruneCommitUnknown = errors.New("commit outcome unknown")
+
 // FnCallPruneFn is one fn's share of the eligible rows.
 type FnCallPruneFn struct {
 	Fn          string
@@ -232,7 +237,8 @@ func pruneFnCallBodies(ctx context.Context, b txBeginner, cutoff time.Time, afte
 		return FnCallPruneBatch{}, fmt.Errorf("fn_calls prune: ids (%d, %d]: %w", afterID, throughID, err)
 	}
 	if err := tx.Commit(ctx); err != nil {
-		return FnCallPruneBatch{}, fmt.Errorf("fn_calls prune: commit ids (%d, %d]: %w", afterID, throughID, err)
+		return FnCallPruneBatch{}, fmt.Errorf("fn_calls prune: commit ids (%d, %d]: %w: %w",
+			afterID, throughID, ErrFnCallPruneCommitUnknown, err)
 	}
 	return r, nil
 }

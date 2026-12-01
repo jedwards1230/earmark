@@ -3,6 +3,7 @@ package db
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -98,6 +99,48 @@ func TestPruneFnCallBodies_ShortTransaction(t *testing.T) {
 	if err := mock.ExpectationsWereMet(); err != nil {
 		t.Errorf("unmet expectations: %v", err)
 	}
+}
+
+// TestPruneFnCallBodies_Failures: a failed UPDATE rolls back (nothing
+// committed); a failed COMMIT is reported as ErrFnCallPruneCommitUnknown.
+func TestPruneFnCallBodies_Failures(t *testing.T) {
+	cutoff := time.Date(2026, 11, 30, 0, 0, 0, 0, time.UTC)
+	expectWindow := func(mock pgxmock.PgxPoolIface) *pgxmock.ExpectedQuery {
+		mock.ExpectBegin()
+		mock.ExpectExec(`SET LOCAL lock_timeout = '5s'`).WillReturnResult(pgxmock.NewResult("SET", 0))
+		mock.ExpectExec(`SET LOCAL statement_timeout = '30s'`).WillReturnResult(pgxmock.NewResult("SET", 0))
+		return mock.ExpectQuery("WITH u AS").WithArgs(cutoff, FnCallPrunedMarker, int64(0), int64(10))
+	}
+	t.Run("update fails", func(t *testing.T) {
+		mock, err := pgxmock.NewPool()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer mock.Close()
+		expectWindow(mock).WillReturnError(errors.New("canceling statement due to lock timeout"))
+		mock.ExpectRollback()
+		_, err = pruneFnCallBodies(context.Background(), mock, cutoff, 0, 10)
+		if err == nil || errors.Is(err, ErrFnCallPruneCommitUnknown) || !strings.Contains(err.Error(), "ids (0, 10]") {
+			t.Fatalf("err = %v, want a plain window error", err)
+		}
+		if err := mock.ExpectationsWereMet(); err != nil {
+			t.Errorf("unmet expectations: %v", err)
+		}
+	})
+	t.Run("commit fails", func(t *testing.T) {
+		mock, err := pgxmock.NewPool()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer mock.Close()
+		expectWindow(mock).WillReturnRows(pgxmock.NewRows([]string{"count", "before", "after"}).AddRow(int64(1), int64(10), int64(5)))
+		mock.ExpectCommit().WillReturnError(errors.New("connection reset"))
+		mock.ExpectRollback()
+		_, err = pruneFnCallBodies(context.Background(), mock, cutoff, 0, 10)
+		if !errors.Is(err, ErrFnCallPruneCommitUnknown) || !strings.Contains(err.Error(), "commit ids (0, 10]") {
+			t.Fatalf("err = %v, want ErrFnCallPruneCommitUnknown", err)
+		}
+	})
 }
 
 func TestPruneFnCallBodies_RejectsBadInput(t *testing.T) {

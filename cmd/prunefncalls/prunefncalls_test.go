@@ -3,6 +3,7 @@ package prunefncalls
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -21,6 +22,7 @@ type fakePruner struct {
 	windows   []window
 	calls     []string
 	failAt    int    // 1-based window that errors; 0 = never
+	failErr   error  // the error it returns (default: a lock timeout)
 	cancel    func() // called after the first window when set
 }
 
@@ -36,6 +38,9 @@ func (f *fakePruner) PruneFnCallBodies(_ context.Context, cutoff time.Time, lo, 
 	f.windows = append(f.windows, window{lo, hi})
 	f.calls = append(f.calls, "prune")
 	if f.failAt == len(f.windows) {
+		if f.failErr != nil {
+			return db.FnCallPruneBatch{}, f.failErr
+		}
 		return db.FnCallPruneBatch{}, errors.New("lock timeout")
 	}
 	if f.cancel != nil {
@@ -180,10 +185,29 @@ func TestRun_WindowErrorStops(t *testing.T) {
 	if got := strings.Join(f.calls, ","); got != "prune,prune" {
 		t.Errorf("calls = %s, want a stop at the failing window and no VACUUM", got)
 	}
-	for _, want := range []string{"ids (70, 90]: outcome unknown", "Updated 4 row(s) in 1 window(s)"} {
+	for _, want := range []string{"ids (70, 90]: not committed", "Updated 4 row(s) in 1 window(s)"} {
 		if !strings.Contains(out.String(), want) {
 			t.Errorf("output missing %q:\n%s", want, out.String())
 		}
+	}
+	if strings.Contains(out.String(), "outcome unknown") {
+		t.Errorf("a rolled-back window reported as unknown:\n%s", out.String())
+	}
+}
+
+// TestRun_CommitErrorIsUnknown: only a failed COMMIT leaves a window's
+// outcome unknown.
+func TestRun_CommitErrorIsUnknown(t *testing.T) {
+	f := newFake()
+	f.failAt = 1
+	f.failErr = fmt.Errorf("fn_calls prune: commit ids (50, 70]: %w: %w", db.ErrFnCallPruneCommitUnknown, errors.New("conn reset"))
+	var out strings.Builder
+	err := run(context.Background(), &out, f, options{yes: true, batch: 20, vacuumEvery: 100})
+	if !errors.Is(err, db.ErrFnCallPruneCommitUnknown) {
+		t.Fatalf("err = %v", err)
+	}
+	if !strings.Contains(out.String(), "ids (50, 70]: outcome unknown (the commit failed") {
+		t.Errorf("output:\n%s", out.String())
 	}
 }
 
