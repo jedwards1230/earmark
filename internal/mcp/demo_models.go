@@ -105,7 +105,7 @@ var demoAIEndpoints = []config.AIEndpoint{
 		BaseURL: "http://llm-gateway.demo:4000/v1", Model: demoJudgeAlias, Gateway: "litellm",
 		Options: map[string]string{"temperature": "0", "max_tokens": "4096"}},
 	{ID: "ollama-chat", Type: config.AIEndpointTypeChat, Backend: config.AIBackendOllama,
-		BaseURL: "http://desktop-2.demo:11434/v1", Model: demoFallback},
+		BaseURL: "http://gpu-host.demo:11434/v1", Model: demoFallback},
 	{ID: "litellm-jev", Type: config.AIEndpointTypeSystemOne,
 		BaseURL: "http://llm-gateway.demo:4000", Model: demoJevModel, Gateway: "litellm"},
 }
@@ -132,14 +132,14 @@ const (
 	demoScenarioGatewayKeyInfo   = "gateway-keyinfo"
 )
 
-// demoEndpointProber is a static endpointProber: the direct desktop-2 Ollama is
+// demoEndpointProber is a static endpointProber: the direct gpu-host Ollama is
 // offline; in winddown the LiteLLM gateway is offline too (Judge + Embeddings
 // DOWN); in gateway-allowlist the gateway's /v1/models omits the judge alias
 // (LiteLLM lists only the key's allowed models). Everything else is ready.
 type demoEndpointProber struct{ scenario string }
 
 func (p demoEndpointProber) Probe(_ context.Context, baseURL, model, _ string) endpointProbe {
-	if strings.Contains(baseURL, "desktop-2") ||
+	if strings.Contains(baseURL, "gpu-host") ||
 		(p.scenario == "winddown" && strings.Contains(baseURL, "llm-gateway")) {
 		return endpointProbe{Probed: true, State: epStateOffline}
 	}

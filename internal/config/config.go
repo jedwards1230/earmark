@@ -592,7 +592,7 @@ type Config struct {
 	ABSURL string
 
 	// ABS_TOKEN — bearer token for the ABS REST API.
-	// Populate from 1Password (Audiobookshelf item, api_token field).
+	// An Audiobookshelf API token.
 	// Required when METADATA_PROVIDER includes "abs".
 	ABSToken string
 

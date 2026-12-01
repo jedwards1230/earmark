@@ -7,8 +7,7 @@ earmark exposes two interfaces: an **MCP server** for AI assistants and a **JSON
 ## MCP Server
 
 **Transport**: `streamable-http` (production) or `stdio` (local testing).
-**Base URL**: `:8081/mcp` (in-cluster: `http://earmark.earmark:8081/mcp`).
-**mcp-proxy key**: `"audiobooks"`.
+**Base URL**: `:8081/mcp` (in-cluster: `http://<release>.<namespace>:8081/mcp`) — point any MCP client or gateway at it.
 
 All tools are **read-only**. The two search tools default to the whole library; pass `book` to scope to a single title.
 
@@ -170,7 +169,7 @@ curl -fsS https://<host>/api/v1/asr/info -H "Authorization: Bearer $RUNNER_API_T
 
 ## Dashboard
 
-The MCP HTTP transport also serves an htmx dashboard (LAN-only). **Home (`/`) is the Library page.** The **Pipeline ops page** (`/pipeline`) hosts the auto-refreshing `/status/data` fragment (every 3 s) — counts, pipeline state, a **read-only phase badge**, and token-gated **pause + run-budget** controls — with the **Failed jobs view folded in** (the standalone `/failed` page is removed; `/failed/data` is kept). A compact read-only phase + paused badge also appears in the topbar on every page, linking to `/pipeline`. See CONTRACT §2.12.1 for the full page-route inventory.
+The MCP HTTP transport also serves an unauthenticated htmx dashboard (expose it on a trusted network only). **Home (`/`) is the Library page.** The **Pipeline ops page** (`/pipeline`) hosts the auto-refreshing `/status/data` fragment (every 3 s) — counts, pipeline state, a **read-only phase badge**, and token-gated **pause + run-budget** controls — with the **Failed jobs view folded in** (the standalone `/failed` page is removed; `/failed/data` is kept). A compact read-only phase + paused badge also appears in the topbar on every page, linking to `/pipeline`. See CONTRACT §2.12.1 for the full page-route inventory.
 
 The dashboard **reads** `runner_control.phase` but never writes it — the `earmark batch` coordinator owns phase transitions (CONTRACT §1.4). Only `paused`/`run_limit` are dashboard-writable, via the htmx actions guarded by the `HX-Request` header; the pause + run-budget actions (`/actions/pause`, `/actions/resume`, `/actions/run?n=N`, `/actions/run-clear`) additionally fail closed (render disabled) when `CONTROL_API_TOKEN` is unset. Requeue buttons (`/actions/requeue?id=…`, `/actions/retry-failed`) stay htmx-only.
 

@@ -34,8 +34,8 @@
 --                            collapses every whitespace run (ASCII whitespace
 --                            plus NBSP and the other Unicode space separators)
 --                            to one space, trims, and lower-cases with the ICU
---                            root collation ("und-x-icu"): the live cluster is
---                            initdb'd LC_CTYPE=C, where plain lower() folds
+--                            root collation ("und-x-icu"): on a cluster
+--                            initdb'd LC_CTYPE=C, plain lower() folds
 --                            ASCII only ('ÉMILE' would not equal 'émile'). No
 --                            accent folding: 'é' and 'e' are different
 --                            corrections. Parts are joined with U+001F so

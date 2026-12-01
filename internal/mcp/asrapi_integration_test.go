@@ -45,7 +45,7 @@ func TestIntegrationASRDataErrors(t *testing.T) {
 	// (22P02): 422, nothing written, the claim intact.
 	for name, body := range map[string]string{
 		"lone surrogate in segments": `{"runner":"r1","language":"en","modelName":"m","durationSeconds":1,
-			"segments":[{"text":"a\ud800b"}],"rawText":"ab","metrics":{"runnerHost":"desktop-2"}}`,
+			"segments":[{"text":"a\ud800b"}],"rawText":"ab","metrics":{"runnerHost":"gpu-1"}}`,
 		"lone surrogate in asrParams": `{"runner":"r1","language":"en","modelName":"m","durationSeconds":1,
 			"segments":[],"rawText":"ab","asrParams":{"k":"\udfff"}}`,
 	} {
@@ -82,7 +82,7 @@ func TestIntegrationASRCompleteNUL(t *testing.T) {
 	w := asrDo(t, h, http.MethodPost, "/api/v1/asr/jobs/"+id+"/complete", testRunnerToken,
 		`{"runner":"r1","language":"en","modelName":"m","durationSeconds":1,
 		  "segments":[{"text":"hello","words":[{"word":"hel\u0000lo","start":0.10}]}],
-		  "rawText":"hel\u0000lo","metrics":{"runnerHost":"desktop-2"}}`)
+		  "rawText":"hel\u0000lo","metrics":{"runnerHost":"gpu-1"}}`)
 	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 	assert.True(t, decodeBody[asrCompleteResponse](t, w).MetricsWritten)
 	var raw, word, start string
@@ -107,17 +107,17 @@ func TestIntegrationASRCompleteDoneByAnother(t *testing.T) {
 			"segments":[],"rawText":"x","metrics":{"runnerHost":"` + host + `"}}`
 	}
 
-	w := asrDo(t, h, http.MethodPost, complete, testRunnerToken, body("r1", "desktop-2"))
+	w := asrDo(t, h, http.MethodPost, complete, testRunnerToken, body("r1", "gpu-1"))
 	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 
 	// Another runner's complete for the finished job: 409, metrics untouched.
 	w = asrDo(t, h, http.MethodPost, complete, testRunnerToken, body("r2", "intruder"))
 	require.Equal(t, http.StatusConflict, w.Code, w.Body.String())
 	assert.Equal(t, 1, countASR(t, conn,
-		`SELECT count(*) FROM run_metrics WHERE job_id = $1 AND runner_host = 'desktop-2'`, id))
+		`SELECT count(*) FROM run_metrics WHERE job_id = $1 AND runner_host = 'gpu-1'`, id))
 
 	// The finishing runner's replay: 200 alreadyDone.
-	w = asrDo(t, h, http.MethodPost, complete, testRunnerToken, body("r1", "desktop-2"))
+	w = asrDo(t, h, http.MethodPost, complete, testRunnerToken, body("r1", "gpu-1"))
 	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 	assert.True(t, decodeBody[asrCompleteResponse](t, w).AlreadyDone)
 }

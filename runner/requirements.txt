@@ -1,10 +1,8 @@
 # ASR runner runtime dependencies.
 #
-# These are documented here for reference and for the CI test job. The
-# authoritative production install is the homelab-ansible `asr-runner` role
-# (roles/asr-runner/defaults/main.yaml), which installs into a dedicated
-# Python 3.12 venv — Python 3.14 has no reliable GPU torch wheels and exceeds
-# NeMo's tested ceiling.
+# These are documented here for reference and for the CI test job. A
+# production install goes into a dedicated Python 3.12 venv — Python 3.14 has
+# no reliable GPU torch wheels and exceeds NeMo's tested ceiling.
 #
 # --- GPU runtime (production) ---
 # torch must come from the CUDA 13.0 wheel index (cu128 tops out at 2.11.0):

@@ -99,6 +99,36 @@ the same reason as earmark.evalBackfill.name (the Job-name timestamp suffix).
 Config checksum annotation — roll pods when ConfigMap/env config changes.
 Pass the entire .Values.config as the checksum source.
 */}}
+{{/*
+Name of the Secret holding DATABASE_URL (and, with cnpg.enabled, the CNPG
+bootstrap username/password). Default "<fullname>-pg-credentials".
+*/}}
+{{- define "earmark.databaseSecretName" -}}
+{{- .Values.databaseSecret.name | default (printf "%s-pg-credentials" (include "earmark.fullname" .)) }}
+{{- end }}
+
+{{/*
+Name of the CNPG Cluster (its services are <name>-rw / -ro / -r).
+*/}}
+{{- define "earmark.cnpg.clusterName" -}}
+{{- printf "%s-pg" (include "earmark.fullname" .) }}
+{{- end }}
+
+{{/*
+Name of the Secret holding the CNPG backup S3 credentials.
+Default "<fullname>-s3-backup".
+*/}}
+{{- define "earmark.cnpg.s3SecretName" -}}
+{{- .Values.cnpg.backup.existingSecret | default (printf "%s-s3-backup" (include "earmark.fullname" .)) }}
+{{- end }}
+
+{{/*
+Name of the books PVC. Default "<fullname>-books".
+*/}}
+{{- define "earmark.booksPvcName" -}}
+{{- .Values.booksPvcName | default (printf "%s-books" (include "earmark.fullname" .)) }}
+{{- end }}
+
 {{- define "earmark.configChecksum" -}}
 checksum/config: {{ .Values.config | toJson | sha256sum }}
 {{- end }}
@@ -112,7 +142,7 @@ AI_ENDPOINTS/AI_ROLES so the judge it runs is the one the Deployments see).
 - name: DATABASE_URL
   valueFrom:
     secretKeyRef:
-      name: {{ required "databaseSecret.name is required" .Values.databaseSecret.name | quote }}
+      name: {{ include "earmark.databaseSecretName" . | quote }}
       key: {{ required "databaseSecret.key is required" .Values.databaseSecret.key | quote }}
 - name: BOOKS_DIR
   value: {{ .Values.config.booksDir | quote }}
@@ -167,16 +197,17 @@ AI_ENDPOINTS/AI_ROLES so the judge it runs is the one the Deployments see).
 {{- end }}
 {{- /*
   AI gateway bearer token (CONTRACT §2.14). An AI_ENDPOINTS entry names the env
-  var holding its key via apiKeyEnv; this injects that var from the synced 1Password
-  Secret. Both pods load config (and fail closed if a named var is missing), so it
-  lives in commonEnv. Omitted when itemPath is empty.
+  var holding its key via apiKeyEnv; this injects that var from
+  secrets.aiApiKey.existingSecret. Both pods load config (and fail closed if a
+  named var is missing), so it lives in commonEnv. Omitted when existingSecret
+  is empty.
 */}}
-{{- if and .Values.secrets.enabled .Values.secrets.aiApiKey.itemPath }}
-- name: {{ required "secrets.aiApiKey.envName is required" .Values.secrets.aiApiKey.envName | quote }}
+{{- with .Values.secrets.aiApiKey.existingSecret }}
+- name: {{ required "secrets.aiApiKey.envName is required" $.Values.secrets.aiApiKey.envName | quote }}
   valueFrom:
     secretKeyRef:
-      name: {{ .Values.secrets.aiApiKey.name | quote }}
-      key: {{ .Values.secrets.aiApiKey.key | quote }}
+      name: {{ . | quote }}
+      key: {{ $.Values.secrets.aiApiKey.key | quote }}
 {{- end }}
 {{- /*
   Eval-layer chat endpoint (CONTRACT §2.15). Standalone EVAL_CHAT_* env vars
@@ -229,8 +260,8 @@ AI_ENDPOINTS/AI_ROLES so the judge it runs is the one the Deployments see).
   to the path provider at runtime (the Go factory falls back rather than
   crashing) — confusing to debug. Fail fast at render time instead.
 */}}
-{{- if and .Values.config.absURL (not (and .Values.secrets.enabled .Values.secrets.absToken.itemPath)) }}
-{{- fail "config.absURL is set but secrets.absToken.itemPath is empty (or secrets.enabled is false). ABS_TOKEN is required when ABS_URL is set (CONTRACT §2.4): set secrets.absToken.itemPath, or clear config.absURL to use the path provider." }}
+{{- if and .Values.config.absURL (not .Values.secrets.absToken.existingSecret) }}
+{{- fail "config.absURL is set but secrets.absToken.existingSecret is empty. ABS_TOKEN is required when ABS_URL is set (CONTRACT §2.4): set secrets.absToken.existingSecret, or clear config.absURL to use the path provider." }}
 {{- end }}
 {{- with .Values.config.absURL }}
 - name: ABS_URL
@@ -240,12 +271,12 @@ AI_ENDPOINTS/AI_ROLES so the judge it runs is the one the Deployments see).
 - name: ABS_LIBRARY_ID
   value: {{ . | quote }}
 {{- end }}
-{{- if and .Values.secrets.enabled .Values.secrets.absToken.itemPath }}
+{{- with .Values.secrets.absToken.existingSecret }}
 - name: ABS_TOKEN
   valueFrom:
     secretKeyRef:
-      name: {{ .Values.secrets.absToken.name | quote }}
-      key: {{ .Values.secrets.absToken.key | quote }}
+      name: {{ . | quote }}
+      key: {{ $.Values.secrets.absToken.key | quote }}
 {{- end }}
 {{- /*
   MODELS_FILE (CONTRACT §2.18): the model registry, rendered from
@@ -295,28 +326,6 @@ Renders nothing; fails the render on a collision.
 {{- end }}
 {{- end }}
 
-{{/*
-Shared container securityContext.
-*/}}
-{{- define "earmark.containerSecurityContext" -}}
-runAsNonRoot: true
-runAsUser: 65532
-runAsGroup: 65532
-allowPrivilegeEscalation: false
-readOnlyRootFilesystem: true
-seccompProfile:
-  type: RuntimeDefault
-capabilities:
-  drop:
-    - ALL
-{{- end }}
-
-{{/*
-Shared pod securityContext.
-*/}}
-{{- define "earmark.podSecurityContext" -}}
-fsGroup: 100
-{{- end }}
 
 {{/*
 Shared volumeMounts for both containers.
@@ -359,7 +368,7 @@ Shared volumes spec for both pods.
 {{- define "earmark.volumes" -}}
 - name: books
   persistentVolumeClaim:
-    claimName: {{ required "booksPvcName is required" .Values.booksPvcName | quote }}
+    claimName: {{ include "earmark.booksPvcName" . | quote }}
     readOnly: true
 - name: tmp
   emptyDir: {}

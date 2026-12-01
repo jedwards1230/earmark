@@ -18,13 +18,13 @@
 #       sh -c 'ls /usr/share/postgresql/16/extension/vector.control'
 #   Confirm the tag exists and vector.control is present before applying.
 #
-# See CONTRACT.md section 2.5 for cluster name, database, owner, and backup spec.
+# See CONTRACT.md section 2.5 for the database, owner, and extension requirements.
 {{- if .Values.cnpg.enabled }}
 ---
 apiVersion: postgresql.cnpg.io/v1
 kind: Cluster
 metadata:
-  name: earmark-pg
+  name: {{ include "earmark.cnpg.clusterName" . }}
   namespace: {{ .Release.Namespace }}
   labels:
     {{- include "earmark.labels" . | nindent 4 }}
@@ -45,12 +45,13 @@ spec:
       database: earmark
       owner: earmark
       secret:
-        # Secret name matches the OnePasswordItem below (k8s-earmark-pg-credentials).
-        name: earmark-pg-credentials
+        # basic-auth Secret (username/password); the same Secret carries
+        # DATABASE_URL for the app (databaseSecret).
+        name: {{ include "earmark.databaseSecretName" . | quote }}
       # postInitApplicationSQL runs against the APPLICATION database (earmark).
       # postInitSQL runs against the `postgres` database — so the extensions would
-      # land where the app never connects. Verified on the live cluster (2026-06-08):
-      # with postInitSQL, the app failed with "vector type not found in the database".
+      # land where the app never connects, and the app fails with "vector type
+      # not found in the database".
       postInitApplicationSQL:
         # Activate bundled extensions in the application database.
         # vector: pgvector for VECTOR(768) column + HNSW index (CONTRACT §3)
@@ -60,9 +61,11 @@ spec:
 
   storage:
     size: {{ required "cnpg.storage.size is required" .Values.cnpg.storage.size | quote }}
-    storageClass: {{ required "cnpg.storage.storageClass is required" .Values.cnpg.storage.storageClass | quote }}
+    {{- with .Values.cnpg.storage.storageClass }}
+    storageClass: {{ . | quote }}
+    {{- end }}
 
-  enablePDB: true
+  enablePDB: {{ .Values.cnpg.enablePDB }}
 
   resources:
     requests:
@@ -72,28 +75,30 @@ spec:
       cpu: "1"
       memory: 1Gi
 
-  # Barman Cloud Plugin — WAL archiving + base backups to Garage S3.
+  {{- if .Values.cnpg.backup.enabled }}
+  # Barman Cloud Plugin — WAL archiving + base backups to S3-compatible storage.
   plugins:
     - name: barman-cloud.cloudnative-pg.io
       enabled: true
       isWALArchiver: true
       parameters:
-        barmanObjectName: garage-backup-store
-        serverName: earmark-pg
+        barmanObjectName: {{ include "earmark.fullname" . }}-backup-store
+        serverName: {{ include "earmark.cnpg.clusterName" . }}
         backupTarget: "prefer-standby"
         # NOTE: retentionPolicy is NOT a plugin parameter — the sidecar ignores
         # it there. It lives on the ObjectStore spec below.
+  {{- end }}
 
   monitoring:
-    enablePodMonitor: true
+    enablePodMonitor: {{ .Values.cnpg.monitoring.enablePodMonitor }}
+{{- if .Values.cnpg.backup.enabled }}
 ---
-# ObjectStore — S3-compatible backup endpoint.
-# Must be in the same namespace as the Cluster (CONTRACT section 2.5).
-# The cnpg-garage-secret is created by the OnePasswordItem below.
+# ObjectStore — S3-compatible backup endpoint, in the Cluster's namespace.
+# Credentials come from an existing Secret (cnpg.backup.existingSecret).
 apiVersion: barmancloud.cnpg.io/v1
 kind: ObjectStore
 metadata:
-  name: garage-backup-store
+  name: {{ include "earmark.fullname" . }}-backup-store
   namespace: {{ .Release.Namespace }}
   labels:
     {{- include "earmark.labels" . | nindent 4 }}
@@ -106,17 +111,17 @@ spec:
   retentionPolicy: {{ required "cnpg.backup.retention is required" .Values.cnpg.backup.retention | quote }}
   configuration:
     destinationPath: {{ printf "s3://%s/" (required "cnpg.backup.bucket is required" .Values.cnpg.backup.bucket) | quote }}
-    endpointURL: {{ required "cnpg.backup.garageEndpoint is required" .Values.cnpg.backup.garageEndpoint | quote }}
+    endpointURL: {{ required "cnpg.backup.s3Endpoint is required when cnpg.backup.enabled" .Values.cnpg.backup.s3Endpoint | quote }}
     s3Credentials:
       accessKeyId:
-        name: {{ .Values.secrets.garageSecret.name | quote }}
-        key: ACCESS_KEY_ID
+        name: {{ include "earmark.cnpg.s3SecretName" . | quote }}
+        key: {{ .Values.cnpg.backup.accessKeyIdKey | quote }}
       secretAccessKey:
-        name: {{ .Values.secrets.garageSecret.name | quote }}
-        key: ACCESS_SECRET_KEY
+        name: {{ include "earmark.cnpg.s3SecretName" . | quote }}
+        key: {{ .Values.cnpg.backup.secretAccessKeyKey | quote }}
       region:
-        name: {{ .Values.secrets.garageSecret.name | quote }}
-        key: REGION
+        name: {{ include "earmark.cnpg.s3SecretName" . | quote }}
+        key: {{ .Values.cnpg.backup.regionKey | quote }}
     wal:
       compression: gzip
       maxParallel: 2
@@ -125,7 +130,7 @@ spec:
 apiVersion: postgresql.cnpg.io/v1
 kind: ScheduledBackup
 metadata:
-  name: earmark-pg-backup
+  name: {{ include "earmark.cnpg.clusterName" . }}-backup
   namespace: {{ .Release.Namespace }}
   labels:
     {{- include "earmark.labels" . | nindent 4 }}
@@ -133,8 +138,9 @@ metadata:
 spec:
   schedule: {{ required "cnpg.backup.schedule is required" .Values.cnpg.backup.schedule | quote }}
   cluster:
-    name: earmark-pg
+    name: {{ include "earmark.cnpg.clusterName" . }}
   method: plugin
   pluginConfiguration:
     name: barman-cloud.cloudnative-pg.io
+{{- end }}
 {{- end }}

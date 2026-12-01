@@ -107,7 +107,7 @@ func TestEvalBackfillCronJob(t *testing.T) {
 		"config.aiEndpoints[1].apiKeyEnv=LITELLM_API_KEY",
 		"config.aiRoles.embeddings=embed",
 		"config.aiRoles.eval=judge",
-		"secrets.aiApiKey.itemPath=vaults/x/items/y",
+		"secrets.aiApiKey.existingSecret=ai-gateway-key",
 	)
 	cj, ok := docs["CronJob/earmark-eval-backfill"]
 	require.True(t, ok, "CronJob earmark-eval-backfill not rendered; got %v", keys(docs))
@@ -329,48 +329,38 @@ func TestDeploymentExtraEnvCollisionFails(t *testing.T) {
 	}
 }
 
-// TestRunnerAPITokenOffByDefault: without an itemPath there is no runner-token
-// item and no RUNNER_API_TOKEN env, so the runner API fails closed (503).
+// TestRunnerAPITokenOffByDefault: without an existingSecret there is no
+// RUNNER_API_TOKEN env, so the runner API fails closed (503).
 func TestRunnerAPITokenOffByDefault(t *testing.T) {
 	docs := render(t)
-	assert.NotContains(t, docs, "OnePasswordItem/earmark-runner-api")
 	for _, e := range deployEnv(t, docs, "earmark-mcp") {
 		assert.NotEqual(t, "RUNNER_API_TOKEN", e.(map[string]any)["name"])
 	}
 }
 
-// TestRunnerAPITokenWired: an itemPath renders the OnePasswordItem and wires
-// RUNNER_API_TOKEN from its Secret into the mcp pod only — beside, and
-// separate from, CONTROL_API_TOKEN. secrets.enabled=false drops both.
+// TestRunnerAPITokenWired: an existingSecret wires RUNNER_API_TOKEN from that
+// Secret into the mcp pod only — beside, and separate from, CONTROL_API_TOKEN.
+// The chart creates no Secret for either.
 func TestRunnerAPITokenWired(t *testing.T) {
 	docs := render(t,
-		"secrets.runnerApiToken.itemPath=vaults/example/items/k8s-earmark-earmark-runner-token",
-		"secrets.controlApiToken.itemPath=vaults/example/items/k8s-earmark-earmark-control-api",
+		"secrets.runnerApiToken.existingSecret=my-runner-token",
+		"secrets.controlApiToken.existingSecret=my-control-token",
 	)
-	item := docs["OnePasswordItem/earmark-runner-api"]
-	require.NotNil(t, item, "runner-token OnePasswordItem not rendered; have %v", keys(docs))
-	assert.Equal(t, "vaults/example/items/k8s-earmark-earmark-runner-token", dig(t, item, "spec", "itemPath"))
+	for k := range docs {
+		assert.False(t, strings.HasPrefix(k, "Secret/"), "chart must not create %s", k)
+	}
 
 	mcp := docs["Deployment/earmark-mcp"]
 	runner := hasNamed(t, dig(t, mcp, "spec", "template", "spec", "containers", 0, "env"), "RUNNER_API_TOKEN")
 	require.NotNil(t, runner, "RUNNER_API_TOKEN not on the mcp pod")
-	assert.Equal(t, map[string]any{"name": "earmark-runner-api", "key": "API_TOKEN"},
+	assert.Equal(t, map[string]any{"name": "my-runner-token", "key": "API_TOKEN"},
 		dig(t, runner, "valueFrom", "secretKeyRef"))
 	control := hasNamed(t, dig(t, mcp, "spec", "template", "spec", "containers", 0, "env"), "CONTROL_API_TOKEN")
 	require.NotNil(t, control)
-	assert.Equal(t, "earmark-control-api", dig(t, control, "valueFrom", "secretKeyRef", "name"))
+	assert.Equal(t, "my-control-token", dig(t, control, "valueFrom", "secretKeyRef", "name"))
 
 	for _, e := range deployEnv(t, docs, "earmark-ingest") {
 		assert.NotEqual(t, "RUNNER_API_TOKEN", e.(map[string]any)["name"], "the ingest pod serves no runner API")
-	}
-
-	off := render(t,
-		"secrets.enabled=false",
-		"secrets.runnerApiToken.itemPath=vaults/example/items/k8s-earmark-earmark-runner-token",
-	)
-	assert.NotContains(t, off, "OnePasswordItem/earmark-runner-api")
-	for _, e := range deployEnv(t, off, "earmark-mcp") {
-		assert.NotEqual(t, "RUNNER_API_TOKEN", e.(map[string]any)["name"])
 	}
 }
 
@@ -420,9 +410,10 @@ func TestRunnerAPITokenSchemaRejectsBadValues(t *testing.T) {
 		t.Skip("helm not on PATH")
 	}
 	for _, tc := range []struct{ set, path string }{
-		{"secrets.runnerApiToken.name=", "/secrets/runnerApiToken/name"},
 		{"secrets.runnerApiToken.key=", "/secrets/runnerApiToken/key"},
 		{"secrets.runnerApiToken.unknown=x", "/secrets/runnerApiToken"},
+		// The 1Password-specific keys are gone; a stale values file fails loudly.
+		{"secrets.runnerApiToken.itemPath=x", "/secrets/runnerApiToken"},
 	} {
 		t.Run(tc.set, func(t *testing.T) {
 			out, err := exec.Command("helm", "template", "earmark", chartDir,

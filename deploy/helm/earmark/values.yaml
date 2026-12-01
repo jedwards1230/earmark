@@ -30,13 +30,16 @@ mcp:
   #   - {name: OTEL_EXPORTER_OTLP_ENDPOINT, value: "http://collector:4318"}
   #   - {name: OTEL_SERVICE_NAME, value: earmark-mcp}
   #   - {name: OTEL_METRICS_EXPORTER, value: prometheus}
-  # earmark speaks OTLP http/protobuf only (:4318, never :4317). Also set
-  # OTEL_METRICS_EXPORTER=prometheus: /metrics is already scraped by the
-  # PodMonitor, so an OTLP metric push would publish every series twice.
+  # earmark speaks OTLP http/protobuf only (:4318, never :4317). If /metrics is
+  # also scraped (podMonitor.enabled), set OTEL_METRICS_EXPORTER=prometheus so
+  # an OTLP metric push doesn't publish every series twice.
   # ADDITIONS ONLY: a name the chart already sets (DATABASE_URL,
   # MCP_TRANSPORT, …) fails the render — change it via `config` instead. See
   # ingest.extraEnv and evalBackfill.extraEnv for the other workloads.
   extraEnv: []
+  # -- Resources for the mcp container only. Empty → the shared `resources`
+  #    below. Set it when the server needs less (or more) than the ingest worker.
+  resources: {}
 
 # ── Ingest worker ──────────────────────────────────────────────────────────────
 # The ingest Deployment (`earmark monitor`) has no other per-workload values;
@@ -54,50 +57,86 @@ podAnnotations: {}
 # -- Additional pod labels (also applied to the evalBackfill Job pods)
 podLabels: {}
 
+# -- Pod-level securityContext for every earmark pod (both Deployments and both
+#    CronJobs). Empty by default: the image runs as 65532:65532 and needs no
+#    fsGroup. Set e.g. {fsGroup: <gid>} if your books volume needs it.
+podSecurityContext: {}
+
+# -- Container securityContext for every earmark container. The default is the
+#    restricted Pod Security Standard profile the distroless image supports.
+securityContext:
+  runAsNonRoot: true
+  runAsUser: 65532
+  runAsGroup: 65532
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  seccompProfile:
+    type: RuntimeDefault
+  capabilities:
+    drop:
+      - ALL
+
+# -- Extra envFrom sources (core/v1 EnvFromSource list) added to every earmark
+#    container, e.g. a ConfigMap or Secret of OTEL_* settings. A name the chart
+#    sets in `env` takes precedence over the same name from envFrom.
+envFrom: []
+
 service:
   type: ClusterIP
   port: 8081
 
+# Ingress for the MCP server, dashboard and HTTP API. Disabled by default.
 ingress:
-  enabled: true
-  annotations:
-    cert-manager.io/cluster-issuer: "letsencrypt-prod"
-    traefik.ingress.kubernetes.io/router.entrypoints: web,websecure
-    traefik.ingress.kubernetes.io/router.middlewares: kube-system-redirect-lan@kubernetescrd
-  host: audiobooks-kb.example.com
-  tlsSecretName: audiobooks-kb-tls
+  enabled: false
+  # IngressClass name; empty omits ingressClassName (the cluster default class).
+  className: ""
+  # Controller/cert-manager annotations, e.g. cert-manager.io/cluster-issuer.
+  annotations: {}
+  # Required when enabled, e.g. earmark.example.com.
+  host: ""
+  # Name of the TLS Secret for host. Empty → no tls block (plain HTTP, or TLS
+  # terminated elsewhere).
+  tlsSecretName: ""
 
 # ── Prometheus PodMonitor ───────────────────────────────────────────────────────
 # Scrapes /metrics (CONTRACT §2.16) on BOTH pods: the mcp pod's http port (8081)
 # and the ingest pod's metrics port (8082). Requires the Prometheus Operator
-# (PodMonitor CRD). Disable if your cluster scrapes via a different mechanism.
+# (PodMonitor CRD), so it is off by default.
 podMonitor:
-  enabled: true
+  enabled: false
   # interval/scrapeTimeout are standard Prometheus scrape settings.
   interval: 30s
   scrapeTimeout: 10s
 
 # ── Credentials ────────────────────────────────────────────────────────────────
-# Existing Secret containing DATABASE_URL (created by the CNPG OnePasswordItem).
-# The chart references this secret by name; it does not create it.
+# The chart never creates Secrets. Every credential is read from a plain
+# Kubernetes Secret you provide by name — create it with kubectl, External
+# Secrets, Sealed Secrets, a secrets-manager operator, or ship that resource
+# with the release via extraObjects (bottom of this file).
+#
+# Existing Secret holding the PostgreSQL DSN. Both Deployments and the CronJobs
+# read DATABASE_URL from it. With cnpg.enabled it is ALSO the CNPG bootstrap
+# secret, so it must then be a kubernetes.io/basic-auth Secret carrying
+# `username` (earmark) and `password` as well as the DSN key.
 databaseSecret:
-  # Name of the K8s Secret that holds the DATABASE_URL key.
-  name: earmark-pg-credentials
+  # Empty → "<fullname>-pg-credentials".
+  name: ""
   # Key within the secret that contains the PostgreSQL DSN.
   key: DATABASE_URL
 
-# ── Books NFS PVC ──────────────────────────────────────────────────────────────
-# ReadOnlyMany PVC that must already exist in this namespace.
-# See CONTRACT.md §2.6 for the static PV + PVC pattern.
-booksPvcName: books-ro
+# ── Books PVC ──────────────────────────────────────────────────────────────────
+# Existing PVC with the audiobook library, mounted read-only at config.booksDir
+# in both pods. It must already exist in this namespace (any ReadOnlyMany or
+# ReadWriteMany volume works). Empty → "<fullname>-books".
+booksPvcName: ""
 
 # ── Application config ─────────────────────────────────────────────────────────
 config:
   # ── Legacy embeddings endpoint (CONTRACT §2.4) ─────────────────────────────
   # EMBEDDINGS_BASE_URL/EMBEDDINGS_MODEL are the deprecated single-endpoint vars.
   # When aiEndpoints (below) is empty, the app synthesizes a `_legacy` embeddings
-  # endpoint from these two — which is exactly why the live dashboard shows the
-  # endpoint as `_legacy`. Set aiEndpoints + aiRoles to give it a real id.
+  # endpoint from these two, which the dashboard shows as `_legacy`. Set
+  # aiEndpoints + aiRoles to give it a real id.
   embeddingsBaseURL: "http://ollama:11434/v1"
   embeddingsModel: "nomic-embed-text"
   booksDir: "/books"
@@ -185,7 +224,7 @@ config:
   #     - {id: vllm-eval, type: chat, backend: vllm,
   #        baseURL: "http://vllm:8000/v1", model: qwen2.5-7b-instruct}
   #   aiRoles: {embeddings: ollama-embed, eval: vllm-eval}
-  # Behind LiteLLM (with secrets.aiApiKey.itemPath set):
+  # Behind LiteLLM (with secrets.aiApiKey.existingSecret set):
   #     - {id: litellm-embed, type: embeddings, backend: openai-compat,
   #        baseURL: "http://litellm:4000/v1", model: nomic-embed-text,
   #        apiKeyEnv: LITELLM_API_KEY, gateway: litellm}
@@ -211,7 +250,7 @@ config:
   # "Audio-vote rung"): the vote rule it counts and the second-ASR pilot models
   # (finding_asr_votes.model_id + model_revision) that must all agree, at least
   # two. Without it the rung refuses to run unless given --audio-rule and
-  # --audio-model. The pilots this deployment runs:
+  # --audio-model. Example:
   #     audio_vote:
   #       rule: asr_vote@v2
   #       models:
@@ -250,10 +289,11 @@ config:
   #   chain:abs,path — try each left-to-right, first non-empty wins
   # The factory falls back to "path" if ABS is requested but unconfigured.
   metadataProvider: "path"
-  # Base URL of the in-cluster Audiobookshelf instance. Required when
-  # metadataProvider includes "abs"; ignored otherwise. e.g. http://audiobookshelf.media
-  # NOTE: setting absURL REQUIRES secrets.absToken.itemPath — the chart fails to
-  # render otherwise (ABS_TOKEN is mandatory when ABS_URL is set; CONTRACT §2.4).
+  # Base URL of the Audiobookshelf instance. Required when metadataProvider
+  # includes "abs"; ignored otherwise. e.g. http://audiobookshelf.<namespace>
+  # NOTE: setting absURL REQUIRES secrets.absToken.existingSecret — the chart
+  # fails to render otherwise (ABS_TOKEN is mandatory when ABS_URL is set;
+  # CONTRACT §2.4).
   absURL: ""
   # ABS books library UUID. Empty → the service's built-in default Books library.
   absLibraryID: ""
@@ -322,6 +362,9 @@ evalBackfill:
   # Annotations for the Job pods only (podAnnotations above is NOT applied: its
   # Velero hooks name volumes these pods don't have). podLabels IS applied.
   podAnnotations: {}
+  # PriorityClass for the Job pods. Empty = unset (cluster default). The class
+  # must already exist.
+  priorityClassName: ""
   # The judge is a remote HTTP call, so the pod itself is light.
   resources:
     requests:
@@ -367,9 +410,10 @@ batch:
   # waiting out activeDeadlineSeconds. null omits the flag (the CLI default, 3h).
   phaseTimeout: null
   # Full gpu-arbiter /status URL (http://<gpu-host>:48750/status) → GPU_ARBITER_URL,
-  # so each batch waits out a game first. Must end in /status: the coordinator
-  # GETs it verbatim, and a bare base URL would read as "unreachable" and
-  # silently skip the game-yield. Empty = no game-yield (logged once per run).
+  # so each batch waits until the GPU is free of higher-priority work. Must end
+  # in /status: the coordinator GETs it verbatim, and a bare base URL would read
+  # as "unreachable" and silently skip the yield. Empty = no yield (logged once
+  # per run).
   gpuArbiterUrl: ""
   # Extra `earmark batch` flags appended after the built-in ones, e.g.
   # ["--poll-interval", "30s"] or ["--already-running-exit-code", "75"].
@@ -400,6 +444,9 @@ batch:
   # Annotations for the Job pods only (podAnnotations above is NOT applied: its
   # Velero hooks name volumes these pods don't have). podLabels IS applied.
   podAnnotations: {}
+  # PriorityClass for the Job pods. Empty = unset (cluster default). The class
+  # must already exist.
+  priorityClassName: ""
   # The coordinator only polls Postgres every few seconds.
   resources:
     requests:
@@ -439,72 +486,85 @@ cnpg:
   # The class must already exist: admission rejects pods that name a missing one.
   priorityClassName: ""
 
+  # PodDisruptionBudget for the primary (CNPG's own default is true). With
+  # instances: 1 that PDB blocks every drain of the node, so you may want false.
+  enablePDB: true
+
+  # Have the CNPG operator create a PodMonitor for the database pods (requires
+  # the Prometheus Operator).
+  monitoring:
+    enablePodMonitor: false
+
   storage:
     size: 20Gi
-    storageClass: nfs-databases
+    # Empty → storageClass omitted (the cluster's default StorageClass).
+    storageClass: ""
 
-  # S3-compatible backup store; the real endpoint is supplied by the
-  # deploying environment's values (placeholder default below).
+  # WAL archiving + scheduled base backups to any S3-compatible object store,
+  # through the Barman Cloud CNPG plugin (which must be installed). Off by
+  # default.
   backup:
-    garageEndpoint: "http://s3.example.com:3900"
+    enabled: false
+    # S3 endpoint URL, required when enabled, e.g. https://s3.example.com
+    s3Endpoint: ""
     bucket: "postgres-backups"
     retention: "30d"
     # Six-field cron: daily at 03:00 (CONTRACT §2.5)
     schedule: "0 0 3 * * *"
+    # Existing Secret with the S3 credentials. Empty → "<fullname>-s3-backup".
+    existingSecret: ""
+    # Keys within that Secret.
+    accessKeyIdKey: ACCESS_KEY_ID
+    secretAccessKeyKey: ACCESS_SECRET_KEY
+    regionKey: REGION
 
-# ── 1Password OnePasswordItems ──────────────────────────────────────────────────
+# ── Optional credentials ────────────────────────────────────────────────────────
+# Each token is read from an existing Secret you provide (see the note at
+# databaseSecret). Leave existingSecret empty to leave the feature off.
 secrets:
-  enabled: true
-
-  # DB credentials for the CNPG cluster (CONTRACT §2.5)
-  dbCredentials:
-    itemPath: "vaults/example/items/earmark-pg-credentials"
-
-  # Shared Garage S3 secret for CNPG backups (CONTRACT §2.5)
-  garageSecret:
-    name: cnpg-garage-secret
-    itemPath: "vaults/example/items/cnpg-garage-secret"
-
-  # Bearer token for the JSON control API (PUT/POST/DELETE /api/v1/pipeline/*).
-  # When itemPath is set, the 1Password item is synced to a Secret and wired to
-  # the MCP pod's CONTROL_API_TOKEN env. Leave itemPath empty to omit it — the
-  # mutating control endpoints then fail closed (503). `key` is the field label in
-  # the 1Password item that holds the token.
+  # Bearer token for the JSON control API (PUT/POST/DELETE /api/v1/pipeline/*),
+  # wired to the MCP pod's CONTROL_API_TOKEN env. Empty existingSecret → omitted,
+  # and the mutating control endpoints fail closed (503). `key` is the key in the
+  # Secret that holds the token.
   controlApiToken:
-    name: earmark-control-api
+    existingSecret: ""
     key: API_TOKEN
-    itemPath: ""
 
   # Bearer token for the ASR runner API (/api/v1/asr/*): the runner's claim /
   # heartbeat / done / fail / release protocol and gpu-arbiter's resume over
-  # HTTP (CONTRACT §2.12). A SEPARATE secret from controlApiToken — neither
-  # opens the other's routes. When itemPath is set, the 1Password item is synced
-  # to a Secret and wired to the MCP pod's RUNNER_API_TOKEN env. Leave itemPath
-  # empty to omit it — every runner route then fails closed (503) and the runner
-  # stays on its direct DATABASE_URL. `key` is the field label in the 1Password
-  # item that holds the token.
+  # HTTP (CONTRACT §2.12). A SEPARATE token from controlApiToken — neither
+  # opens the other's routes. Wired to the MCP pod's RUNNER_API_TOKEN env. Empty
+  # existingSecret → omitted: every runner route fails closed (503) and the
+  # runner stays on its direct DATABASE_URL. `key` is the key in the Secret.
   runnerApiToken:
-    name: earmark-runner-api
+    existingSecret: ""
     key: API_TOKEN
-    itemPath: ""
 
-  # Audiobookshelf API bearer token — synced to a Secret consumed by the ingest
-  # pod's ABS_TOKEN env (used when config.metadataProvider includes "abs").
-  # Leave itemPath empty to omit it — the metadata factory then falls back to the
-  # path provider. `key` is the field label in the 1Password item holding the token.
+  # Audiobookshelf API bearer token → ABS_TOKEN (used when
+  # config.metadataProvider includes "abs"). Empty existingSecret → omitted; the
+  # metadata factory then falls back to the path provider. `key` is the key in
+  # the Secret.
   absToken:
-    name: earmark-abs
+    existingSecret: ""
     key: api_token
-    itemPath: ""
 
-  # Bearer token (e.g. a LiteLLM virtual key) for an authenticated AI gateway.
-  # When itemPath is set, the 1Password item is synced to a Secret and exposed to
-  # BOTH pods as the env var named by `envName`; point an aiEndpoints entry at it
-  # with `apiKeyEnv: <envName>` (CONTRACT §2.14). Leave itemPath empty to omit it
-  # — but then no endpoint may set apiKeyEnv, or the app fails at startup. `key`
-  # is the field label in the 1Password item holding the token.
+  # Bearer token (e.g. a LiteLLM virtual key) for an authenticated AI gateway,
+  # exposed to every pod as the env var named by `envName`; point an aiEndpoints
+  # entry at it with `apiKeyEnv: <envName>` (CONTRACT §2.14). Empty
+  # existingSecret → omitted, but then no endpoint may set apiKeyEnv, or the app
+  # fails at startup. `key` is the key in the Secret.
   aiApiKey:
-    name: earmark-litellm-key
+    existingSecret: ""
     key: API_KEY
     envName: LITELLM_API_KEY
-    itemPath: ""
+
+# -- Extra manifests rendered with the release: each entry is a map or a string,
+#    passed through `tpl`. Use it to ship the Secrets above from whatever secrets
+#    handler you run, e.g. an ExternalSecret:
+#   extraObjects:
+#     - apiVersion: external-secrets.io/v1
+#       kind: ExternalSecret
+#       metadata:
+#         name: '{{ include "earmark.fullname" . }}-pg-credentials'
+#       spec: {...}
+extraObjects: []

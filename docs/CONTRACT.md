@@ -798,7 +798,7 @@ the HTTP cutover.
 
 `arbiter_yield` is gpu-arbiter's **own** request that the ASR runner step off the GPU (a
 higher-priority tenant — a game, ComfyUI — wants the card). It is written **only** by
-gpu-arbiter's `gpu_gate` (homelab-ansible): yield sets it `true` and `arbiter_yield_at = now()`;
+gpu-arbiter's `gpu_gate` (the GPU gate script beside the runner): yield sets it `true` and `arbiter_yield_at = now()`;
 resume sets it `false` and `arbiter_yield_at = now()`. With it, `phase` has one writer again —
 `earmark batch` and operators — instead of the gate borrowing `phase='analyze'` (the legacy
 hold, `updated_by LIKE 'gpu-arbiter:yield:%'`, which the new gate's resume still undoes so an
@@ -819,8 +819,8 @@ decremented it, so a bounded run (`earmark batch`) spends one more unit when the
 claimed again — a bounded run counts claims, not books. A runner reads the column defensively:
 absent (a database older than 00018), a missing row or a read error is `false`. The Go service
 only reads it — `/api/v1/status` `pipeline.arbiterYield` / `arbiterYieldAt` ("held by
-gpu-arbiter"). **Deploy order:** an earmark release containing 00018 and a runner pin bump in
-homelab-ansible (`asr_runner_windows_source_ref`) first; the `gpu_gate` change that writes
+gpu-arbiter"). **Deploy order:** an earmark release containing 00018 and a runner pin bump
+first; the `gpu_gate` change that writes
 `arbiter_yield` ships with or after that pin bump, never before (the gate does not tolerate a
 schema without the column). The gate's `resume`, `busy` and `heartbeat-age` are
 also served over HTTP (`POST /api/v1/asr/arbiter/resume`, `GET /api/v1/asr/control`,
@@ -1525,7 +1525,7 @@ there is no other schema code. The version is recorded in `goose_db_version`.
 | 19 | `00019_finding_events_detail.sql` | The audio-vote rung's audit record (§2.17 "Version history", §2.19 "Audio-vote rung"): `finding_events.detail JSONB`, nullable, with `CHECK (detail IS NULL OR jsonb_typeof(detail) = 'object')` added `NOT VALID` (every existing row is NULL, so a validating scan under the lock would prove nothing). No default, no rewrite, no backfill; neither statement is `IF NOT EXISTS`-guarded (goose applies the version once, in one transaction); ACCESS EXCLUSIVE on `finding_events` for a moment, `lock_timeout` 5s; the append-only triggers are row triggers and do not fire for DDL. Ends 17's "nothing reads it in decide": the rung reads `finding_asr_votes`. Down refuses while any row carries a detail unless `earmark.allow_data_loss = 'on'`. |
 | 21 | `00021_runner_desired_version_source.sql` | (There is no version 20; goose allows gaps, as with 16. Versions are applied in order, so merge order is jedwards1230/earmark#242 → #243 (this, 21) → #244 (22) → #245 (23).) Who set the runner's desired version (§1.4 "Following the server version"): `runner_control.desired_runner_version_source TEXT`, nullable, `CHECK (… IS NULL OR … IN ('operator','follow'))`, `ADD COLUMN IF NOT EXISTS` (Down `DROP COLUMN IF EXISTS`). No default, no rewrite, no backfill — `NULL` reads as an operator's (or no) request. ACCESS EXCLUSIVE on the one-row `runner_control` only, `lock_timeout` 5s. |
 | 22 | `00022_runner_reports.sql` | The runner self-report (§1.12): `runner_reports` — the latest report per runner identity (`runner` PK, `version`, `host`, `pid`, `started_at`, `gpu`/`last_error` JSONB objects, `log_tail` JSONB array, `reported_at`) plus `runner_reports_reported_at_idx`. New table only: no ALTER, no lock on an existing table, nothing backfilled (`lock_timeout` 5s by convention). Down drops it without a guard — every row is re-sent by the next heartbeat. Versions apply strictly in order and there is no version 20 (goose allows gaps), so the merge order is jedwards1230/earmark#242 → #243 (21) → #244 (this, 22) → #245 (23). |
-| 23 | `00023_pilot_texts.sql` | (Follows 21 and 22, jedwards1230/earmark#243 and #244.) Retires the second-ASR pilot's bulk (§1.11): `pilot_texts` (`id` = the `pilot_transcripts` id, `file_path`, `production_transcript_id` → `transcripts(id) ON DELETE CASCADE`, `model_id`, `model_revision`, `scope` with 17's CHECK, `raw_text`, `created_at`; 17's unique key and production index) filled from `pilot_transcripts` verbatim, so the spelling pass reads the same rows; `finding_asr_votes.model_revision TEXT NOT NULL` (and `model_id`) set from each vote's pilot row; the votes' foreign key moves from `pilot_transcripts` to `pilot_texts` (same ids, `ON DELETE CASCADE`); `DROP TABLE pilot_transcripts` (547 MB, 415 MB of it segments; the files are returned at once). Locks `transcripts`, `pilot_transcripts`, `finding_asr_votes` ACCESS EXCLUSIVE up front, in that order (dropping a table with a foreign key locks the referenced table's RI triggers; a requeue locks `transcripts` first), `lock_timeout` 5s; readers of `transcripts` wait for the ~100 MB copy (about 2 s on a local disk). Down recreates `pilot_transcripts` empty with 17's schema and foreign key, and refuses while `pilot_texts` or `finding_asr_votes` has rows unless `earmark.allow_data_loss = 'on'` (then the votes are deleted); the data is in the nas-1 dump named in the file. |
+| 23 | `00023_pilot_texts.sql` | (Follows 21 and 22, jedwards1230/earmark#243 and #244.) Retires the second-ASR pilot's bulk (§1.11): `pilot_texts` (`id` = the `pilot_transcripts` id, `file_path`, `production_transcript_id` → `transcripts(id) ON DELETE CASCADE`, `model_id`, `model_revision`, `scope` with 17's CHECK, `raw_text`, `created_at`; 17's unique key and production index) filled from `pilot_transcripts` verbatim, so the spelling pass reads the same rows; `finding_asr_votes.model_revision TEXT NOT NULL` (and `model_id`) set from each vote's pilot row; the votes' foreign key moves from `pilot_transcripts` to `pilot_texts` (same ids, `ON DELETE CASCADE`); `DROP TABLE pilot_transcripts` (547 MB, 415 MB of it segments; the files are returned at once). Locks `transcripts`, `pilot_transcripts`, `finding_asr_votes` ACCESS EXCLUSIVE up front, in that order (dropping a table with a foreign key locks the referenced table's RI triggers; a requeue locks `transcripts` first), `lock_timeout` 5s; readers of `transcripts` wait for the ~100 MB copy (about 2 s on a local disk). Down recreates `pilot_transcripts` empty with 17's schema and foreign key, and refuses while `pilot_texts` or `finding_asr_votes` has rows unless `earmark.allow_data_loss = 'on'` (then the votes are deleted); the data comes back only from a `pg_dump` taken before applying. |
 
 **Rules.** Schema changes are new numbered files; a migration that has shipped
 is never edited. **Migrations are merged and deployed strictly in version
@@ -1777,7 +1777,7 @@ then stays put across releases. On production that is decide `426a4e4dd67b…`
   rebuilds only chunks flagged `embedding_stale` (a correction applied or
   reverted, §2.17) and new transcripts. A stale-by-recipe chunk is reported,
   never re-embedded automatically — so no release has ever triggered a
-  library re-embed on mini-1, before or after this change.
+  library re-embed, before or after this change.
 - **Per-recipe series and groupings** that key on the exact id start a new
   series once: `earmark_recipe_info`, `earmark_quality_index{recipe}`,
   `decide revert --recipe`, and the decide report's `recipe` line.
@@ -2308,10 +2308,9 @@ CREATE TABLE finding_asr_votes (
   before. Scope `full` is the whole track; `findings` rows (only the windows
   around held findings) are kept because votes point at them, and the
   spelling pass skips them. Segments, backend, window, timing and VRAM
-  columns were dropped: the whole table as of 2026-12-01 (8,190 rows) is on
-  nas-1 at `/mnt/tank-hdd/backups/earmark/pilot_transcripts-20261201.dump`
-  (`pg_dump -Fc`, sha256
-  `4fef137b3498d247dd3831f2ba4f14cad73248f902c724d54161cb57364facb5`).
+  columns were dropped: take a `pg_dump -Fc -t pilot_transcripts` before
+  applying migration 23, and restore it after a Down with
+  `pg_restore --data-only -t pilot_transcripts`.
 - **`finding_asr_votes.pilot_transcript_id`** is kept as named (it is in the
   audio-vote rung's `finding_events.detail` snapshots, §2.19) and now
   references `pilot_texts (id)` — the same ids. `model_id` and
@@ -2421,7 +2420,7 @@ whole text first, and URL userinfo whose `@` fell past the cut is masked to
 the end. Lone surrogates (a non-UTF-8 file name) become `?`, so a report
 always encodes. The server does not redact. Log lines still carry operational detail (book paths,
 host names), so the read endpoints are open like the other `/api/v1` reads —
-LAN-only ingress, no token (§2.12) — and the content is capped as above.
+no token (§2.12), so expose them on a trusted network only — and the content is capped as above.
 
 **GPU probe.** Cheap and best-effort: the name and VRAM from `torch.cuda`
 (`get_device_name`, `mem_get_info`) only when torch is already loaded, the
@@ -2439,33 +2438,25 @@ heartbeat.
 
 | Property | Value |
 |----------|-------|
-| Namespace | `earmark` |
 | Go binary image | `ghcr.io/jedwards1230/earmark` |
 | Helm chart OCI ref | `oci://ghcr.io/jedwards1230/charts/earmark` |
-| Ingress hostname | `audiobooks-kb.example.com` |
-| CNPG cluster name | `earmark-pg` |
+| Workload names | derived from the release (`<release>-mcp`, `<release>-ingest`, Service `<release>`) |
+| CNPG cluster name | `<release>-pg` (rw service `<release>-pg-rw`) |
 
-`audiobooks.example.com` may be taken by an existing Audiobookshelf instance. Do NOT use it here.
+The namespace and Ingress hostname are the installer's choice (`ingress.host`).
 
 ### 2.2 MCP Transport
 
 | Property | Value |
 |----------|-------|
-| Transport | `streamable-http` (wiki parity) |
+| Transport | `streamable-http` |
 | Session mode | stateless (`StreamableHTTPOptions.Stateless`): no `Mcp-Session-Id`, POST only (GET/DELETE answer `405`) |
 | Container port | `8081` |
 | URL path | `/mcp` |
-| In-cluster URL | `http://earmark.earmark:8081/mcp` |
-| mcp-proxy upstream key | `"audiobooks"` |
+| In-cluster URL | `http://<release>.<namespace>:8081/mcp` |
 
-The mcp-proxy configmap entry (add to `mcpServers` object):
-
-```json
-"audiobooks": {
-  "url": "http://earmark.earmark:8081/mcp",
-  "transportType": "streamable-http"
-}
-```
+Point any MCP client or gateway at the in-cluster URL with the
+`streamable-http` transport.
 
 The HTTP handler **must stay stateless**. go-sdk serves protocol revision
 `2026-07-28` over streamable HTTP only on a stateless handler. A stateful one
@@ -2508,7 +2499,7 @@ API, which fails closed (`503`) on a mutating call with no
 equivalent per-call credential — any client that can reach `/mcp` can call
 `decide_transcript_correction` or `create_transcript_correction`. As it stands
 this is judged acceptable, not settled, on three grounds: the MCP HTTP transport
-is LAN-only (the same posture as the dashboard and the control API); no write
+is meant for a trusted network only (the same posture as the dashboard and the control API); no write
 here deletes anything or touches transcript provenance; and every decision is
 reversible by construction (a state flip has an inverse, and a finding — human-
 or judge-authored — is never deleted). Per-call authorization for MCP writes (a
@@ -2712,7 +2703,7 @@ All env var names are fixed. No synonyms, no alternatives.
 | `AI_ENDPOINTS` | no | JSON array of AI endpoint descriptors (the AI endpoint registry, §2.14). When set, `AI_ROLES` is required and the `EMBEDDINGS_*` vars are ignored. **Malformed value is fatal** (fail-closed). Empty → the `EMBEDDINGS_*` legacy path applies. |
 | `AI_ROLES` | no | JSON object binding role names (`embeddings`, `eval`, `decide`, `scan`) to endpoint IDs (§2.14). Required when `AI_ENDPOINTS` is set. |
 | `MODELS_FILE` | no | Path to the model registry YAML (§2.18): per step, the expected answering model, revision pin and prompt version stamped into provenance recipes (§1.9). Unset → no pins. Unreadable / malformed / unknown step or field / an `alias` contradicting `AI_ENDPOINTS` is **fatal** (fail-closed). |
-| `BOOKS_DIR` | no | `/books` (read-only NFS mount inside container) |
+| `BOOKS_DIR` | no | `/books` (the read-only books volume inside the container, §2.6) |
 | `MCP_HTTP_ADDR` | no | `:8081` |
 | `INGEST_HTTP_ADDR` | no | `:8082`. The `earmark monitor` (ingest) process serves a minimal HTTP listener here for `/healthz` (liveness) and `/metrics` (Prometheus, §2.16). The mcp pod uses `MCP_HTTP_ADDR` for its surface; this is the ingest pod's only HTTP port. Chosen to avoid colliding with `:8081`. |
 | `LOG_FORMAT` | no | `pretty` (default — human-readable, ANSI-colored `PrettyHandler`). Set `json` for a `slog` JSON handler writing one JSON object per line to stdout (parseable in Loki); a record logged inside an OpenTelemetry span also carries `trace_id`/`span_id` (§2.16). Both carry the `module` attribute and honor `LOG_DEBUG`/`LOG_VERBOSE`. Used by both Go pods. `earmark mcp` in stdio mode writes all log lines to stderr. |
@@ -2809,7 +2800,7 @@ vars are new and **optional** — see §2.13 for the vocabulary.
 |----------|----------|-----------------|
 | `DATABASE_URL` | yes unless `EARMARK_API_URL` + `EARMARK_RUNNER_TOKEN` set | Same DSN as Go service — DB mode: the runner connects directly to the CNPG rw endpoint (or a LAN route to it). Ignored (logged once) in HTTP mode. |
 | `EARMARK_API_URL` | no | Base URL of the earmark MCP pod's HTTP surface, e.g. `https://earmark.example.com` (a trailing `/` is tolerated). With `EARMARK_RUNNER_TOKEN` it switches the runner to **HTTP mode**: every claim / heartbeat / done / fail / release / control read goes through the ASR runner API (§2.12.3) instead of Postgres. Setting exactly one of the pair is a startup (and `--self-check`) error; neither = DB mode exactly as before, so the server and the runner deploy in either order. Must be **`https://`** — the bearer token rides on every request, so `http://` is a startup and `--self-check` error unless `EARMARK_API_ALLOW_HTTP=1`. Also an error: credentials (`user:pass@`), a query (`?`) or a fragment (`#`) — the runner appends the route to the base, so either would swallow it and every call would 404 forever. The errors never echo the value. |
-| `EARMARK_RUNNER_TOKEN` | no | The bearer token for the runner API — the server's `RUNNER_API_TOKEN` (1Password `k8s-earmark-earmark-runner-token`, field `API_TOKEN`). Required with `EARMARK_API_URL` (see above). Printable ASCII without spaces only (`!`–`~`): anything else — whitespace inside it, a control character, non-ASCII — cannot be sent as a header and is a startup and `--self-check` error that never echoes the value (surrounding whitespace is trimmed). |
+| `EARMARK_RUNNER_TOKEN` | no | The bearer token for the runner API — the server's `RUNNER_API_TOKEN` (in the chart, the Secret named by `secrets.runnerApiToken.existingSecret`). Required with `EARMARK_API_URL` (see above). Printable ASCII without spaces only (`!`–`~`): anything else — whitespace inside it, a control character, non-ASCII — cannot be sent as a header and is a startup and `--self-check` error that never echoes the value (surrounding whitespace is trimmed). |
 | `EARMARK_API_ALLOW_HTTP` | no | `1` lets `EARMARK_API_URL` be `http://` — the token then crosses the network in cleartext (the runner logs a warning at startup). For a trusted local test setup only; any other value, or unset, refuses `http://`. |
 | `RUNNER_IDENTITY` | no | `asr-runner` (included in `claimed_by`) |
 | `RUNNER_POLL_INTERVAL_SECONDS` | no | `30` |
@@ -2860,93 +2851,46 @@ the obligation is additive and introduces no breaking change.
 
 ### 2.5 CNPG Cluster
 
+`cnpg.enabled` (default `true`) renders a CloudNativePG `Cluster`. Whatever
+runs the database, earmark requires:
+
 | Property | Value |
 |----------|-------|
-| Cluster name | `earmark-pg` |
-| Namespace | `earmark` |
-| PostgreSQL image | `ghcr.io/cloudnative-pg/postgresql:16-pgvector` |
-| Storage size | `20Gi` |
-| StorageClass | `nfs-databases` |
-| Read-write endpoint | `earmark-pg-rw.earmark` (port 5432) |
+| PostgreSQL | 16 with `pgvector` and `pg_trgm` available |
+| Chart image | `ghcr.io/cloudnative-pg/postgresql:16-standard-bookworm` (`cnpg.imageName`; bundles pgvector) |
+| Cluster name | `<release>-pg` (read-write endpoint `<release>-pg-rw`, port 5432) |
 | Database name | `earmark` |
 | Database owner | `earmark` |
-| PostInitSQL extensions | `CREATE EXTENSION IF NOT EXISTS vector;` `CREATE EXTENSION IF NOT EXISTS pg_trgm;` |
-| Backup destination | `s3://postgres-backups/` via an S3-compatible object store (e.g. Garage at `http://s3.example.com:3900`) |
-| Backup plugin | `barman-cloud.cloudnative-pg.io` |
-| Backup retention | `30d` |
-| Backup schedule | `0 0 3 * * *` (daily 3 AM, six-field cron) |
-| ObjectStore name | `garage-backup-store` |
+| PostInitApplicationSQL extensions | `CREATE EXTENSION IF NOT EXISTS vector;` `CREATE EXTENSION IF NOT EXISTS pg_trgm;` |
 
-#### 1Password item paths (follow `k8s-<ns>-<service>-<type>` convention)
+The initdb bootstrap Secret is the `databaseSecret` (§2.7), so with
+`cnpg.enabled` it must be `kubernetes.io/basic-auth` with `username`
+(`earmark`) and `password`, plus the DSN key. Storage (`cnpg.storage.size`,
+`cnpg.storage.storageClass`; empty = the cluster's default StorageClass), the
+PodDisruptionBudget (`cnpg.enablePDB`), the operator PodMonitor
+(`cnpg.monitoring.enablePodMonitor`) and backups (`cnpg.backup.*`: WAL
+archiving + scheduled base backups to any S3-compatible store through the
+Barman Cloud plugin, ObjectStore `<release>-backup-store`, credentials from
+`cnpg.backup.existingSecret`, default `<release>-s3-backup`; schedule
+`0 0 3 * * *`, a six-field cron, daily 03:00; off by default) are chart values —
+see `values.yaml`.
 
-| Secret | 1Password item path |
-|--------|---------------------|
-| DB credentials (CNPG) | `vaults/example/items/k8s-earmark-pg-credentials` |
-| S3 credentials for CNPG | `vaults/example/items/k8s-earmark-cnpg-garage-secret` |
-| Runner API token (`RUNNER_API_TOKEN` / runner `EARMARK_RUNNER_TOKEN`, §2.12.3) | `vaults/example/items/k8s-earmark-earmark-runner-token` (field `API_TOKEN`) |
-| HuggingFace token (runner) | Stored in a secrets manager (not a K8s secret — runner is a GPU/ASR host native service) |
-
-The `cnpg-garage-secret` secret provides `ACCESS_KEY_ID`,
-`ACCESS_SECRET_KEY`, and `REGION` keys for the S3-compatible object store.
-
-### 2.6 Audiobook Library NFS Mount
+### 2.6 Audiobook Library Volume
 
 | Property | Value |
 |----------|-------|
-| NFS server | `<nfs-server-ip>` (e.g. `192.0.2.10`) |
-| NFS export path | `/srv/audiobooks` |
-| PVC name | `books` (existing PVC in `media` namespace — re-used read-only) |
-| StorageClass | `nfs-static-media` |
-| Access mode in Deployment | `ReadOnlyMany` — declare `readOnly: true` in the volumeMount |
-| Container mount path | `/books` |
+| PVC name | `booksPvcName` (default `<release>-books`) — an existing PVC in the release namespace |
+| Access | mounted read-only (`readOnly: true` in the volumeMount) |
+| Container mount path | `/books` (`BOOKS_DIR`) |
 
-The `books` PVC already exists in the `media` namespace with `ReadWriteMany`.
-The earmark Deployment in the `earmark` namespace MUST define
-its own static PV + PVC pointing to the same NFS export with `ReadOnlyMany`
-to enforce the read-only constraint without depending on the `media` namespace.
+The chart does not create the PVC. Any volume the pods can mount works
+(`ReadOnlyMany` or `ReadWriteMany`); earmark never writes to it.
 
-```yaml
-# PersistentVolume — declare in earmark namespace manifests
-apiVersion: v1
-kind: PersistentVolume
-metadata:
-  name: earmark-books-ro
-spec:
-  capacity:
-    storage: 100Gi
-  accessModes:
-    - ReadOnlyMany
-  storageClassName: nfs-static-media
-  persistentVolumeReclaimPolicy: Retain
-  nfs:
-    server: 192.0.2.10
-    path: /srv/audiobooks
-  claimRef:
-    name: books-ro
-    namespace: earmark
----
-apiVersion: v1
-kind: PersistentVolumeClaim
-metadata:
-  name: books-ro
-  namespace: earmark
-spec:
-  storageClassName: nfs-static-media
-  volumeName: earmark-books-ro
-  accessModes:
-    - ReadOnlyMany
-  resources:
-    requests:
-      storage: 100Gi
-```
-
-### 2.7 Helm Chart Structure (cardigan model)
+### 2.7 Helm Chart Structure
 
 Chart lives at `deploy/helm/earmark/` in the `earmark` repo.
-Published as `oci://ghcr.io/jedwards1230/charts/earmark`.
-
-The helmfile release and the ArgoCD Application CRD live in the private
-deployment repo, alongside the other cluster manifests.
+Published as `oci://ghcr.io/jedwards1230/charts/earmark`. `values.yaml`
+documents every key inline.
 
 Rendered workloads: Deployments `<release>-ingest` (`earmark monitor`) and
 `<release>-mcp` (`earmark mcp`), and — only when `evalBackfill.enabled` (default
@@ -3001,19 +2945,29 @@ runs), `ttlSecondsAfterFinished: 86400`, history limits 3/3; `resources` accepts
 (rendered after `commonEnv` and the pod's own env; additions only, one shared
 guard for all three lists) — the place for per-workload `OTEL_*` (§2.16).
 
-Sync policy: **auto-sync** (`prune: true`, `selfHeal: true`) — this is a
-non-critical new service, not in the manual-sync exceptions list.
+**Secrets.** The chart creates no Secrets. The DSN comes from an existing
+Secret (`databaseSecret.name`, default `<release>-pg-credentials`, key
+`databaseSecret.key`, default `DATABASE_URL`). Each optional token —
+`secrets.controlApiToken`, `secrets.runnerApiToken`, `secrets.absToken`,
+`secrets.aiApiKey` — is read from `existingSecret` (+ `key`; `aiApiKey` also
+`envName`, default `LITELLM_API_KEY`); an empty `existingSecret` leaves that
+feature off. `config.absURL` requires `secrets.absToken.existingSecret`.
+`extraObjects` (a list of manifests, maps or strings rendered with `tpl`) ships
+extra resources with the release — e.g. an ExternalSecret or any
+secrets-manager resource that materializes those Secrets.
 
-### 2.8 Standard Ingress Annotations
+**Opt-in resources.** The Ingress (`ingress.enabled`) and the Prometheus
+`PodMonitor` (`podMonitor.enabled`, both pods' `/metrics`, §2.16) are off by
+default. `envFrom` adds EnvFromSources to every container; `mcp.resources`
+falls back to `resources` when empty; `evalBackfill.priorityClassName` and
+`batch.priorityClassName` default to unset.
 
-```yaml
-annotations:
-  cert-manager.io/cluster-issuer: "letsencrypt-prod"
-  traefik.ingress.kubernetes.io/router.entrypoints: web,websecure
-  traefik.ingress.kubernetes.io/router.middlewares: kube-system-redirect-lan@kubernetescrd
-```
+### 2.8 Ingress
 
-TLS secret name: `audiobooks-kb-tls`
+Off by default. `ingress.enabled: true` requires `ingress.host`;
+`ingress.className` (empty = the cluster default class) and
+`ingress.annotations` (e.g. a cert-manager issuer) pass through, and a `tls`
+block renders only when `ingress.tlsSecretName` is set.
 
 ### 2.9 Node Placement
 
@@ -3033,17 +2987,29 @@ is acceptable.
 ```yaml
 labels:
   app.kubernetes.io/name: earmark
-  app.kubernetes.io/instance: earmark-prod
-  app.kubernetes.io/component: mcp-server        # for the Go Deployment
+  app.kubernetes.io/instance: <release>
+  app.kubernetes.io/component: mcp-server        # mcp Deployment; ingest Deployment: ingest
   app.kubernetes.io/part-of: earmark-stack
   app.kubernetes.io/managed-by: Helm
 ```
 
 ### 2.11 Security Context
 
+The image runs as `65532:65532` and needs no `fsGroup`. Chart defaults:
+
 ```yaml
-securityContext:
-  fsGroup: 100    # NFS compatibility (users group)
+podSecurityContext: {}           # set e.g. {fsGroup: <gid>} if the books volume needs it
+securityContext:                 # restricted Pod Security Standard profile
+  runAsNonRoot: true
+  runAsUser: 65532
+  runAsGroup: 65532
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  seccompProfile:
+    type: RuntimeDefault
+  capabilities:
+    drop:
+      - ALL
 ```
 
 ### 2.12 Control API
@@ -3195,7 +3161,7 @@ Never carries key material:
 **Auth**: mutating endpoints require `Authorization: Bearer <CONTROL_API_TOKEN>`
 (constant-time compared). When `CONTROL_API_TOKEN` is unset they **fail closed**
 with `503` — the pipeline can never be paused/driven by an unauthenticated
-caller. Read endpoints are always open. This is layered on the LAN-only ingress.
+caller. Read endpoints are always open, so expose the server on a trusted network only.
 The ASR runner API (`/api/v1/asr/*`, §2.12.3) is a separate surface with its
 own token, `RUNNER_API_TOKEN`, on every route (reads included). The two tokens
 are not interchangeable: each route is bound to exactly one expected token, so
@@ -3295,7 +3261,7 @@ unchanged.):
 #### 2.12.1 Dashboard page routes (HTML)
 
 The htmx dashboard's page shells and their data fragments. All are GET and
-LAN-only; only reachable under the HTTP transport.
+unauthenticated (expose on a trusted network only); only reachable under the HTTP transport.
 
 | Path | Purpose |
 |------|---------|
@@ -3507,7 +3473,7 @@ a failed read (`add a --filter or lower --limit` on the statement timeout).
    re-reading it (`?step=decide&status=running`, or `after=<id-1>`), not
    tailing.
 3. *Access.* An unauthenticated read like `/api/v1/status` and `/api/v1/runs`,
-   behind the LAN-only ingress (the `redirect-lan` middleware, §2.8). The
+   so keep the ingress (§2.8) on a trusted network. The
    allowlist above is what keeps it safe to leave open; the concurrency cap, the
    statement timeout and the write deadline keep it cheap.
 
@@ -3544,7 +3510,7 @@ the control API's mutations, so the server **refuses to start** when
 `RUNNER_API_TOKEN` and `CONTROL_API_TOKEN` are both set and equal (a startup
 error naming the two variables, never the value). The prefix is deliberately not `/api/v1/runner/`:
 `POST /api/v1/runner/update` is the control-token route an operator uses to
-*request* an update. Layered, like the control API, on the LAN-only ingress;
+*request* an update. Like the control API, meant for a trusted network only;
 an ingress error-page middleware may replace the body of a 502–504 with HTML
 but keeps the status, so **clients key on status codes, never on error bodies**.
 
@@ -3649,8 +3615,8 @@ metrics (`metricsWritten:false`), not the transcript. Locking the row first
 changes no outcome — the only triggers involved are `transcription_jobs`'
 `BEFORE UPDATE` stamps (`updated_at`, `completed_at`).
 
-**gpu-arbiter resume.** The port of the gate's `resume` (homelab-ansible
-`gpu_gate.py.j2`, §1.4 "gpu-arbiter yield"): one transaction with
+**gpu-arbiter resume.** The port of the gate's `resume` (the `gpu_gate`
+script, §1.4 "gpu-arbiter yield"): one transaction with
 `SET LOCAL lock_timeout = 2000ms`, `statement_timeout = 2500ms` (750 ms for the
 statements after the lock), around
 `SELECT arbiter_yield, phase, updated_by FROM runner_control WHERE id = 1 FOR UPDATE`.
@@ -4533,7 +4499,7 @@ about where it came from:
   NULL when `chunk_text_sha256` is. `norm` collapses every whitespace run
   (ASCII whitespace, NBSP and the other Unicode space separators) to one
   space, trims, and lower-cases under the ICU root collation (`lower(x COLLATE
-  "und-x-icu")`): the live cluster is initdb'd with `LC_CTYPE=C`, where plain
+  "und-x-icu")`): on a cluster initdb'd with `LC_CTYPE=C`, plain
   `lower()` folds ASCII only, so `ÉMILE` and `émile` would otherwise differ.
   Accents are **not** folded: `é` and `e` are different corrections. The
   separator keeps `('ab','c')` and `('a','bc')` apart. It does **not** include
@@ -7444,7 +7410,7 @@ corrections are replayed onto it rather than written into it, and what
 Any change to:
 - A column name, type, or constraint in sections 1.1, 1.2, 1.5, 1.6, or 3
 - An env var name in section 2.4
-- The mcp-proxy upstream key or URL in section 2.2
+- The MCP URL path or port in section 2.2
 - The embedding model or vector dimension in section 2.3
 - The capability enum or the `caps_*` JSON shapes in section 2.13
 - The `AI_ENDPOINTS` / `AI_ROLES` JSON shapes or role names in section 2.14

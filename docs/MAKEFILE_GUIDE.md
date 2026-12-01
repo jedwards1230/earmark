@@ -1,6 +1,6 @@
 # Makefile Guide
 
-earmark is a Linux Go service deployed as a container in Kubernetes. The Makefile covers local development and container builds; production deployment is handled via ArgoCD from the homelab-k8s repo.
+earmark is a Linux Go service deployed as a container in Kubernetes. The Makefile covers local development and container builds; production deployment uses the OCI Helm chart in `deploy/helm/earmark/`.
 
 ## Quick reference
 
@@ -76,8 +76,8 @@ make docker VERSION=dev
 earmark is not distributed as a standalone binary. Production deployment uses:
 
 1. Push to `main` triggers a container image build (GitHub Actions → `ghcr.io/jedwards1230/earmark`)
-2. Update the image tag in the homelab-k8s Helm chart
-3. ArgoCD syncs the two Deployments (`ingest` and `mcp`) into the cluster
+2. Install or upgrade the Helm chart (`deploy/helm/earmark/`) at the new version
+3. The chart rolls out the two Deployments (`ingest` and `mcp`)
 
 For local iteration, `make dashboard` (no DB) or point `DATABASE_URL` at a dev Postgres instance and run `go run . mcp`.
 
