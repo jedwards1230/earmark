@@ -36,8 +36,10 @@ spec:
         {{- toYaml . | nindent 8 }}
         {{- end }}
     spec:
+      {{- with .Values.podSecurityContext }}
       securityContext:
-        {{- include "earmark.podSecurityContext" . | nindent 8 }}
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
 
       containers:
         - name: earmark-ingest
@@ -47,14 +49,20 @@ spec:
           # args overrides the Dockerfile CMD — always explicit, never rely on CMD.
           args: ["monitor"]
 
+          {{- with .Values.securityContext }}
           securityContext:
-            {{- include "earmark.containerSecurityContext" . | nindent 12 }}
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
 
           ports:
             - name: metrics
               containerPort: 8082
               protocol: TCP
 
+          {{- with .Values.envFrom }}
+          envFrom:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
           env:
             {{- include "earmark.commonEnv" . | nindent 12 }}
             - name: INGEST_HTTP_ADDR

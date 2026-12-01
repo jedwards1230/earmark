@@ -33,8 +33,10 @@ spec:
         {{- toYaml . | nindent 8 }}
         {{- end }}
     spec:
+      {{- with .Values.podSecurityContext }}
       securityContext:
-        {{- include "earmark.podSecurityContext" . | nindent 8 }}
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
 
       containers:
         - name: earmark-mcp
@@ -44,39 +46,43 @@ spec:
           # args overrides the Dockerfile CMD — always explicit, never rely on CMD.
           args: ["mcp"]
 
+          {{- with .Values.securityContext }}
           securityContext:
-            {{- include "earmark.containerSecurityContext" . | nindent 12 }}
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
 
           ports:
             - name: http
               containerPort: 8081
               protocol: TCP
 
+          {{- with .Values.envFrom }}
+          envFrom:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
           env:
             {{- include "earmark.commonEnv" . | nindent 12 }}
             - name: MCP_TRANSPORT
               value: "http"
             - name: MCP_HTTP_ADDR
               value: {{ .Values.config.mcpHttpAddr | quote }}
-            {{- if and .Values.secrets.enabled .Values.secrets.controlApiToken.itemPath }}
-            # Bearer token for the JSON control API (/api/v1 mutations). Synced from
-            # 1Password via the controlApiToken OnePasswordItem. Absent → those
-            # endpoints fail closed (503).
+            {{- with .Values.secrets.controlApiToken.existingSecret }}
+            # Bearer token for the JSON control API (/api/v1 mutations), from
+            # secrets.controlApiToken. Absent → those endpoints fail closed (503).
             - name: CONTROL_API_TOKEN
               valueFrom:
                 secretKeyRef:
-                  name: {{ .Values.secrets.controlApiToken.name | quote }}
-                  key: {{ .Values.secrets.controlApiToken.key | quote }}
+                  name: {{ . | quote }}
+                  key: {{ $.Values.secrets.controlApiToken.key | quote }}
             {{- end }}
-            {{- if and .Values.secrets.enabled .Values.secrets.runnerApiToken.itemPath }}
-            # Bearer token for the ASR runner API (/api/v1/asr/*). Synced from
-            # 1Password via the runnerApiToken OnePasswordItem. Absent → every
-            # runner route fails closed (503).
+            {{- with .Values.secrets.runnerApiToken.existingSecret }}
+            # Bearer token for the ASR runner API (/api/v1/asr/*), from
+            # secrets.runnerApiToken. Absent → every runner route fails closed (503).
             - name: RUNNER_API_TOKEN
               valueFrom:
                 secretKeyRef:
-                  name: {{ .Values.secrets.runnerApiToken.name | quote }}
-                  key: {{ .Values.secrets.runnerApiToken.key | quote }}
+                  name: {{ . | quote }}
+                  key: {{ $.Values.secrets.runnerApiToken.key | quote }}
             {{- end }}
             {{- if .Values.mcp.runnerFollowServerVersion }}
             # The ASR runner follows this release: the server requests its own
@@ -115,7 +121,7 @@ spec:
             periodSeconds: 10
 
           resources:
-            {{- toYaml .Values.resources | nindent 12 }}
+            {{- toYaml (.Values.mcp.resources | default .Values.resources) | nindent 12 }}
 
           volumeMounts:
             {{- include "earmark.volumeMounts" . | nindent 12 }}

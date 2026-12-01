@@ -18,6 +18,12 @@ spec:
   selector:
     matchLabels:
       {{- include "earmark.selectorLabels" . | nindent 6 }}
+    # The chart's CNPG pods carry the same name/instance labels; leave them to
+    # the database's own PodMonitor (cnpg.monitoring.enablePodMonitor) so their
+    # metrics port isn't scraped twice.
+    matchExpressions:
+      - key: cnpg.io/cluster
+        operator: DoesNotExist
   podMetricsEndpoints:
     # mcp pod: /metrics on the http port.
     - port: http
