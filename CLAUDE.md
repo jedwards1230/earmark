@@ -141,6 +141,11 @@ source in `internal/db/audit.go` — no prompt/reply bodies, error text, command
 paths; at most 3 reads at once, then `429` — see `docs/CONTRACT.md §2.12.2`).
 Mutations require `Authorization: Bearer $CONTROL_API_TOKEN` and fail closed
 (`503`) when the token is unset.
+The ASR runner's job protocol (claim / heartbeats / complete / fail / release,
+plus gpu-arbiter's resume) is served under `/api/v1/asr/*` with its **own**
+token, `RUNNER_API_TOKEN` (every route, fail-closed; `internal/mcp/asrapi.go` →
+`internal/db/runnerapi.go`, the runner's SQL moved server-side; CONTRACT
+§2.12.3). The two tokens are not interchangeable.
 
 ## Visual Verification
 

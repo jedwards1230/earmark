@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -549,6 +550,42 @@ func TestStartMCPServiceConfiguration(t *testing.T) {
 	expectedError := "unsupported MCP transport: unsupported (use 'stdio' or 'http')"
 	if err.Error() != expectedError {
 		t.Errorf("Expected error %q, got %q", expectedError, err.Error())
+	}
+}
+
+// TestStartMCPServiceRefusesSharedToken: RUNNER_API_TOKEN equal to
+// CONTROL_API_TOKEN refuses to start, with an error naming both variables and
+// neither value. Distinct, one-sided or absent tokens pass the check (and fail
+// later, on the deliberately unsupported transport).
+func TestStartMCPServiceRefusesSharedToken(t *testing.T) {
+	t.Setenv("MCP_TRANSPORT", "unsupported")
+	const shared = "same-s3cr3t-value"
+	for name, tc := range map[string]struct {
+		control, runner string
+		refused         bool
+	}{
+		"equal":        {shared, shared, true},
+		"distinct":     {"control-token", "runner-token", false},
+		"runner only":  {"", "runner-token", false},
+		"control only": {"control-token", "", false},
+		"neither":      {"", "", false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			err := StartMCPService(&SimpleMockDB{}, &config.Config{ControlAPIToken: tc.control, RunnerAPIToken: tc.runner})
+			if got := errors.Is(err, errSharedAPIToken); got != tc.refused {
+				t.Fatalf("refused = %v (err %v), want %v", got, err, tc.refused)
+			}
+			if !tc.refused {
+				return
+			}
+			msg := err.Error()
+			if strings.Contains(msg, shared) {
+				t.Fatalf("the startup error leaks the token: %q", msg)
+			}
+			if !strings.Contains(msg, "RUNNER_API_TOKEN") || !strings.Contains(msg, "CONTROL_API_TOKEN") {
+				t.Fatalf("the startup error does not name both variables: %q", msg)
+			}
+		})
 	}
 }
 

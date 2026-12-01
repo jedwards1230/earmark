@@ -68,8 +68,24 @@ clip: 9 × 600 s windows, 8.2 GB peak, 0 non-monotonic word boundaries, words
 spanning 0.96 s → 5399.68 s. NOT yet exercised on hardware: the diarization
 (Sortformer) path — it stays flagged below.
 
+Control-plane transport (selected at startup, logged once; never the token):
+    HTTP API mode       EARMARK_API_URL + EARMARK_RUNNER_TOKEN both set. Every queue /
+                        runner_control read and write goes through the earmark server's
+                        authenticated /api/v1/asr/* routes (CONTRACT §2.12); DATABASE_URL
+                        is not needed and is ignored if set.
+    direct-Postgres     neither set: psycopg2 against DATABASE_URL, exactly as before.
+    Exactly one of the two set fails startup and --self-check.
+
 Environment variables (systemd EnvironmentFile on Linux, the service XML on Windows):
-    DATABASE_URL                required  PostgreSQL DSN for earmark (earmark-pg)
+    EARMARK_API_URL             HTTP API mode: earmark base URL (e.g. https://earmark.lilbro.cloud;
+                                https only — http:// needs EARMARK_API_ALLOW_HTTP=1; no
+                                credentials, query or fragment; a trailing / is fine;
+                                redirects are not followed)
+    EARMARK_RUNNER_TOKEN        HTTP API mode: bearer token; the server's RUNNER_API_TOKEN
+                                (printable ASCII without spaces)
+    EARMARK_API_ALLOW_HTTP      default: unset. 1 allows an http:// EARMARK_API_URL (the token
+                                is then sent unencrypted; trusted local setups only)
+    DATABASE_URL                required in direct-Postgres mode  PostgreSQL DSN for earmark (earmark-pg)
     ASR_BACKEND                 default: nemo-parakeet (backend selector)
     ASR_FAMILY                  default: nemo-parakeet (CONTRACT §2.13 family id → run_metrics.asr_family)
     ASR_RUNTIME                 default: nemo-cuda (CONTRACT §2.13 runtime id → run_metrics.asr_runtime)
@@ -129,6 +145,7 @@ import ctypes
 import errno
 import gc
 import hashlib
+import http.client
 import importlib.util
 import json
 import logging
@@ -140,12 +157,14 @@ import re
 import shutil
 import signal
 import socket
+import ssl
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path, PurePath, PurePosixPath, PureWindowsPath
@@ -158,7 +177,77 @@ import psycopg2.extras
 # Configuration (env var names fixed by CONTRACT.md §2.4)
 # ---------------------------------------------------------------------------
 
-DATABASE_URL: str = os.environ["DATABASE_URL"]
+def _transport_config(env: Any) -> tuple[str | None, str | None]:
+    """
+    Select the control-plane transport from EARMARK_API_URL + EARMARK_RUNNER_TOKEN.
+
+    Both set (non-blank) → (base_url without a trailing '/', token): HTTP API
+    mode. Neither → (None, None): direct-Postgres mode, unchanged. Exactly one →
+    ValueError, raised at import so a half-configured host fails startup and
+    --self-check loudly instead of silently falling back to the DSN.
+
+    The URL must be https:// with a host — http:// only with
+    EARMARK_API_ALLOW_HTTP=1, since the bearer token rides on every request —
+    and carry no credentials (user:pass@host), query or fragment: the route is
+    appended to the base, so a '?' or '#' would swallow it and every call would
+    404 forever. The token must be printable ASCII without spaces (anything else
+    cannot go in an HTTP header). No error echoes the URL or the token.
+    """
+    url = (env.get("EARMARK_API_URL") or "").strip()
+    token = (env.get("EARMARK_RUNNER_TOKEN") or "").strip()
+    if not url and not token:
+        return None, None
+    if not url or not token:
+        have, missing = (
+            ("EARMARK_API_URL", "EARMARK_RUNNER_TOKEN")
+            if url
+            else ("EARMARK_RUNNER_TOKEN", "EARMARK_API_URL")
+        )
+        raise ValueError(
+            f"{have} is set but {missing} is not: set both for the HTTP API "
+            f"transport, or neither for direct Postgres (DATABASE_URL)"
+        )
+    if "@" in url:
+        # A base URL has no business holding an '@'; it is almost certainly
+        # user:pass@ userinfo, so never echo the value (it may hold a secret).
+        raise ValueError(
+            "EARMARK_API_URL must not contain credentials (user:pass@host); "
+            "the runner authenticates with EARMARK_RUNNER_TOKEN"
+        )
+    if "?" in url or "#" in url:
+        raise ValueError(
+            "EARMARK_API_URL must be a plain base URL without a query ('?') or "
+            "fragment ('#'); the runner appends /api/v1/asr/... to it"
+        )
+    parts = urllib.parse.urlsplit(url)
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        raise ValueError(
+            "EARMARK_API_URL is invalid; expected an https base URL such as "
+            "https://earmark.example"
+        )
+    if parts.scheme == "http" and (env.get("EARMARK_API_ALLOW_HTTP") or "").strip() != "1":
+        raise ValueError(
+            "EARMARK_API_URL uses http://, which would send EARMARK_RUNNER_TOKEN "
+            "unencrypted; use https://, or set EARMARK_API_ALLOW_HTTP=1 to accept "
+            "that (trusted local setups only)"
+        )
+    if not all("!" <= c <= "~" for c in token):
+        raise ValueError(
+            "EARMARK_RUNNER_TOKEN contains whitespace, a control character or a "
+            "non-ASCII character; it must be printable ASCII without spaces"
+        )
+    return url.rstrip("/"), token
+
+
+# HTTP API mode when both are set (see _transport_config); None in DB mode.
+EARMARK_API_URL, EARMARK_RUNNER_TOKEN = _transport_config(os.environ)
+API_MODE: bool = EARMARK_API_URL is not None
+
+# Direct-Postgres mode requires the DSN at import, exactly as before; HTTP API
+# mode does not use it (main() logs once when it is set but ignored).
+DATABASE_URL: str = (
+    os.environ.get("DATABASE_URL", "") if API_MODE else os.environ["DATABASE_URL"]
+)
 
 # ASR backend selector — determines which ASRProvider class is instantiated.
 # Accepted values: "nemo-parakeet" (default). Future values: "whisperx", etc.
@@ -676,11 +765,334 @@ for _sig in _shutdown_signals():
 # ---------------------------------------------------------------------------
 
 
-def _connect(connect_timeout: int | None = None) -> psycopg2.extensions.connection:
+# ---------------------------------------------------------------------------
+# HTTP API transport (EARMARK_API_URL + EARMARK_RUNNER_TOKEN; CONTRACT §2.12)
+#
+# In HTTP API mode _connect() returns an _ApiConn instead of a psycopg2
+# connection. It quacks like one where the plumbing looks (closed, close(),
+# commit()/rollback() as no-ops), so _ConnRef, _job_write's retry-once on a
+# fresh connection, _heartbeat_loop's reconnect and _mark_done_with_retry's
+# backoff keep working unchanged; every DB function branches on it at the top
+# and calls the matching /api/v1/asr/* route instead of running SQL. One per
+# thread, exactly like the psycopg2 connections: each request is independent.
+# ---------------------------------------------------------------------------
+
+_API_PREFIX = "/api/v1/asr"
+# Per-request timeout; complete carries the whole transcript (≈11 MB of
+# segments for a 12 h book) and runs one server-side transaction, so it gets
+# longer.
+API_TIMEOUT_SECONDS: float = 30.0
+API_COMPLETE_TIMEOUT_SECONDS: float = 300.0
+API_INFO_TIMEOUT_SECONDS: float = 10.0
+_API_USER_AGENT = f"earmark-asr-runner/{RUNNER_VERSION}"
+# The only statuses that say the REQUEST itself is bad (retrying the same
+# bytes cannot help): permanent. Every other non-2xx — 3xx (a redirect is never
+# followed: a misconfigured URL, or an ingress briefly redirecting during a
+# change), 401/403 (a rotated or mismatched token), 404/405 (a server older
+# than this route, or mid-rollout), 409 where not expected, 5xx, 408/429 — is
+# TRANSIENT_DB: retried within RETRY_DB_ATTEMPTS,
+# then released transiently with the checkpoint kept (MAX_ATTEMPTS caps it),
+# exactly as a rotated DB password (OperationalError, no SQLSTATE) is in
+# direct-Postgres mode. A finished multi-hour job is never thrown away over
+# control-plane config. The server maps deterministic data errors to 422.
+_API_PERMANENT_STATUSES: frozenset[int] = frozenset({400, 413, 422})
+_API_AUTH_HINT = (
+    "check EARMARK_RUNNER_TOKEN here and RUNNER_API_TOKEN on the earmark server "
+    "(401: the tokens differ; 503: the server has no runner token configured, or "
+    "the earmark pod is unavailable)"
+)
+# Throttle for the auth hint: a misconfigured token fails every request of every
+# poll cycle, and the hint only needs saying now and then.
+_API_HINT_INTERVAL_SECONDS: float = 300.0
+_api_hint_logged: dict[int, float] = {}
+
+
+class _ApiError(Exception):
+    """An /api/v1/asr/* call failed. `transient` (a transport failure — refused,
+    reset, timed out — or any status but 400/413/422, see
+    _API_PERMANENT_STATUSES; a 3xx included) classifies as TRANSIENT_DB in
+    _classify_failure, so today's DB retry/backoff applies; only 400/413/422
+    (a bad request) are permanent. Decided by status code only, never by the
+    body: Traefik replaces 502–504 bodies with an HTML error page."""
+
+    def __init__(self, message: str, status: int | None, transient: bool) -> None:
+        super().__init__(message)
+        self.status = status
+        self.transient = transient
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Never follow a redirect: urllib would replay the Authorization header to
+    wherever it points (another host included) and turn a POST into a GET. A
+    3xx surfaces as an HTTPError — a transient _ApiError naming the status
+    (retried, then released with the checkpoint kept, like any status but
+    400/413/422)."""
+
+    def redirect_request(self, *args: Any, **kwargs: Any) -> None:
+        return None
+
+
+def _api_error_text(raw: bytes) -> str:
+    """The server's {"error": "..."} text for a log line, or "" — only ever
+    informational (Traefik's 502–504 HTML is ignored); never used to decide."""
+    try:
+        doc = json.loads(raw.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        return ""
+    err = doc.get("error") if isinstance(doc, dict) else None
+    return str(err)[:200] if err else ""
+
+
+_api_ssl_context_cache: list[ssl.SSLContext] = []
+
+
+def _api_ssl_context() -> ssl.SSLContext:
+    """The process-wide TLS context, built once on first use (never at import,
+    so direct-Postgres mode never pays for it): ssl.create_default_context()
+    reloads the system trust store — on Windows the whole cert store — and a
+    fresh _ApiConn is made every poll cycle. A concurrent first call may build
+    two; both are equivalent and one wins."""
+    if not _api_ssl_context_cache:
+        _api_ssl_context_cache.append(ssl.create_default_context())
+    return _api_ssl_context_cache[0]
+
+
+class _ApiConn:
+    """A connection-shaped handle on the earmark runner API (see the section
+    comment). Holds the base URL, the token and the runner identity; never
+    logs or reprs the token."""
+
+    def __init__(self, base_url: str, token: str, identity: str) -> None:
+        self.base_url = base_url.rstrip("/")
+        self._token = token
+        self.identity = identity
+        self.closed = 0
+        # file_path → raw bias_terms from the last claim on this handle, read
+        # back by _fetch_bias_terms (the claim response carries them).
+        self.claim_bias_terms: dict[str, Any] = {}
+        # ProxyHandler({}): ignore HTTP(S)_PROXY from the environment, so the
+        # bearer token only ever goes straight to EARMARK_API_URL.
+        self._opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}),
+            _NoRedirect(),
+            urllib.request.HTTPSHandler(context=_api_ssl_context()),
+        )
+
+    def __repr__(self) -> str:
+        return f"_ApiConn({self.base_url!r}, identity={self.identity!r})"
+
+    # psycopg2-connection surface the plumbing uses.
+    def close(self) -> None:
+        self.closed = 1
+
+    def commit(self) -> None:
+        pass
+
+    def rollback(self) -> None:
+        pass
+
+    def cursor(self) -> Any:
+        raise TypeError("HTTP API mode has no SQL cursor (a DB-only path ran in API mode)")
+
+    def request(
+        self,
+        method: str,
+        path: str,
+        body: Any = None,
+        *,
+        timeout: float = API_TIMEOUT_SECONDS,
+        allow: tuple[int, ...] = (),
+    ) -> tuple[int, Any]:
+        """
+        One authenticated call: returns (status, parsed JSON body or None) for a
+        2xx or a status in `allow` (e.g. 409 claim lost, 404 unknown job);
+        raises _ApiError otherwise. The body is serialized with allow_nan=False,
+        so a NaN raises ValueError here (permanent) — the same outcome as
+        Postgres rejecting it in jsonb in direct-Postgres mode.
+        """
+        url = self.base_url + _API_PREFIX + path
+        headers = {
+            "Authorization": f"Bearer {self._token}",
+            "User-Agent": _API_USER_AGENT,
+            "Accept": "application/json",
+        }
+        data = None
+        if body is not None:
+            data = json.dumps(
+                body, allow_nan=False, ensure_ascii=False, separators=(",", ":")
+            ).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+        req = urllib.request.Request(url, data=data, method=method, headers=headers)
+        what = f"{method} {_API_PREFIX}{path}"
+        status: int
+        raw: bytes
+        refused: str | None = None
+        try:
+            with self._opener.open(req, timeout=timeout) as resp:
+                status = int(resp.status)
+                raw = resp.read()
+        except urllib.error.HTTPError as exc:
+            status = int(exc.code)
+            try:
+                raw = exc.read() or b""
+            except Exception:  # noqa: BLE001 — the status is what matters
+                raw = b""
+            finally:
+                exc.close()
+        except (OSError, http.client.HTTPException) as exc:
+            # URLError (refused, DNS, TLS), socket timeouts, connection resets,
+            # RemoteDisconnected, IncompleteRead: the request may or may not
+            # have reached the server — retry like a lost DB connection.
+            raise _ApiError(f"{what}: transport error: {exc}", None, True) from exc
+        except ValueError as exc:  # UnicodeError included
+            # http.client refuses a header value it cannot send (a CR/LF or a
+            # non-latin-1 character) with a ValueError whose message QUOTES the
+            # value — here, the bearer token. Keep only the type name, and raise
+            # outside this handler so the _ApiError has no __context__ at all:
+            # neither a traceback nor _exc_chain can reach the message.
+            refused = type(exc).__name__
+        if refused is not None:
+            # Transient: never let it discard a finished job (the startup
+            # config check already rejects such a token).
+            raise _ApiError(f"{what}: request refused by the HTTP client ({refused})", None, True)
+        if 200 <= status < 300 or status in allow:
+            return status, self._decode(what, status, raw)
+        raise self._status_error(what, status, raw)
+
+    def _decode(self, what: str, status: int, raw: bytes) -> Any:
+        if not raw.strip():
+            return None
+        try:
+            return json.loads(raw.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError) as exc:
+            # A 2xx we cannot read is most likely a truncated/proxied response;
+            # retrying is safe (every write is guarded and idempotent).
+            raise _ApiError(
+                f"{what}: HTTP {status} with an unreadable body ({exc})", status, True
+            ) from None
+
+    def _status_error(self, what: str, status: int, raw: bytes) -> _ApiError:
+        transient = status not in _API_PERMANENT_STATUSES
+        detail = _api_error_text(raw)
+        msg = f"{what}: HTTP {status}" + (f": {detail}" if detail else "")
+        if status in (401, 403, 503):
+            now = time.monotonic()
+            last = _api_hint_logged.get(status)
+            if last is None or now - last >= _API_HINT_INTERVAL_SECONDS:
+                _api_hint_logged[status] = now
+                log.warning("%s — %s", msg, _API_AUTH_HINT)
+            msg = f"{msg} ({_API_AUTH_HINT})"
+        elif 300 <= status < 400:
+            msg += " (redirects are not followed — check EARMARK_API_URL, e.g. use https://)"
+        return _ApiError(msg, status, transient)
+
+
+def _is_api(conn: Any) -> bool:
+    """Whether `conn` is the HTTP API handle (else a psycopg2 connection/fake)."""
+    return isinstance(conn, _ApiConn)
+
+
+def _job_path(job_id: str, action: str = "") -> str:
+    path = f"/jobs/{urllib.parse.quote(str(job_id), safe='')}"
+    return f"{path}/{action}" if action else path
+
+
+def _api_control(conn: _ApiConn) -> dict[str, Any] | None:
+    """GET /control, or None on any failure (logged at debug, like today's
+    advisory runner_control reads — every caller degrades safe on None)."""
+    try:
+        _, doc = conn.request("GET", "/control")
+    except Exception as exc:  # noqa: BLE001 — advisory read, degrade safe
+        log.debug("control read failed (%s) — using safe defaults", exc)
+        return None
+    return doc if isinstance(doc, dict) else None
+
+
+def _api_info(conn: _ApiConn) -> None:
+    """Log the server's /info discovery document once at startup (non-fatal)."""
+    try:
+        _, doc = conn.request("GET", "/info", timeout=API_INFO_TIMEOUT_SECONDS)
+    except Exception as exc:  # noqa: BLE001 — informational only
+        log.warning("runner API %s not reachable at startup: %s", conn.base_url, exc)
+        return
+    doc = doc if isinstance(doc, dict) else {}
+    log.info(
+        "runner API %s: apiVersion=%s server=%s schema=%s features=%s",
+        conn.base_url,
+        doc.get("apiVersion"),
+        doc.get("serverVersion"),
+        doc.get("schemaVersion"),
+        ",".join(str(f) for f in doc.get("features") or []),
+    )
+
+
+def _rfc3339(value: Any) -> Any:
+    """A datetime as RFC 3339 with a timezone (naive → UTC); other values as-is."""
+    if isinstance(value, datetime):
+        if value.tzinfo is None:
+            value = value.replace(tzinfo=timezone.utc)
+        return value.isoformat()
+    return value
+
+
+def _finite_json(value: Any) -> Any:
+    """Non-finite floats → None, recursively (JSON has no NaN/Infinity)."""
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, dict):
+        return {k: _finite_json(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_finite_json(v) for v in value]
+    return value
+
+
+def _api_metrics(result: dict[str, Any]) -> dict[str, Any] | None:
+    """The complete body's `metrics` object — exactly _write_run_metrics'
+    columns, camelCased. Best-effort like that write: a value that still cannot
+    be serialized drops the metrics (logged), never the transcript."""
+    metrics = {
+        "audioBytes": result.get("audio_bytes"),
+        "audioChannels": result.get("audio_channels"),
+        "audioSampleRate": result.get("audio_sample_rate"),
+        "audioCodec": result.get("audio_codec"),
+        "audioFormat": result.get("audio_format"),
+        "transcribeStartedAt": _rfc3339(result.get("transcribe_started_at")),
+        "transcribeFinishedAt": _rfc3339(result.get("transcribe_finished_at")),
+        "asrModel": ASR_MODEL_ID,
+        "computeType": ASR_COMPUTE_TYPE,
+        "runnerHost": _RUNNER_HOST,
+        "chunked": result.get("chunked"),
+        "nWindows": result.get("n_windows"),
+        "charCount": result.get("char_count"),
+        "wordCount": result.get("word_count"),
+        "segmentCount": result.get("segment_count"),
+        "asrFamily": result.get("asr_family", ASR_FAMILY),
+        "asrRuntime": result.get("asr_runtime", ASR_RUNTIME),
+        "capsApplied": result.get("caps_applied"),
+        "capsRequested": result.get("caps_requested"),
+        "capsSkippedReason": result.get("caps_skipped_reason"),
+        "meanWordConfidence": result.get("mean_word_confidence"),
+    }
+    metrics = _finite_json(metrics)
+    try:
+        json.dumps(metrics, allow_nan=False)
+    except (TypeError, ValueError) as exc:
+        log.warning("run metrics not serializable, sending none (non-fatal): %s", exc)
+        return None
+    return metrics
+
+
+def _connect(connect_timeout: int | None = None) -> Any:
     """Open a fresh database connection with autocommit disabled.
     `connect_timeout` (seconds) bounds the TCP/auth handshake; the side
     connections (heartbeat, reconnects mid-job) set it so a DB host that is
-    down cannot hang them on an OS-level connect timeout."""
+    down cannot hang them on an OS-level connect timeout.
+
+    In HTTP API mode returns an _ApiConn instead (no network I/O here; each
+    request carries its own timeout, so `connect_timeout` is not used)."""
+    if API_MODE:
+        assert EARMARK_API_URL is not None and EARMARK_RUNNER_TOKEN is not None
+        return _ApiConn(EARMARK_API_URL, EARMARK_RUNNER_TOKEN, RUNNER_IDENTITY)
     kwargs: dict[str, Any] = {"cursor_factory": psycopg2.extras.RealDictCursor}
     if connect_timeout:
         kwargs["connect_timeout"] = connect_timeout
@@ -777,7 +1189,14 @@ def _read_control_row(conn: psycopg2.extensions.connection) -> Any:
     claim gate (that lives in _claim_job and re-reads under a lock). A missing
     row/table degrades to None → not-paused/unlimited. Transaction state is left
     clean (commit on success, rollback on error).
+
+    HTTP API mode: GET /control; any failure → None, the same safe default.
     """
+    if _is_api(conn):
+        doc = _api_control(conn)
+        if doc is None:
+            return None
+        return {"paused": bool(doc.get("paused")), "run_limit": doc.get("runLimit")}
     try:
         with conn.cursor() as cur:
             cur.execute("SELECT paused, run_limit FROM runner_control WHERE id = 1")
@@ -809,7 +1228,14 @@ def _read_phase(conn: psycopg2.extensions.connection) -> str:
     GPU and behaves exactly as it does today. Each call uses its own transaction
     (committed on success, rolled back on error) so the connection's transaction
     state is left clean for the caller's subsequent work.
+
+    HTTP API mode: the phase field of GET /control (the server already maps a
+    missing row / NULL to 'idle'); any failure → the default.
     """
+    if _is_api(conn):
+        doc = _api_control(conn)
+        value = doc.get("phase") if doc is not None else None
+        return _PHASE_DEFAULT if value is None else str(value)
     try:
         with conn.cursor() as cur:
             cur.execute("SELECT phase FROM runner_control WHERE id = 1")
@@ -851,7 +1277,15 @@ def _stamp_gpu_parked(conn: psycopg2.extensions.connection, parked: bool) -> Non
     additive and may not exist in a deployed DB yet, and a failure here must
     never disturb the claim path. Uses its own transaction so the connection is
     left clean for the caller.
+
+    HTTP API mode: PUT /gpu-parked, equally best-effort.
     """
+    if _is_api(conn):
+        try:
+            conn.request("PUT", "/gpu-parked", {"parked": bool(parked)})
+        except Exception as exc:  # noqa: BLE001 — best-effort, like the SQL path
+            log.debug("gpu_parked stamp failed (%s) — continuing", exc)
+        return
     try:
         with conn.cursor() as cur:
             cur.execute(
@@ -874,7 +1308,12 @@ def _read_arbiter_yield(conn: psycopg2.extensions.connection) -> bool:
     gpu_gate. A missing column (a database older than 00018), a missing row or
     any error reads as False — exactly the pre-00018 behaviour. Own transaction
     (commit on success, rollback on error), like _read_phase.
+
+    HTTP API mode: the arbiterYield field of GET /control; failure → False.
     """
+    if _is_api(conn):
+        doc = _api_control(conn)
+        return bool(doc.get("arbiterYield")) if doc is not None else False
     try:
         with conn.cursor() as cur:
             cur.execute("SELECT arbiter_yield FROM runner_control WHERE id = 1")
@@ -910,6 +1349,7 @@ def _should_park(paused: bool, phase: str | None, arbiter_yield: bool = False) -
 
 def _read_gate_inputs(
     conn: psycopg2.extensions.connection,
+    strict: bool = False,
 ) -> tuple[bool, int | None, str, bool]:
     """
     Read the per-cycle control inputs (paused, run_limit, phase, arbiter_yield)
@@ -917,7 +1357,36 @@ def _read_gate_inputs(
     the keep-awake decision without re-reading runner_control. Every read is
     advisory and degrades safe (see _read_control_row / _read_phase /
     _read_arbiter_yield).
+
+    HTTP API mode: ONE GET /control yields all four (a failure → not paused,
+    unlimited, 'idle', no yield — the same defaults as the three DB reads).
+
+    `strict` (HTTP API mode only; the main loop's between-jobs gate passes it):
+    a failed or malformed /control read RAISES instead of degrading. Degrading
+    there would read "not paused, idle, no yield" and UNPARK the model during
+    an arbiter yield or analyze phase while the control plane is down. In
+    direct-Postgres mode an unreachable DB already fails _connect() at the top
+    of the loop, before the gate; strict gives HTTP mode that same path (log,
+    release keep-awake, wait a poll, no park/unpark change, no claim).
     """
+    if _is_api(conn):
+        if strict:
+            _, doc = conn.request("GET", "/control")
+            if not isinstance(doc, dict):
+                raise _ApiError(
+                    f"GET {_API_PREFIX}/control: expected a JSON object", None, True
+                )
+        else:
+            doc = _api_control(conn)
+        if doc is None:
+            return False, None, _PHASE_DEFAULT, False
+        phase = doc.get("phase")
+        return (
+            bool(doc.get("paused")),
+            doc.get("runLimit"),
+            _PHASE_DEFAULT if phase is None else str(phase),
+            bool(doc.get("arbiterYield")),
+        )
     paused, run_limit = _control_values(_read_control_row(conn))
     return paused, run_limit, _read_phase(conn), _read_arbiter_yield(conn)
 
@@ -1049,7 +1518,14 @@ def _pending_work_exists(conn: psycopg2.extensions.connection) -> bool:
     as _CLAIM_SQL: status 'pending' AND attempts < 3). Commits on success; on
     error rolls back (leaving the connection clean) and RE-RAISES, so the caller
     treats it as a keep-awake evaluation failure instead of guessing an answer.
+
+    HTTP API mode: the pendingWork field of GET /control; errors re-raise too.
     """
+    if _is_api(conn):
+        _, doc = conn.request("GET", "/control")
+        if not isinstance(doc, dict) or "pendingWork" not in doc:
+            raise _ApiError("GET /control: no pendingWork in the response", None, False)
+        return bool(doc["pendingWork"])
     try:
         with conn.cursor() as cur:
             cur.execute(
@@ -1246,6 +1722,8 @@ def _claim_job(
     if BUSY_FLAG_PATH.exists():
         log.info("Busy flag present (%s) — skipping claim", BUSY_FLAG_PATH)
         return None
+    if _is_api(conn):
+        return _api_claim(conn)
 
     # Gate read, claim, and decrement all happen in ONE cursor under ONE
     # transaction, so the FOR UPDATE lock on runner_control is held continuously
@@ -1291,11 +1769,60 @@ def _claim_job(
         return _claim_one(conn)
 
 
+def _api_claim(conn: _ApiConn) -> dict[str, Any] | None:
+    """
+    HTTP API mode claim: POST /claim runs the whole gated claim (paused,
+    run_limit, SKIP LOCKED claim, decrement) server-side in one transaction.
+    There is no ungated fallback here — the server owns the gate — so an error
+    raises to the main loop (logged, retried next poll). Not retried in place:
+    a claim whose response was lost is recovered by the server on the next poll
+    (the job still claimed by this runner comes back with "resumed": true). The
+    book's raw bias_terms ride along and are stashed for _fetch_bias_terms.
+    """
+    _, doc = conn.request("POST", "/claim", {"runner": conn.identity})
+    doc = doc if isinstance(doc, dict) else {}
+    job = doc.get("job")
+    if not job:
+        reason = doc.get("reason")
+        if reason == "paused":
+            log.info("Pipeline paused (runner_control.paused) — skipping claim")
+        elif reason == "run_limit":
+            log.info("Run limit reached (run_limit=0) — skipping claim")
+        return None
+    if not isinstance(job, dict) or not job.get("id") or not job.get("filePath"):
+        if isinstance(job, dict) and job.get("id"):
+            # The server claimed a row we cannot run: hand it straight back
+            # (best-effort; refunds the attempt) instead of stranding it in
+            # 'claimed' until the stale sweep.
+            _release_job(conn, str(job["id"]), reason="malformed claim response")
+        raise _ApiError(f"POST {_API_PREFIX}/claim: malformed job {job!r}", None, False)
+    file_path = str(job["filePath"])
+    if doc.get("resumed") is True:
+        # The server handed back a job this runner already held: an earlier
+        # claim's response was lost, or this process restarted under the same
+        # RUNNER_IDENTITY (CONTRACT §1.3 "Claim recovery"). It resumes from its
+        # checkpoint like any claim; the attempt counter moved on by one.
+        log.info("resumed claim %s (still claimed by %s)", job["id"], conn.identity)
+    conn.claim_bias_terms[file_path] = job.get("biasTerms")
+    return {"id": job["id"], "file_path": file_path, "checksum": job.get("checksum")}
+
+
 def _heartbeat(conn: psycopg2.extensions.connection, job_id: str) -> bool | None:
     """Update updated_at to prevent stale-claim recovery from the Go service.
     Guarded on this runner's claim, so it never keeps another claim's row
     fresh. Returns True when stamped, False when the write failed (the caller
-    reconnects), None when the row is no longer claimed by this runner."""
+    reconnects), None when the row is no longer claimed by this runner.
+    HTTP API mode: POST /jobs/{id}/heartbeat — 204 True, 409 None, else False."""
+    if _is_api(conn):
+        try:
+            status, _ = conn.request(
+                "POST", _job_path(job_id, "heartbeat"), {"runner": conn.identity},
+                allow=(409,),
+            )
+        except Exception as exc:  # noqa: BLE001 — the loop reconnects next tick
+            log.warning("Heartbeat failed for job %s: %s", job_id, exc)
+            return False
+        return None if status == 409 else True
     try:
         with conn.cursor() as cur:
             cur.execute(
@@ -1395,7 +1922,16 @@ def _runner_heartbeat(conn: psycopg2.extensions.connection) -> None:
     DEBUG and swallowed so it can never disturb the claim/transcribe path. Uses
     its own commit/rollback so the connection is left clean for the subsequent
     gate + claim.
+
+    HTTP API mode: POST /heartbeat (the server runs the same UPDATE), equally
+    best-effort.
     """
+    if _is_api(conn):
+        try:
+            conn.request("POST", "/heartbeat", {"version": RUNNER_VERSION})
+        except Exception as exc:  # noqa: BLE001 — best-effort, like the SQL path
+            log.debug("Runner liveness heartbeat failed (non-fatal): %s", exc)
+        return
     try:
         with conn.cursor() as cur:
             cur.execute(
@@ -1460,7 +1996,13 @@ def _read_update_request(
     conn: psycopg2.extensions.connection,
 ) -> tuple[str | None, str | None]:
     """Read (desired_runner_version, runner_update_state); ((None, None) if the
-    columns are absent — defensive, like the phase read)."""
+    columns are absent — defensive, like the phase read). HTTP API mode: the
+    desiredRunnerVersion / runnerUpdateState fields of GET /control."""
+    if _is_api(conn):
+        doc = _api_control(conn)
+        if doc is None:
+            return None, None
+        return doc.get("desiredRunnerVersion"), doc.get("runnerUpdateState")
     try:
         with conn.cursor() as cur:
             cur.execute(
@@ -1486,7 +2028,14 @@ def _read_update_request(
 def _set_update_state(
     conn: psycopg2.extensions.connection, state: str, error: str | None
 ) -> None:
-    """Record the self-update state machine transition (best-effort)."""
+    """Record the self-update state machine transition (best-effort).
+    HTTP API mode: PUT /update-state."""
+    if _is_api(conn):
+        try:
+            conn.request("PUT", "/update-state", {"state": state, "error": error})
+        except Exception as exc:  # noqa: BLE001 — best-effort, like the SQL path
+            log.debug("update-state write failed (non-fatal): %s", exc)
+        return
     try:
         with conn.cursor() as cur:
             cur.execute(
@@ -1534,8 +2083,9 @@ def _self_check_file(path: Path) -> tuple[bool, str]:
     # the candidate in isolated mode (-I → ignore PYTHONPATH/PYTHONHOME, don't put
     # cwd/script-dir on sys.path) AND strip the Python path-injection vars from a
     # COPY of the env. We copy-and-strip rather than whitelist because runner.py
-    # reads DATABASE_URL at import time, so a bare allow-list would make every
-    # --self-check fail spuriously. The venv's own packages still import (they are
+    # reads its transport config at import time (EARMARK_API_URL +
+    # EARMARK_RUNNER_TOKEN, else DATABASE_URL), so a bare allow-list would make
+    # every --self-check fail spuriously. The venv's own packages still import (they are
     # located via the venv interpreter, not PYTHONPATH).
     check_env = {
         k: v
@@ -1677,7 +2227,20 @@ def _maybe_self_update(conn: psycopg2.extensions.connection) -> bool:
     """
     if not RUNNER_SELF_UPDATE_ENABLED:
         return False
-    desired, state = _read_update_request(conn)
+    # HTTP API mode: desired version, state AND phase come from ONE control
+    # document. Reading the phase separately (_read_phase) would let a failed
+    # second read degrade to 'idle' and re-exec into a GPU the judge owns.
+    phase: str | None = None
+    if _is_api(conn):
+        doc = _api_control(conn)
+        if doc is None:
+            log.debug("self-update check skipped: control read failed")
+            return False
+        desired, state = doc.get("desiredRunnerVersion"), doc.get("runnerUpdateState")
+        raw_phase = doc.get("phase")
+        phase = raw_phase if isinstance(raw_phase, str) and raw_phase else None
+    else:
+        desired, state = _read_update_request(conn)
 
     # We are already the desired version → close out any in-flight update.
     if desired and desired == RUNNER_VERSION:
@@ -1692,7 +2255,15 @@ def _maybe_self_update(conn: psycopg2.extensions.connection) -> bool:
     # Don't reload the model (which the re-exec'd process does at startup) while
     # the eval judge owns the GPU. Other GPU-yield (gaming) is handled by the
     # normal park gate on the next startup; updating while paused is fine (idle).
-    if _read_phase(conn) == "analyze":
+    # HTTP API mode: a control document without a phase is no evidence the GPU
+    # is free → defer, never assume idle.
+    if _is_api(conn):
+        if phase is None:
+            log.info("self-update to %s deferred: the control read carried no phase", desired)
+            return False
+    else:
+        phase = _read_phase(conn)
+    if phase == "analyze":
         log.info("self-update to %s deferred: analyze phase owns the GPU", desired)
         return False
 
@@ -1746,6 +2317,20 @@ def _fetch_bias_terms(
     """
     # posixpath, not os.path: file_path is a POSIX DB path even on a Windows runner.
     book_dir = posixpath.dirname(file_path)
+    if _is_api(conn):
+        # HTTP API mode: the claim response already carried the raw array
+        # (null when absent or when the server's lookup failed — it logs that).
+        raw_api = conn.claim_bias_terms.get(file_path)
+        if raw_api is None:
+            log.debug("No bias_terms for book_dir=%r — no biasing", book_dir)
+            return None
+        if not isinstance(raw_api, list):
+            log.warning(
+                "bias_terms for book_dir=%r is not a list (proceeding without biasing)",
+                book_dir,
+            )
+            return None
+        return _clean_bias_terms(raw_api, book_dir)
     try:
         with conn.cursor() as cur:
             cur.execute(
@@ -1772,10 +2357,15 @@ def _fetch_bias_terms(
 
     # bias_terms is a TEXT[] column; psycopg2 returns it as a Python list or None.
     raw: list[str] | None = row["bias_terms"] if isinstance(row, dict) else row[0]
+    return _clean_bias_terms(raw, book_dir)
+
+
+def _clean_bias_terms(raw: list[Any] | None, book_dir: str) -> list[str] | None:
+    """Strip the terms and drop blanks; None when nothing is left."""
     if not raw:
         return None
 
-    terms = [t.strip() for t in raw if t and t.strip()]
+    terms = [t.strip() for t in raw if isinstance(t, str) and t.strip()]
     if not terms:
         return None
 
@@ -1794,8 +2384,11 @@ _PROVENANCE_COLUMNS: bool = False
 
 
 def _has_provenance_columns(conn: psycopg2.extensions.connection) -> bool:
-    """True when transcripts has the 00006 provenance columns."""
+    """True when transcripts has the 00006 provenance columns. Always True in
+    HTTP API mode: the server's schema is current."""
     global _PROVENANCE_COLUMNS
+    if _is_api(conn):
+        return True
     if _PROVENANCE_COLUMNS:
         return True
     with conn.cursor() as cur:
@@ -1841,7 +2434,12 @@ def _mark_done(
     (CONTRACT §1.9) and the embedded ASIN tag (§1.6). Against an older schema
     the original INSERT is used, so a runner that updates before earmark
     migrates keeps working.
+
+    HTTP API mode: POST /jobs/{id}/complete (see _api_mark_done).
     """
+    if _is_api(conn):
+        _api_mark_done(conn, job_id, file_path, result)
+        return
     base = (
         job_id,
         file_path,
@@ -1911,6 +2509,51 @@ def _mark_done(
     log.info("Job %s marked done (file: %s)", job_id, file_path)
 
 
+def _api_mark_done(
+    conn: _ApiConn, job_id: str, file_path: str, result: dict[str, Any]
+) -> None:
+    """
+    HTTP API mode _mark_done: one POST /jobs/{id}/complete carrying the
+    transcript, its provenance and the run_metrics fields; the server writes
+    transcript + status + metrics in one transaction (file_path/checksum come
+    from its job row). 200 is success — alreadyDone included (an earlier commit
+    of this very write landed); 409 → _ClaimLost. Transport errors and every
+    status but 400/413/422 (3xx/401/403/404 included) raise a transient
+    _ApiError (TRANSIENT_DB), so _mark_done_with_retry retries them and, once
+    spent, main() releases transiently and keeps the checkpoint; segments are serialized with allow_nan=False, so a NaN is a
+    ValueError (permanent), as Postgres' jsonb rejection is in DB mode.
+    """
+    body = {
+        "runner": conn.identity,
+        "language": result["language"],
+        "durationSeconds": result["duration_seconds"],
+        "speakerCount": result.get("speaker_count"),
+        "segments": result["segments"],
+        "rawText": result["raw_text"],
+        "modelName": ASR_MODEL_ID,
+        "embeddedAsin": result.get("embedded_asin"),
+        "asrModelSha256": _ASR_MODEL_SHA256,
+        "asrRunnerVersion": _provenance_runner_version(),
+        "asrParams": _asr_params(),
+        "metrics": _api_metrics(result),
+    }
+    status, doc = conn.request(
+        "POST", _job_path(job_id, "complete"), body,
+        timeout=API_COMPLETE_TIMEOUT_SECONDS, allow=(409,),
+    )
+    if status == 409:
+        raise _ClaimLost(f"job {job_id} is no longer claimed by {conn.identity}")
+    doc = doc if isinstance(doc, dict) else {}
+    if doc.get("alreadyDone"):
+        log.info("Job %s already done (an earlier commit landed)", job_id)
+    else:
+        log.info("Job %s marked done (file: %s)", job_id, file_path)
+    if doc.get("metricsWritten") is False:
+        log.warning("run_metrics not written for job %s (server-side, non-fatal)", job_id)
+    else:
+        log.debug("run_metrics sent with the transcript for job %s", job_id)
+
+
 def _release_job(
     conn: psycopg2.extensions.connection,
     job_id: str,
@@ -1929,9 +2572,12 @@ def _release_job(
     job another runner (or the stale-claim sweep) has since taken over.
 
     Best-effort: a failure is logged and the stale-claim recovery remains the
-    backstop.
+    backstop. HTTP API mode: POST /jobs/{id}/release.
     """
-    def write(c: Any) -> None:
+    def write(c: Any) -> Any:
+        if _is_api(c):
+            _, doc = c.request("POST", _job_path(job_id, "release"), {"runner": c.identity})
+            return doc.get("released") if isinstance(doc, dict) else None
         with c.cursor() as cur:
             cur.execute(
                 """
@@ -1947,8 +2593,11 @@ def _release_job(
             )
 
     try:
-        _job_write(conn, f"release job {job_id}", write)
-        log.info("Job %s released back to pending (%s)", job_id, reason)
+        released = _job_write(conn, f"release job {job_id}", write)
+        if released is False:
+            log.info("Job %s not released (%s): no longer claimed by this runner", job_id, reason)
+        else:
+            log.info("Job %s released back to pending (%s)", job_id, reason)
     except Exception as exc:  # noqa: BLE001 — the stale sweep is the backstop
         log.error("Failed to release job %s (%s): %s", job_id, reason, exc)
 
@@ -1986,6 +2635,12 @@ def _release_job_transient(
     params = (truncated, truncated, job_id, RUNNER_IDENTITY)
 
     def write(c: Any) -> Any:
+        if _is_api(c):
+            _, doc = c.request(
+                "POST", _job_path(job_id, "release-transient"),
+                {"runner": c.identity, "error": truncated},
+            )
+            return {"status": doc.get("status")} if isinstance(doc, dict) else None
         with c.cursor() as cur:
             cur.execute(_RELEASE_TRANSIENT_SQL, params)
             return cur.fetchone()
@@ -2011,6 +2666,11 @@ def _mark_failed(
     truncated = error[:MAX_ERROR_LEN]
 
     def write(c: Any) -> None:
+        if _is_api(c):
+            c.request(
+                "POST", _job_path(job_id, "fail"), {"runner": c.identity, "error": truncated}
+            )
+            return
         with c.cursor() as cur:
             cur.execute(
                 """
@@ -2149,7 +2809,9 @@ def _classify_failure(exc: BaseException) -> str | None:
     nor torch. Walks the cause chain (_audio_probe wraps ffprobe's error).
 
       db       psycopg2 OperationalError / InterfaceError that is a connection
-               loss (InterfaceError, no SQLSTATE, SQLSTATE 08xxx / 57P01-03)
+               loss (InterfaceError, no SQLSTATE, SQLSTATE 08xxx / 57P01-03);
+               in HTTP API mode a transient _ApiError (transport failure, or any
+               HTTP status but 400/413/422 — those are permanent)
       oom      torch.cuda.OutOfMemoryError, or "CUDA out of memory" in the text
       timeout  an ffmpeg/ffprobe call outlived its timeout (TimeoutExpired)
       io       a network OSError (WinError 53/59/64/67/1231, ETIMEDOUT,
@@ -2160,6 +2822,14 @@ def _classify_failure(exc: BaseException) -> str | None:
     """
     chain = _exc_chain(exc)
     for e in chain:
+        if isinstance(e, _ApiError):
+            # HTTP API mode: a transport failure or any status but 400/413/422
+            # (a 3xx included) → the control plane is unreachable or
+            # misconfigured (retry + backoff like a DB drop, checkpoint kept);
+            # those three mean the request itself is bad → permanent. Checked
+            # first so the wrapped URLError (an OSError) never reaches the
+            # books-share probe below.
+            return TRANSIENT_DB if e.transient else None
         names = _class_names(e)
         if names & {"OperationalError", "InterfaceError"} and "psycopg2" in (
             type(e).__module__ or ""
@@ -2293,7 +2963,13 @@ class _ConnRef:
 
 
 def _job_status(conn: psycopg2.extensions.connection, job_id: str) -> str | None:
-    """The job's current status (own transaction), for _mark_done's retry."""
+    """The job's current status (own transaction), for _mark_done's retry.
+    HTTP API mode: GET /jobs/{id} (404 → None)."""
+    if _is_api(conn):
+        status, doc = conn.request("GET", _job_path(job_id), allow=(404,))
+        if status == 404 or not isinstance(doc, dict) or doc.get("status") is None:
+            return None
+        return str(doc["status"])
     with conn.cursor() as cur:
         cur.execute("SELECT status FROM transcription_jobs WHERE id = %s", (job_id,))
         row = cur.fetchone()
@@ -4059,7 +4735,13 @@ def _write_run_metrics(
     transcript was already committed by _mark_done before this call, so a rollback
     here can never undo it — there is no partial write either way (one statement,
     then commit-or-rollback).
+
+    HTTP API mode: a no-op — the metrics rode with POST /jobs/{id}/complete and
+    the server upserted them in the transcript's transaction.
     """
+    if _is_api(conn):
+        log.debug("run_metrics for job %s were sent with complete", job_id)
+        return
     try:
         with conn.cursor() as cur:
             cur.execute(
@@ -4577,6 +5259,20 @@ def _mid_job_park_reason(ref: _ConnRef) -> str | None:
     return None
 
 
+def _log_transport() -> None:
+    """Log the control-plane transport once at startup — the URL, never the
+    token or the DSN — and, in HTTP API mode, the server's /info document."""
+    if not API_MODE:
+        log.info("transport: direct Postgres (DATABASE_URL)")
+        return
+    log.info("transport: HTTP API %s (EARMARK_RUNNER_TOKEN set)", EARMARK_API_URL)
+    if os.environ.get("DATABASE_URL", "").strip():
+        log.info("DATABASE_URL is set but ignored: the HTTP API transport is selected")
+    if urllib.parse.urlsplit(EARMARK_API_URL or "").scheme == "http":
+        log.warning("EARMARK_API_URL is plain http: the runner token is sent unencrypted")
+    _api_info(_connect())
+
+
 def main() -> None:
     global _active_job  # the job context the chunked path reads
     log.info(
@@ -4592,6 +5288,7 @@ def main() -> None:
         BOOKS_PATH_ENCODING,
         RUNNER_KEEP_AWAKE,
     )
+    _log_transport()
     if _keep_awake.unsupported:
         log.warning(
             "RUNNER_KEEP_AWAKE=true but keep-awake is unsupported on this OS "
@@ -4641,7 +5338,12 @@ def main() -> None:
             # The gate inputs are read once and shared with the keep-awake
             # evaluation (_evaluate_keep_awake never raises and is a no-op when
             # disabled, so it cannot block or break the claim path).
-            gate_inputs = _read_gate_inputs(conn)
+            #
+            # strict: in HTTP API mode a failed /control read raises to the
+            # handler below (as an unreachable DB fails _connect() in DB mode)
+            # rather than degrading to "not paused, idle" and unparking the
+            # model mid-yield.
+            gate_inputs = _read_gate_inputs(conn, strict=True)
             if _gate_gpu(conn, provider, gate_inputs):
                 _evaluate_keep_awake(conn, False, *gate_inputs[:3])
                 conn.close()
@@ -4669,7 +5371,7 @@ def main() -> None:
             if job is None:
                 _evaluate_keep_awake(conn, False, *gate_inputs[:3])
         except Exception as exc:
-            log.error("DB error during claim: %s", exc)
+            log.error("%s error during claim: %s", "API" if API_MODE else "DB", exc)
             # Release rather than hold: with the DB unreachable no progress is
             # possible, and holding could keep the host awake indefinitely.
             # Harmless for a blip — releasing only lets the idle timer resume

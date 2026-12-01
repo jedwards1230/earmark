@@ -40,6 +40,16 @@ each book to its `#book-findings` section.
 ## Files
 
 - `server.go` — server setup and tool registration
+- `routes.go` — the JSON API route table (`apiRoutes`) with each route's auth kind
+  (none / `CONTROL_API_TOKEN` / `RUNNER_API_TOKEN`); the single source of truth
+  `TestOpenAPISync` checks `docs/openapi.yaml` against
+- `api.go` — control API handlers and `requireToken` (bearer auth bound to one
+  expected token, fail-closed)
+- `asrapi.go` — the ASR runner API (`/api/v1/asr/*`, CONTRACT §2.12.3): the
+  runner's claim / heartbeat / done / fail / release protocol and gpu-arbiter's
+  resume over HTTP, under `RUNNER_API_TOKEN`; answers `503` on a database
+  without the runner capability (the demo) and `422` when Postgres rejects a
+  write's own data (SQLSTATE class 22/23 — permanent, never a retried `500`)
 - `tools.go` — tool handlers (`ToolHandlers`, `DBInterface`)
 - `types.go` — shared result formatters
 - `demo.go` — in-memory fixture for `--demo` mode

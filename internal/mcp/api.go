@@ -29,6 +29,8 @@ var errInvalidJSON = errors.New("invalid JSON body")
 //   - Mutations (PUT/POST/DELETE) require a bearer token (requireToken) and fail
 //     closed (503) when no token is configured, so the pipeline can never be
 //     paused or driven by an unauthenticated caller.
+//   - The ASR runner API (/api/v1/asr/*, asrapi.go) is a separate surface with
+//     its own token, RUNNER_API_TOKEN, on every route.
 //
 // Pause and the bounded-run counter are orthogonal axes of runner_control:
 //
@@ -390,19 +392,23 @@ func derefStr(p *string) string {
 
 // ─── Auth middleware ─────────────────────────────────────────────────────────
 
-// requireToken guards mutating control endpoints with a bearer token. It fails
-// closed: when no token is configured the endpoint returns 503 rather than
-// silently allowing unauthenticated mutations. The compare is constant-time over
-// SHA-256 digests so neither the token value nor its length leaks via timing.
-func (s *MCPServer) requireToken(next http.HandlerFunc) http.HandlerFunc {
+// requireToken guards a route with a bearer token: want is the token the route
+// demands (CONTROL_API_TOKEN or RUNNER_API_TOKEN, see apiAuth). It fails
+// closed: when want is empty the route returns 503 with unsetMsg rather than
+// silently allowing unauthenticated calls. A missing or wrong token is 401 with
+// "WWW-Authenticate: Bearer". The compare is constant-time over SHA-256 digests
+// so neither the token value nor its length leaks via timing. Because each
+// route is bound to exactly one expected token, the control and runner tokens
+// cannot stand in for each other.
+func requireToken(want, unsetMsg string, next http.HandlerFunc) http.HandlerFunc {
+	wantSum := sha256.Sum256([]byte(want))
 	return func(w http.ResponseWriter, r *http.Request) {
-		if s.controlToken == "" {
-			writeJSONError(w, http.StatusServiceUnavailable, "control API token not configured")
+		if want == "" {
+			writeJSONError(w, http.StatusServiceUnavailable, unsetMsg)
 			return
 		}
 		got := bearerToken(r.Header.Get("Authorization"))
 		gotSum := sha256.Sum256([]byte(got))
-		wantSum := sha256.Sum256([]byte(s.controlToken))
 		if got == "" || subtle.ConstantTimeCompare(gotSum[:], wantSum[:]) != 1 {
 			w.Header().Set("WWW-Authenticate", "Bearer")
 			writeJSONError(w, http.StatusUnauthorized, "unauthorized")

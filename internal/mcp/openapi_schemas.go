@@ -51,7 +51,19 @@ type payloadRole int
 const (
 	roleResponse payloadRole = iota
 	roleRequest
+	// roleOpenRequest is a request body decoded with unknown fields IGNORED
+	// (the ASR runner API, asrapi.go) rather than rejected, so no
+	// additionalProperties: false. Its pointers are NULLABLE: the runner sends
+	// JSON null for an optional value it does not have (speakerCount,
+	// embeddedAsin, metrics, every metrics key…) and the handlers read null as
+	// absent. A pointer that is a required presence detector — null and absent
+	// are both a 400 — is tagged `openapi:"nonnull"` and documented without
+	// null, as in roleRequest.
+	roleOpenRequest
 )
+
+// isRequest reports whether the body is one the server accepts.
+func (r payloadRole) isRequest() bool { return r == roleRequest || r == roleOpenRequest }
 
 // schemaType binds one OpenAPI component name to the Go type defining its shape.
 type schemaType struct {
@@ -81,6 +93,25 @@ func schemaTypes() []schemaType {
 		{"StepRuns", reflect.TypeOf(apiRuns{}), roleResponse},
 		{"AuditPage", reflect.TypeOf(db.AuditPage{}), roleResponse},
 		{"Status", reflect.TypeOf(apiStatus{}), roleResponse},
+		// ASR runner API (asrapi.go).
+		{"ASRInfo", reflect.TypeOf(asrInfo{}), roleResponse},
+		{"ASRControl", reflect.TypeOf(asrControl{}), roleResponse},
+		{"ASRHeartbeatRequest", reflect.TypeOf(asrHeartbeatRequest{}), roleOpenRequest},
+		{"ASRGPUParkedRequest", reflect.TypeOf(asrGPUParkedRequest{}), roleOpenRequest},
+		{"ASRUpdateStateRequest", reflect.TypeOf(asrUpdateStateRequest{}), roleOpenRequest},
+		{"ASRRunnerRequest", reflect.TypeOf(asrRunnerRequest{}), roleOpenRequest},
+		{"ASRRunnerErrorRequest", reflect.TypeOf(asrRunnerErrorRequest{}), roleOpenRequest},
+		{"ASRClaimedJob", reflect.TypeOf(asrClaimedJob{}), roleResponse},
+		{"ASRClaimResponse", reflect.TypeOf(asrClaimResponse{}), roleResponse},
+		{"ASRCompleteRequest", reflect.TypeOf(asrCompleteRequest{}), roleOpenRequest},
+		{"ASRRunMetrics", reflect.TypeOf(asrRunMetrics{}), roleOpenRequest},
+		{"ASRCompleteResponse", reflect.TypeOf(asrCompleteResponse{}), roleResponse},
+		{"ASRReleaseResponse", reflect.TypeOf(asrReleaseResponse{}), roleResponse},
+		{"ASRReleaseTransientResponse", reflect.TypeOf(asrReleaseTransientResponse{}), roleResponse},
+		{"ASRFailResponse", reflect.TypeOf(asrFailResponse{}), roleResponse},
+		{"ASRJobStatus", reflect.TypeOf(asrJobStatus{}), roleResponse},
+		{"ASRArbiterResumeRequest", reflect.TypeOf(asrArbiterResumeRequest{}), roleOpenRequest},
+		{"ASRArbiterResumeResponse", reflect.TypeOf(asrArbiterResumeResponse{}), roleResponse},
 	}
 }
 
@@ -141,6 +172,9 @@ func structSchema(t reflect.Type, refs map[reflect.Type]string, role payloadRole
 		if err != nil {
 			return nil, fmt.Errorf("field %s: %w", f.Name, err)
 		}
+		if role == roleOpenRequest && f.Type.Kind() == reflect.Pointer && !isNonNull(f) {
+			schema = nullable(schema)
+		}
 		props[name] = schema
 		// Required-ness is derived for responses only. What the *server* always
 		// sends is a property of the struct (no omitempty ⇒ always marshalled).
@@ -161,6 +195,10 @@ func structSchema(t reflect.Type, refs map[reflect.Type]string, role payloadRole
 	s["properties"] = props
 	return s, nil
 }
+
+// isNonNull reports a roleOpenRequest pointer field that is a required presence
+// detector (`openapi:"nonnull"`): JSON null is rejected like an absent field.
+func isNonNull(f reflect.StructField) bool { return f.Tag.Get("openapi") == "nonnull" }
 
 type jsonOpts struct{ omitempty bool }
 
@@ -199,8 +237,10 @@ func typeSchema(t reflect.Type, refs map[reflect.Type]string, role payloadRole, 
 		if err != nil {
 			return nil, err
 		}
-		if role == roleRequest {
+		if role.isRequest() {
 			// Presence detector, not a nullable value — see payloadRole.
+			// roleOpenRequest's optional pointers are made nullable by
+			// structSchema, which can see the field's tag.
 			return inner, nil
 		}
 		if omitempty {
@@ -217,10 +257,16 @@ func typeSchema(t reflect.Type, refs map[reflect.Type]string, role payloadRole, 
 	}
 
 	// A json.RawMessage is pre-encoded JSON, which reflection cannot see into.
-	// The only one in this API is the audit page's rows (CONTRACT §2.12.2): a
-	// JSON array of row objects whose keys depend on the source.
+	// Every one in this API is a JSON array of objects: the audit page's rows
+	// (CONTRACT §2.12.2, keys per source) and the ASR complete body's
+	// transcript segments (CONTRACT §1.2.1).
 	if t == reflect.TypeOf(json.RawMessage(nil)) {
 		return map[string]any{"type": "array", "items": map[string]any{"type": "object"}}, nil
+	}
+
+	// rawJSON is any JSON value stored verbatim as jsonb (the empty schema).
+	if t == reflect.TypeOf(rawJSON(nil)) {
+		return map[string]any{}, nil
 	}
 
 	switch t.Kind() {

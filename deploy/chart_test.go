@@ -312,6 +312,7 @@ func TestDeploymentExtraEnvCollisionFails(t *testing.T) {
 		{"mcp.extraEnv", "MCP_TRANSPORT"}, // the Deployment's own env
 		{"mcp.extraEnv", "MCP_HTTP_ADDR"},
 		{"mcp.extraEnv", "CONTROL_API_TOKEN"},
+		{"mcp.extraEnv", "RUNNER_API_TOKEN"},
 		{"ingest.extraEnv", "DATABASE_URL"},
 		{"ingest.extraEnv", "LOG_FORMAT"},
 		{"ingest.extraEnv", "INGEST_HTTP_ADDR"},
@@ -323,6 +324,69 @@ func TestDeploymentExtraEnvCollisionFails(t *testing.T) {
 			out, err := cmd.CombinedOutput()
 			require.Error(t, err, "expected collision failure, got:\n%s", out)
 			assert.Contains(t, string(out), tc.key+" sets \""+tc.name+"\"")
+		})
+	}
+}
+
+// TestRunnerAPITokenOffByDefault: without an itemPath there is no runner-token
+// item and no RUNNER_API_TOKEN env, so the runner API fails closed (503).
+func TestRunnerAPITokenOffByDefault(t *testing.T) {
+	docs := render(t)
+	assert.NotContains(t, docs, "OnePasswordItem/earmark-runner-api")
+	for _, e := range deployEnv(t, docs, "earmark-mcp") {
+		assert.NotEqual(t, "RUNNER_API_TOKEN", e.(map[string]any)["name"])
+	}
+}
+
+// TestRunnerAPITokenWired: an itemPath renders the OnePasswordItem and wires
+// RUNNER_API_TOKEN from its Secret into the mcp pod only — beside, and
+// separate from, CONTROL_API_TOKEN. secrets.enabled=false drops both.
+func TestRunnerAPITokenWired(t *testing.T) {
+	docs := render(t,
+		"secrets.runnerApiToken.itemPath=vaults/example/items/k8s-earmark-earmark-runner-token",
+		"secrets.controlApiToken.itemPath=vaults/example/items/k8s-earmark-earmark-control-api",
+	)
+	item := docs["OnePasswordItem/earmark-runner-api"]
+	require.NotNil(t, item, "runner-token OnePasswordItem not rendered; have %v", keys(docs))
+	assert.Equal(t, "vaults/example/items/k8s-earmark-earmark-runner-token", dig(t, item, "spec", "itemPath"))
+
+	mcp := docs["Deployment/earmark-mcp"]
+	runner := hasNamed(t, dig(t, mcp, "spec", "template", "spec", "containers", 0, "env"), "RUNNER_API_TOKEN")
+	require.NotNil(t, runner, "RUNNER_API_TOKEN not on the mcp pod")
+	assert.Equal(t, map[string]any{"name": "earmark-runner-api", "key": "API_TOKEN"},
+		dig(t, runner, "valueFrom", "secretKeyRef"))
+	control := hasNamed(t, dig(t, mcp, "spec", "template", "spec", "containers", 0, "env"), "CONTROL_API_TOKEN")
+	require.NotNil(t, control)
+	assert.Equal(t, "earmark-control-api", dig(t, control, "valueFrom", "secretKeyRef", "name"))
+
+	for _, e := range deployEnv(t, docs, "earmark-ingest") {
+		assert.NotEqual(t, "RUNNER_API_TOKEN", e.(map[string]any)["name"], "the ingest pod serves no runner API")
+	}
+
+	off := render(t,
+		"secrets.enabled=false",
+		"secrets.runnerApiToken.itemPath=vaults/example/items/k8s-earmark-earmark-runner-token",
+	)
+	assert.NotContains(t, off, "OnePasswordItem/earmark-runner-api")
+	for _, e := range deployEnv(t, off, "earmark-mcp") {
+		assert.NotEqual(t, "RUNNER_API_TOKEN", e.(map[string]any)["name"])
+	}
+}
+
+func TestRunnerAPITokenSchemaRejectsBadValues(t *testing.T) {
+	if _, err := exec.LookPath("helm"); err != nil {
+		t.Skip("helm not on PATH")
+	}
+	for _, tc := range []struct{ set, path string }{
+		{"secrets.runnerApiToken.name=", "/secrets/runnerApiToken/name"},
+		{"secrets.runnerApiToken.key=", "/secrets/runnerApiToken/key"},
+		{"secrets.runnerApiToken.unknown=x", "/secrets/runnerApiToken"},
+	} {
+		t.Run(tc.set, func(t *testing.T) {
+			out, err := exec.Command("helm", "template", "earmark", chartDir,
+				"--set", tc.set).CombinedOutput()
+			require.Error(t, err, "expected schema rejection, got:\n%s", out)
+			assert.Contains(t, string(out), tc.path)
 		})
 	}
 }
