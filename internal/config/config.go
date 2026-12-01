@@ -563,6 +563,13 @@ type Config struct {
 	// paused or driven by an unauthenticated caller. Read endpoints need no token.
 	ControlAPIToken string
 
+	// RUNNER_API_TOKEN — bearer token required on every ASR runner API route
+	// (/api/v1/asr/*, CONTRACT §2.12 "ASR runner API"): the runner's claim /
+	// heartbeat / done / fail / release protocol and gpu-arbiter's resume over
+	// HTTP. A separate secret from CONTROL_API_TOKEN — neither opens the other's
+	// surface. Empty → every runner route fails closed (503).
+	RunnerAPIToken string
+
 	// METADATA_PROVIDER — which MetadataProvider to use.
 	// "path" (default) — PathProvider: derives author/title from the directory
 	//   layout defined by LIBRARY_COLLECTIONS. Byte-identical to pre-PR behaviour.
@@ -661,6 +668,7 @@ func LoadConfig() (*Config, error) {
 	cfg.IngestHTTPAddr = getEnvOrDefault("INGEST_HTTP_ADDR", ":8082")
 	cfg.LibraryCollections = os.Getenv("LIBRARY_COLLECTIONS")
 	cfg.ControlAPIToken = os.Getenv("CONTROL_API_TOKEN")
+	cfg.RunnerAPIToken = os.Getenv("RUNNER_API_TOKEN")
 	cfg.MetadataProvider = getEnvOrDefault("METADATA_PROVIDER", "path")
 	cfg.ABSURL = os.Getenv("ABS_URL")
 	cfg.ABSToken = os.Getenv("ABS_TOKEN")
@@ -951,6 +959,7 @@ func (c *Config) PrintEnvVars() {
 	logger.Debug("Ingest HTTP Addr", "value", c.IngestHTTPAddr)
 	logger.Debug("Library Collections", "value", c.LibraryCollections)
 	logger.Debug("Control API Token", "value", MaskSecret(c.ControlAPIToken))
+	logger.Debug("Runner API Token", "value", MaskSecret(c.RunnerAPIToken))
 	logger.Debug("Stale Job Timeout", "value", c.StaleJobTimeout)
 	logger.Debug("Scan Interval", "value", c.ScanInterval)
 	logger.Debug("Chunk Size", "value", c.ChunkSize)

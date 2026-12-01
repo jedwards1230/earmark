@@ -11,15 +11,30 @@ import "net/http"
 type apiRoute struct {
 	Method  string
 	Pattern string
-	// mutating selects the auth wrapper: true → requireToken, which demands
-	// "Authorization: Bearer <CONTROL_API_TOKEN>" (401 when absent/wrong) and
-	// fails closed with 503 when no token is configured on the server. false →
-	// registered bare; reads are deliberately unauthenticated (§2.12).
-	mutating bool
+	// auth selects the bearer token the route demands (see apiAuth).
+	auth apiAuth
 	// handler is the method expression for the route's handler, bound to the
 	// receiver at registration time.
 	handler func(*MCPServer, http.ResponseWriter, *http.Request)
 }
+
+// apiAuth is a route's authentication: which bearer token it demands. The
+// control and runner tokens are separate secrets guarding separate surfaces —
+// a runner token cannot drive the control API and a control token cannot act
+// as a runner.
+type apiAuth int
+
+const (
+	// authNone: registered bare. Control-API reads are deliberately
+	// unauthenticated (§2.12).
+	authNone apiAuth = iota
+	// authControl: "Authorization: Bearer <CONTROL_API_TOKEN>" (401 when
+	// absent/wrong), failing closed with 503 when no token is configured.
+	authControl
+	// authRunner: "Authorization: Bearer <RUNNER_API_TOKEN>" on the ASR runner
+	// API (/api/v1/asr/*, §2.12 "ASR runner API"), same 401/503 posture.
+	authRunner
+)
 
 // apiRoutes is the complete JSON control API surface (CONTRACT §2.12).
 //
@@ -43,22 +58,49 @@ var apiRoutes = []apiRoute{
 
 	// Mutating routes — bearer-token guarded, fail-closed (503) when
 	// CONTROL_API_TOKEN is unset.
-	{Method: "PUT", Pattern: "/api/v1/pipeline/pause", mutating: true, handler: (*MCPServer).handleAPIPausePut},
-	{Method: "POST", Pattern: "/api/v1/pipeline/run", mutating: true, handler: (*MCPServer).handleAPIRun},
-	{Method: "DELETE", Pattern: "/api/v1/pipeline/run", mutating: true, handler: (*MCPServer).handleAPIRunClear},
-	{Method: "POST", Pattern: "/api/v1/runner/update", mutating: true, handler: (*MCPServer).handleAPIRunnerUpdate},
+	{Method: "PUT", Pattern: "/api/v1/pipeline/pause", auth: authControl, handler: (*MCPServer).handleAPIPausePut},
+	{Method: "POST", Pattern: "/api/v1/pipeline/run", auth: authControl, handler: (*MCPServer).handleAPIRun},
+	{Method: "DELETE", Pattern: "/api/v1/pipeline/run", auth: authControl, handler: (*MCPServer).handleAPIRunClear},
+	{Method: "POST", Pattern: "/api/v1/runner/update", auth: authControl, handler: (*MCPServer).handleAPIRunnerUpdate},
+
+	// ASR runner API (CONTRACT §2.12 "ASR runner API") — the runner's database
+	// protocol over HTTP, plus gpu-arbiter's resume. Every route, reads
+	// included, needs RUNNER_API_TOKEN and fails closed (503) without it. The
+	// prefix is /api/v1/asr/, apart from the control-token
+	// /api/v1/runner/update an operator uses to REQUEST an update.
+	{Method: "GET", Pattern: "/api/v1/asr/info", auth: authRunner, handler: (*MCPServer).handleASRInfo},
+	{Method: "GET", Pattern: "/api/v1/asr/control", auth: authRunner, handler: (*MCPServer).handleASRControl},
+	{Method: "POST", Pattern: "/api/v1/asr/heartbeat", auth: authRunner, handler: (*MCPServer).handleASRHeartbeat},
+	{Method: "PUT", Pattern: "/api/v1/asr/gpu-parked", auth: authRunner, handler: (*MCPServer).handleASRGPUParked},
+	{Method: "PUT", Pattern: "/api/v1/asr/update-state", auth: authRunner, handler: (*MCPServer).handleASRUpdateState},
+	{Method: "POST", Pattern: "/api/v1/asr/claim", auth: authRunner, handler: (*MCPServer).handleASRClaim},
+	{Method: "GET", Pattern: "/api/v1/asr/jobs/{id}", auth: authRunner, handler: (*MCPServer).handleASRJobStatus},
+	{Method: "POST", Pattern: "/api/v1/asr/jobs/{id}/heartbeat", auth: authRunner, handler: (*MCPServer).handleASRJobHeartbeat},
+	{Method: "POST", Pattern: "/api/v1/asr/jobs/{id}/complete", auth: authRunner, handler: (*MCPServer).handleASRComplete},
+	{Method: "POST", Pattern: "/api/v1/asr/jobs/{id}/release", auth: authRunner, handler: (*MCPServer).handleASRRelease},
+	{Method: "POST", Pattern: "/api/v1/asr/jobs/{id}/release-transient", auth: authRunner, handler: (*MCPServer).handleASRReleaseTransient},
+	{Method: "POST", Pattern: "/api/v1/asr/jobs/{id}/fail", auth: authRunner, handler: (*MCPServer).handleASRFail},
+	{Method: "POST", Pattern: "/api/v1/asr/arbiter/resume", auth: authRunner, handler: (*MCPServer).handleASRArbiterResume},
 }
 
-// registerAPIRoutes registers every route in apiRoutes on mux. Mutating routes
-// are wrapped in requireToken; read routes are registered bare. Each pattern is
-// a specific method+path, so none of them conflict with the "/" catch-all page
-// handler or the method-less "/mcp" handler.
+// registerAPIRoutes registers every route in apiRoutes on mux, wrapped in
+// requireToken with the token its auth kind names (authNone → bare). Runner
+// routes are also counted in earmark_asr_api_requests_total{route,code}
+// (§2.16), auth failures included. Each pattern is a specific method+path, so
+// none of them conflict with the "/" catch-all page handler or the method-less
+// "/mcp" handler.
 func (s *MCPServer) registerAPIRoutes(mux *http.ServeMux) {
 	for _, rt := range apiRoutes {
 		fn := rt.handler
 		h := func(w http.ResponseWriter, r *http.Request) { fn(s, w, r) }
-		if rt.mutating {
-			h = s.requireToken(h)
+		switch rt.auth {
+		case authNone:
+			// Registered bare.
+		case authControl:
+			h = requireToken(s.controlToken, "control API token not configured", h)
+		case authRunner:
+			h = s.countASRRequest(rt.Pattern,
+				requireToken(s.runnerToken, "runner API token not configured", h))
 		}
 		mux.HandleFunc(rt.Method+" "+rt.Pattern, h)
 	}

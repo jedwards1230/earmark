@@ -72,6 +72,50 @@ func TestOpenAPISync(t *testing.T) {
 	}
 }
 
+// TestOpenAPISecuritySync asserts every documented operation's `security`
+// matches the auth kind its route is registered with — authNone → no
+// requirement (`security: []`, or absent with no global default), authControl
+// → exactly bearerAuth, authRunner → exactly runnerBearer — so the spec cannot
+// advertise the wrong token (or none) for a route.
+func TestOpenAPISecuritySync(t *testing.T) {
+	raw, err := os.ReadFile(specPath)
+	if err != nil {
+		t.Fatalf("read %s: %v", specPath, err)
+	}
+	var spec struct {
+		Security []map[string][]string `yaml:"security"`
+		Paths    map[string]map[string]struct {
+			Security *[]map[string][]string `yaml:"security"`
+		} `yaml:"paths"`
+	}
+	if err := yaml.Unmarshal(raw, &spec); err != nil {
+		t.Fatalf("parse %s: %v", specPath, err)
+	}
+	want := map[apiAuth]string{authNone: "", authControl: "bearerAuth", authRunner: "runnerBearer"}
+	for _, rt := range apiRoutes {
+		name := rt.Method + " " + rt.Pattern
+		op, ok := spec.Paths[rt.Pattern][strings.ToLower(rt.Method)]
+		if !ok {
+			continue // TestOpenAPISync reports the missing operation
+		}
+		reqs := spec.Security // an absent per-operation key inherits the global one
+		if op.Security != nil {
+			reqs = *op.Security
+		}
+		var schemes []string
+		for _, req := range reqs {
+			for scheme := range req {
+				schemes = append(schemes, scheme)
+			}
+		}
+		sort.Strings(schemes)
+		got := strings.Join(schemes, ",")
+		if got != want[rt.auth] {
+			t.Errorf("%s: spec security = [%s], want [%s] (route auth kind %d)", name, got, want[rt.auth], rt.auth)
+		}
+	}
+}
+
 // TestAPIRoutesRegistered asserts every route in apiRoutes actually resolves on
 // a mux built by registerAPIRoutes — so the table cannot drift from the mux
 // either (a spec-and-table pair that agree with each other but not with the

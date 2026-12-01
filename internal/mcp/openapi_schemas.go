@@ -51,7 +51,14 @@ type payloadRole int
 const (
 	roleResponse payloadRole = iota
 	roleRequest
+	// roleOpenRequest is a request body decoded with unknown fields IGNORED
+	// (the ASR runner API, asrapi.go) rather than rejected: the same pointer
+	// semantics as roleRequest, but no additionalProperties: false.
+	roleOpenRequest
 )
+
+// isRequest reports whether the body is one the server accepts.
+func (r payloadRole) isRequest() bool { return r == roleRequest || r == roleOpenRequest }
 
 // schemaType binds one OpenAPI component name to the Go type defining its shape.
 type schemaType struct {
@@ -81,6 +88,25 @@ func schemaTypes() []schemaType {
 		{"StepRuns", reflect.TypeOf(apiRuns{}), roleResponse},
 		{"AuditPage", reflect.TypeOf(db.AuditPage{}), roleResponse},
 		{"Status", reflect.TypeOf(apiStatus{}), roleResponse},
+		// ASR runner API (asrapi.go).
+		{"ASRInfo", reflect.TypeOf(asrInfo{}), roleResponse},
+		{"ASRControl", reflect.TypeOf(asrControl{}), roleResponse},
+		{"ASRHeartbeatRequest", reflect.TypeOf(asrHeartbeatRequest{}), roleOpenRequest},
+		{"ASRGPUParkedRequest", reflect.TypeOf(asrGPUParkedRequest{}), roleOpenRequest},
+		{"ASRUpdateStateRequest", reflect.TypeOf(asrUpdateStateRequest{}), roleOpenRequest},
+		{"ASRRunnerRequest", reflect.TypeOf(asrRunnerRequest{}), roleOpenRequest},
+		{"ASRRunnerErrorRequest", reflect.TypeOf(asrRunnerErrorRequest{}), roleOpenRequest},
+		{"ASRClaimedJob", reflect.TypeOf(asrClaimedJob{}), roleResponse},
+		{"ASRClaimResponse", reflect.TypeOf(asrClaimResponse{}), roleResponse},
+		{"ASRCompleteRequest", reflect.TypeOf(asrCompleteRequest{}), roleOpenRequest},
+		{"ASRRunMetrics", reflect.TypeOf(asrRunMetrics{}), roleOpenRequest},
+		{"ASRCompleteResponse", reflect.TypeOf(asrCompleteResponse{}), roleResponse},
+		{"ASRReleaseResponse", reflect.TypeOf(asrReleaseResponse{}), roleResponse},
+		{"ASRReleaseTransientResponse", reflect.TypeOf(asrReleaseTransientResponse{}), roleResponse},
+		{"ASRFailResponse", reflect.TypeOf(asrFailResponse{}), roleResponse},
+		{"ASRJobStatus", reflect.TypeOf(asrJobStatus{}), roleResponse},
+		{"ASRArbiterResumeRequest", reflect.TypeOf(asrArbiterResumeRequest{}), roleOpenRequest},
+		{"ASRArbiterResumeResponse", reflect.TypeOf(asrArbiterResumeResponse{}), roleResponse},
 	}
 }
 
@@ -199,7 +225,7 @@ func typeSchema(t reflect.Type, refs map[reflect.Type]string, role payloadRole, 
 		if err != nil {
 			return nil, err
 		}
-		if role == roleRequest {
+		if role.isRequest() {
 			// Presence detector, not a nullable value — see payloadRole.
 			return inner, nil
 		}
@@ -217,10 +243,16 @@ func typeSchema(t reflect.Type, refs map[reflect.Type]string, role payloadRole, 
 	}
 
 	// A json.RawMessage is pre-encoded JSON, which reflection cannot see into.
-	// The only one in this API is the audit page's rows (CONTRACT §2.12.2): a
-	// JSON array of row objects whose keys depend on the source.
+	// Every one in this API is a JSON array of objects: the audit page's rows
+	// (CONTRACT §2.12.2, keys per source) and the ASR complete body's
+	// transcript segments (CONTRACT §1.2.1).
 	if t == reflect.TypeOf(json.RawMessage(nil)) {
 		return map[string]any{"type": "array", "items": map[string]any{"type": "object"}}, nil
+	}
+
+	// rawJSON is any JSON value stored verbatim as jsonb (the empty schema).
+	if t == reflect.TypeOf(rawJSON(nil)) {
+		return map[string]any{}, nil
 	}
 
 	switch t.Kind() {

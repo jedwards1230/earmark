@@ -108,7 +108,7 @@ Chapter mapping is filled in by a future ABS-integration PR. Until then the form
 
 ## Control API (`/api/v1`)
 
-JSON endpoints on the same `:8081` port as the MCP server. Read endpoints are always open; mutating endpoints require `Authorization: Bearer <CONTROL_API_TOKEN>` (fails closed with `503` when the token is unset).
+JSON endpoints on the same `:8081` port as the MCP server. Read endpoints are always open; mutating endpoints require `Authorization: Bearer <CONTROL_API_TOKEN>` (fails closed with `503` when the token is unset). The ASR runner API under `/api/v1/asr/*` is a separate surface with its own token — see below.
 
 | Method | Path | Auth | Body | Response |
 |--------|------|------|------|----------|
@@ -140,6 +140,30 @@ curl -fsS -X POST https://<host>/api/v1/pipeline/run \
 | clear run (`DELETE`) | unchanged | `NULL` |
 
 The runner claims a new job only when `NOT paused AND (run_limit IS NULL OR run_limit > 0)`. Each successful claim decrements `run_limit` by 1 (in the same transaction). When `run_limit` reaches 0 the runner stops claiming without setting `paused`.
+
+### ASR runner API (`/api/v1/asr/*`)
+
+The ASR runner's job protocol and gpu-arbiter's resume, served over HTTP so the runner host needs no route to Postgres (CONTRACT §2.12.3). Every route — reads included — requires `Authorization: Bearer <RUNNER_API_TOKEN>`, a **separate** secret from `CONTROL_API_TOKEN` (each token is a `401` on the other's routes), and fails closed with `503` when it is unset. Bodies are JSON with unknown fields **ignored**, capped at 64 KiB (64 MiB for complete) → `413`; `{id}` must be a UUID and `runner` (1–200 chars) is required on every job call → `400`. A write Postgres rejects for the request's own data (SQLSTATE class 22/23, e.g. a NUL byte in `rawText`) → `422`, nothing written. Clients key on status codes: `400`/`413`/`422` are permanent, every other non-2xx (outside a route's documented outcomes) is transient. Responses are additive-only within `apiVersion` 1 — clients ignore unknown fields.
+
+| Method | Path | Body | Result |
+|--------|------|------|--------|
+| `GET` | `/api/v1/asr/info` | — | `200 {"apiVersion":1,"serverVersion","schemaVersion","features":[…]}` |
+| `GET` | `/api/v1/asr/control` | — | `200` `runner_control` + `pendingWork`, `gpuParked`, `heartbeatAgeSeconds`, `runnerVersion`, `arbiterYieldAt` |
+| `POST` | `/api/v1/asr/heartbeat` | `{"version"}` | `204` liveness (+ version) stamp |
+| `PUT` | `/api/v1/asr/gpu-parked` | `{"parked":bool}` | `204` |
+| `PUT` | `/api/v1/asr/update-state` | `{"state":"updating"\|"success"\|"failed","error"}` | `204`; other states `400` |
+| `POST` | `/api/v1/asr/claim` | `{"runner"}` | `200 {"job":{…,"biasTerms"}\|null,"reason":"claimed"\|"paused"\|"run_limit"\|"empty"}` — the gated claim |
+| `GET` | `/api/v1/asr/jobs/{id}` | — | `200 {"id","status"}`; `404` |
+| `POST` | `/api/v1/asr/jobs/{id}/heartbeat` | `{"runner"}` | `204`; `409` claim lost |
+| `POST` | `/api/v1/asr/jobs/{id}/complete` | transcript + `metrics` | `200 {"status":"done","alreadyDone","metricsWritten"}` (`alreadyDone` only for the runner that finished it); `409` claim lost; `422` data rejected |
+| `POST` | `/api/v1/asr/jobs/{id}/release` | `{"runner"}` | `200 {"released":bool}` (attempt refunded) |
+| `POST` | `/api/v1/asr/jobs/{id}/release-transient` | `{"runner","error"}` | `200 {"status":"pending"\|"failed"\|null}` |
+| `POST` | `/api/v1/asr/jobs/{id}/fail` | `{"runner","error"}` | `200 {"failed":bool}` |
+| `POST` | `/api/v1/asr/arbiter/resume` | `{}` | `200 {"rowMissing","yieldCleared","legacyReleased"}`; `503` `runner_control busy` |
+
+```bash
+curl -fsS https://<host>/api/v1/asr/info -H "Authorization: Bearer $RUNNER_API_TOKEN"
+```
 
 ---
 
@@ -177,5 +201,9 @@ All API endpoints return JSON on error:
 | Code | Meaning |
 |------|---------|
 | 400 | Bad request / missing parameter |
-| 503 | `CONTROL_API_TOKEN` not set (mutating endpoints only) |
+| 401 | Missing or wrong bearer token (`WWW-Authenticate: Bearer`) |
+| 409 | ASR runner API: the job is no longer claimed by this runner |
+| 413 | ASR runner API: body over its cap (64 KiB; 64 MiB for complete) |
+| 422 | ASR runner API: Postgres rejected the request's data (SQLSTATE class 22/23) — permanent, do not retry |
+| 503 | `CONTROL_API_TOKEN` not set (mutating endpoints) / `RUNNER_API_TOKEN` not set (every `/api/v1/asr/*` route) / `runner_control busy` (arbiter resume) |
 | 500 | Internal / database error |

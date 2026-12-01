@@ -11,20 +11,29 @@ module's claim SQL is exercised against a fake cursor, so this runs anywhere:
 
 from __future__ import annotations
 
+import http.server
 import importlib.machinery
 import importlib.util
+import json
 import os
+import socket
 import sys
 import tempfile
 import threading
 import types
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, ClassVar
 from unittest import mock
 
 # ── Stub heavy/optional imports so runner.py imports with no DB or drivers ──────
 os.environ.setdefault("DATABASE_URL", "postgres://test@localhost/test")
+# The module under test is imported in direct-Postgres mode; the HTTP API tests
+# hand runner functions an _ApiConn explicitly. A developer shell that exports
+# the API pair must not flip (or, with one of them, break) the import.
+os.environ.pop("EARMARK_API_URL", None)
+os.environ.pop("EARMARK_RUNNER_TOKEN", None)
 for name in ("psycopg2", "psycopg2.extras"):
     if name not in sys.modules:
         mod = types.ModuleType(name)
@@ -4933,3 +4942,855 @@ class ReviewRound3Tests(unittest.TestCase):
         self.assertEqual(hb.call_count, 1, "no further stamps after a lost claim")
         self.assertTrue(ctx.claim_lost.is_set())
 
+
+
+# ── HTTP API transport (EARMARK_API_URL + EARMARK_RUNNER_TOKEN) ────────────────
+_TOKEN = "test-runner-token"
+
+
+class _FakeAPI:
+    """A real HTTP server on 127.0.0.1:<random> that records every request and
+    answers from `routes`: (method, path) → a list of (status, body) replies,
+    consumed in order (the last one repeats). Unrouted → 404."""
+
+    def __init__(self) -> None:
+        self.requests: list[dict[str, Any]] = []
+        self.routes: dict[tuple[str, str], list[tuple[int, Any]]] = {}
+        api = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def _serve(self) -> None:
+                length = int(self.headers.get("Content-Length") or 0)
+                raw = self.rfile.read(length) if length else b""
+                api.requests.append({
+                    "method": self.command,
+                    "path": self.path,
+                    "headers": {k.lower(): v for k, v in self.headers.items()},
+                    "raw": raw,
+                    "body": json.loads(raw) if raw else None,
+                })
+                replies = api.routes.get((self.command, self.path))
+                if not replies:
+                    status, body = 404, {"error": "not found"}
+                else:
+                    status, body = replies.pop(0) if len(replies) > 1 else replies[0]
+                if isinstance(body, bytes):
+                    data, ctype = body, "text/html"
+                elif body is None:
+                    data, ctype = b"", "application/json"
+                else:
+                    data, ctype = json.dumps(body).encode(), "application/json"
+                self.send_response(status)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(data)))
+                if 300 <= status < 400:
+                    self.send_header("Location", "https://elsewhere.invalid/")
+                self.end_headers()
+                self.wfile.write(data)
+
+            do_GET = do_POST = do_PUT = _serve
+
+            def log_message(self, *args: Any) -> None:  # keep test output quiet
+                pass
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.thread = threading.Thread(target=self.server.serve_forever, args=(0.01,), daemon=True)
+        self.thread.start()
+        self.url = f"http://127.0.0.1:{self.server.server_address[1]}/"
+
+    def route(self, method: str, path: str, *replies: tuple[int, Any]) -> None:
+        self.routes[(method, "/api/v1/asr" + path)] = list(replies)
+
+    def conn(self) -> Any:
+        return runner._ApiConn(self.url, _TOKEN, "runner-under-test")
+
+    def last(self) -> dict[str, Any]:
+        return self.requests[-1]
+
+    def close(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+
+
+class _APITestCase(unittest.TestCase):
+    def setUp(self) -> None:
+        self.api = _FakeAPI()
+        self.addCleanup(self.api.close)
+        self.conn = self.api.conn()
+
+
+class TransportConfigTests(unittest.TestCase):
+    """Mode selection: both → HTTP, neither → DB (unchanged), one → error."""
+
+    def test_both_set_selects_http_and_strips_the_trailing_slash(self) -> None:
+        url, token = runner._transport_config(
+            {"EARMARK_API_URL": " https://earmark.example/ ", "EARMARK_RUNNER_TOKEN": "t"}
+        )
+        self.assertEqual((url, token), ("https://earmark.example", "t"))
+
+    def test_neither_set_is_db_mode(self) -> None:
+        self.assertEqual(runner._transport_config({}), (None, None))
+        self.assertEqual(
+            runner._transport_config({"EARMARK_API_URL": " ", "EARMARK_RUNNER_TOKEN": ""}),
+            (None, None),
+        )
+
+    def test_exactly_one_set_is_an_error_that_never_shows_the_token(self) -> None:
+        with self.assertRaisesRegex(ValueError, "EARMARK_API_URL is set but EARMARK_RUNNER_TOKEN"):
+            runner._transport_config({"EARMARK_API_URL": "https://e.example"})
+        with self.assertRaises(ValueError) as cm:
+            runner._transport_config({"EARMARK_RUNNER_TOKEN": "s3cret-value"})
+        self.assertIn("EARMARK_RUNNER_TOKEN is set but EARMARK_API_URL", str(cm.exception))
+        self.assertNotIn("s3cret-value", str(cm.exception))
+
+    def test_userinfo_in_the_url_is_rejected_and_never_echoed(self) -> None:
+        for bad in ("https://user:s3cret-pw@e.example", "https://s3cret-pw@e.example/",
+                    "user:s3cret-pw@e.example"):
+            with self.subTest(url=bad), self.assertRaises(ValueError) as cm:
+                runner._transport_config({"EARMARK_API_URL": bad, "EARMARK_RUNNER_TOKEN": "t"})
+            self.assertIn("credentials", str(cm.exception))
+            self.assertNotIn("s3cret-pw", str(cm.exception))
+
+    def test_non_http_urls_are_rejected(self) -> None:
+        for bad in ("file:///etc/passwd", "earmark.example", "ftp://e.example", "https://"):
+            with self.subTest(url=bad), self.assertRaisesRegex(ValueError, "EARMARK_API_URL"):
+                runner._transport_config({"EARMARK_API_URL": bad, "EARMARK_RUNNER_TOKEN": "t"})
+
+    def test_module_imported_in_db_mode(self) -> None:
+        self.assertFalse(runner.API_MODE)
+        self.assertEqual(runner.DATABASE_URL, os.environ["DATABASE_URL"])
+
+    def test_connect_returns_an_api_conn_in_http_mode(self) -> None:
+        with mock.patch.object(runner, "API_MODE", True), \
+                mock.patch.object(runner, "EARMARK_API_URL", "https://e.example"), \
+                mock.patch.object(runner, "EARMARK_RUNNER_TOKEN", _TOKEN), \
+                mock.patch.object(runner.psycopg2, "connect", create=True) as pg:
+            conn = runner._connect(connect_timeout=10)
+        pg.assert_not_called()
+        self.assertIsInstance(conn, runner._ApiConn)
+        self.assertEqual(conn.identity, runner.RUNNER_IDENTITY)
+        self.assertNotIn(_TOKEN, repr(conn))
+        # The plumbing's connection surface.
+        self.assertFalse(runner._conn_closed(conn))
+        conn.commit()
+        conn.rollback()
+        conn.close()
+        self.assertTrue(runner._conn_closed(conn))
+
+    @unittest.skipUnless(
+        importlib.machinery.PathFinder.find_spec("psycopg2"),
+        "needs a real psycopg2: the subprocess imports runner.py unstubbed",
+    )
+    def test_startup_and_self_check_by_mode(self) -> None:
+        import subprocess as _sp
+
+        base = {k: v for k, v in os.environ.items()
+                if k not in ("DATABASE_URL", "EARMARK_API_URL", "EARMARK_RUNNER_TOKEN")}
+
+        def self_check(**env: str) -> Any:
+            return _sp.run(
+                [sys.executable, str(_RUNNER_PATH), "--self-check"],
+                capture_output=True, text=True, env={**base, **env}, timeout=60, check=False,
+            )
+
+        one = self_check(EARMARK_API_URL="https://e.example", DATABASE_URL="postgres://t@h/t")
+        self.assertNotEqual(one.returncode, 0)
+        self.assertIn("EARMARK_RUNNER_TOKEN", one.stderr)
+        # HTTP mode: DATABASE_URL is not required.
+        both = self_check(EARMARK_API_URL="https://e.example", EARMARK_RUNNER_TOKEN="t")
+        self.assertEqual(both.returncode, 0, both.stderr)
+        # DB mode still requires DATABASE_URL, exactly as before.
+        neither = self_check()
+        self.assertNotEqual(neither.returncode, 0)
+        self.assertIn("DATABASE_URL", neither.stderr)
+        self.assertEqual(self_check(DATABASE_URL="postgres://t@h/t").returncode, 0)
+
+
+class ApiRequestTests(_APITestCase):
+    def test_bearer_and_user_agent_are_sent(self) -> None:
+        self.api.route("POST", "/heartbeat", (204, None))
+        runner._runner_heartbeat(self.conn)
+        req = self.api.last()
+        self.assertEqual(req["path"], "/api/v1/asr/heartbeat")
+        self.assertEqual(req["headers"]["authorization"], f"Bearer {_TOKEN}")
+        self.assertEqual(
+            req["headers"]["user-agent"], f"earmark-asr-runner/{runner.RUNNER_VERSION}"
+        )
+        self.assertEqual(req["headers"]["content-type"], "application/json")
+        self.assertEqual(req["body"], {"version": runner.RUNNER_VERSION})
+
+    def test_trailing_slash_base_url_builds_clean_paths(self) -> None:
+        self.assertTrue(self.api.url.endswith("/"))
+        self.api.route("PUT", "/gpu-parked", (204, None))
+        runner._stamp_gpu_parked(self.conn, True)
+        self.assertEqual(self.api.last()["path"], "/api/v1/asr/gpu-parked")
+        self.assertEqual(self.api.last()["method"], "PUT")
+        self.assertEqual(self.api.last()["body"], {"parked": True})
+
+    def test_update_state_put(self) -> None:
+        self.api.route("PUT", "/update-state", (204, None))
+        runner._set_update_state(self.conn, runner.UPDATE_STATE_FAILED, "boom")
+        self.assertEqual(self.api.last()["body"], {"state": "failed", "error": "boom"})
+
+    def test_status_errors_classify_by_code_not_body(self) -> None:
+        # Permanent ONLY when the request itself is bad (400/413/422) or the URL
+        # is misconfigured (3xx, never followed). Everything else — auth, a
+        # missing/unsupported route mid-rollout, 5xx — is TRANSIENT_DB, like a
+        # rotated DB password in direct-Postgres mode.
+        html = b"<html><body>Bad Gateway</body></html>"  # Traefik custom-errors
+        cases = [
+            (502, html, runner.TRANSIENT_DB),
+            (503, {"error": "runner API token not configured"}, runner.TRANSIENT_DB),
+            (504, html, runner.TRANSIENT_DB),
+            (500, {"error": "db"}, runner.TRANSIENT_DB),
+            (429, None, runner.TRANSIENT_DB),
+            (408, None, runner.TRANSIENT_DB),
+            (401, {"error": "unauthorized"}, runner.TRANSIENT_DB),
+            (403, html, runner.TRANSIENT_DB),
+            (404, {"error": "not found"}, runner.TRANSIENT_DB),
+            (405, None, runner.TRANSIENT_DB),
+            (409, {"error": "conflict"}, runner.TRANSIENT_DB),
+            (400, {"error": "bad"}, None),
+            (413, html, None),
+            (422, {"error": "invalid input syntax"}, None),
+            (308, b"", None),  # a redirect is never followed
+            (301, b"", None),
+        ]
+        for status, body, kind in cases:
+            with self.subTest(status=status):
+                self.api.route("GET", "/control", (status, body))
+                with self.assertRaises(runner._ApiError) as cm:
+                    self.conn.request("GET", "/control")
+                self.assertEqual(cm.exception.status, status)
+                self.assertIn(f"HTTP {status}", str(cm.exception))
+                self.assertEqual(runner._classify_failure(cm.exception), kind)
+
+    def test_auth_failures_name_both_token_variables(self) -> None:
+        for status in (401, 503):
+            with self.subTest(status=status):
+                runner._api_hint_logged.clear()
+                self.api.route("GET", "/jobs/j1", (status, {"error": "x"}))
+                with self.assertLogs(runner.log, "WARNING") as logs, \
+                        self.assertRaises(runner._ApiError) as cm:
+                    runner._job_status(self.conn, "j1")
+                for text in (str(cm.exception), "\n".join(logs.output)):
+                    self.assertIn("EARMARK_RUNNER_TOKEN", text)
+                    self.assertIn("RUNNER_API_TOKEN", text)
+                    self.assertNotIn(_TOKEN, text)
+
+    def test_transport_failures_are_transient_db(self) -> None:
+        with socket.socket() as s:  # a port nothing listens on
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+        dead = runner._ApiConn(f"http://127.0.0.1:{port}", _TOKEN, "r")
+        with self.assertRaises(runner._ApiError) as cm:
+            runner._job_status(dead, "j1")
+        self.assertIsNone(cm.exception.status)
+        self.assertTrue(cm.exception.transient)
+        self.assertEqual(runner._classify_failure(cm.exception), runner.TRANSIENT_DB)
+        # Wrapped further up (as the main loop sees it), still TRANSIENT_DB —
+        # and never routed to the books-share probe for the inner URLError.
+        try:
+            try:
+                raise cm.exception
+            except runner._ApiError as inner:
+                raise RuntimeError("mark done failed") from inner
+        except RuntimeError as outer:
+            with mock.patch.object(runner, "_books_share_reachable") as probe:
+                self.assertEqual(runner._classify_failure(outer), runner.TRANSIENT_DB)
+            probe.assert_not_called()
+
+    def test_timeouts_are_transient_db(self) -> None:
+        class _Slow(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                threading.Event().wait(1.0)
+
+            def log_message(self, *args: Any) -> None:
+                pass
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Slow)
+        threading.Thread(target=srv.serve_forever, args=(0.01,), daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        conn = runner._ApiConn(f"http://127.0.0.1:{srv.server_address[1]}", _TOKEN, "r")
+        with self.assertRaises(runner._ApiError) as cm:
+            conn.request("GET", "/control", timeout=0.2)
+        self.assertEqual(runner._classify_failure(cm.exception), runner.TRANSIENT_DB)
+
+    def test_unreadable_2xx_body_is_transient(self) -> None:
+        self.api.route("GET", "/jobs/j1", (200, b"<html>truncated"))
+        with self.assertRaises(runner._ApiError) as cm:
+            runner._job_status(self.conn, "j1")
+        self.assertTrue(cm.exception.transient)
+
+    def test_job_status(self) -> None:
+        self.api.route("GET", "/jobs/j1", (200, {"id": "j1", "status": "done"}))
+        self.assertEqual(runner._job_status(self.conn, "j1"), "done")
+        self.api.route("GET", "/jobs/j2", (404, {"error": "not found"}))
+        self.assertIsNone(runner._job_status(self.conn, "j2"))
+
+    def test_environment_proxies_are_ignored(self) -> None:
+        # The bearer token must never travel through a proxy: with a (dead)
+        # proxy in the environment, the request still goes straight to the API.
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            dead = f"http://127.0.0.1:{s.getsockname()[1]}"
+        env = {"http_proxy": dead, "https_proxy": dead, "HTTP_PROXY": dead,
+               "HTTPS_PROXY": dead, "no_proxy": "", "NO_PROXY": ""}
+        self.api.route("GET", "/jobs/j1", (200, {"id": "j1", "status": "claimed"}))
+        with mock.patch.dict(os.environ, env):
+            conn = self.api.conn()  # proxies are read when the opener is built
+            self.assertEqual(runner._job_status(conn, "j1"), "claimed")
+        self.assertEqual(len(self.api.requests), 1)
+
+    def test_ssl_context_is_built_once_and_lazily(self) -> None:
+        import ssl as _ssl
+
+        with mock.patch.object(runner, "_api_ssl_context_cache", []), \
+                mock.patch.object(runner.ssl, "create_default_context",
+                                  wraps=_ssl.create_default_context) as cdc:
+            for _ in range(3):
+                runner._ApiConn("https://e.example", _TOKEN, "r")
+            self.assertEqual(cdc.call_count, 1)
+
+    def test_provenance_columns_are_assumed_and_cursor_is_refused(self) -> None:
+        self.assertTrue(runner._has_provenance_columns(self.conn))
+        with self.assertRaises(TypeError):
+            self.conn.cursor()
+
+
+class ApiControlTests(_APITestCase):
+    CONTROL: ClassVar[dict[str, Any]] = {
+        "paused": True, "runLimit": 3, "phase": "analyze", "arbiterYield": True,
+        "pendingWork": True, "desiredRunnerVersion": "v9.9.9", "runnerUpdateState": "requested",
+        "gpuParked": None, "futureField": {"ignored": True},
+    }
+
+    def test_gate_inputs_come_from_one_control_read(self) -> None:
+        self.api.route("GET", "/control", (200, self.CONTROL))
+        self.assertEqual(runner._read_gate_inputs(self.conn), (True, 3, "analyze", True))
+        self.assertEqual(len(self.api.requests), 1)
+        self.assertEqual(self.api.last()["method"], "GET")
+        self.assertIsNone(self.api.last()["body"])
+        self.assertEqual(runner._control_values(runner._read_control_row(self.conn)), (True, 3))
+        self.assertEqual(runner._read_phase(self.conn), "analyze")
+        self.assertTrue(runner._read_arbiter_yield(self.conn))
+        self.assertTrue(runner._pending_work_exists(self.conn))
+        self.assertEqual(runner._read_update_request(self.conn), ("v9.9.9", "requested"))
+
+    def test_null_phase_and_run_limit(self) -> None:
+        self.api.route("GET", "/control", (200, {**self.CONTROL, "phase": None, "runLimit": None,
+                                                 "paused": False, "arbiterYield": False}))
+        self.assertEqual(runner._read_gate_inputs(self.conn), (False, None, "idle", False))
+
+    def test_control_errors_degrade_to_safe_defaults(self) -> None:
+        for status in (500, 401, 404):
+            with self.subTest(status=status):
+                self.api.route("GET", "/control", (status, {"error": "x"}))
+                self.assertEqual(runner._read_gate_inputs(self.conn), (False, None, "idle", False))
+                self.assertIsNone(runner._read_control_row(self.conn))
+                self.assertEqual(runner._read_phase(self.conn), "idle")
+                self.assertFalse(runner._read_arbiter_yield(self.conn))
+                self.assertEqual(runner._read_update_request(self.conn), (None, None))
+                # pending work re-raises, so keep-awake treats it as a failure.
+                with self.assertRaises(runner._ApiError):
+                    runner._pending_work_exists(self.conn)
+
+    def test_best_effort_writes_swallow_errors(self) -> None:
+        self.api.route("POST", "/heartbeat", (503, b"<html>"))
+        self.api.route("PUT", "/gpu-parked", (500, None))
+        self.api.route("PUT", "/update-state", (400, {"error": "bad state"}))
+        runner._runner_heartbeat(self.conn)
+        runner._stamp_gpu_parked(self.conn, False)
+        runner._set_update_state(self.conn, runner.UPDATE_STATE_UPDATING, None)
+        self.assertEqual(len(self.api.requests), 3)
+
+    def test_strict_gate_read_raises_instead_of_degrading(self) -> None:
+        for status, body in ((502, b"<html>"), (401, {"error": "x"}), (200, ["not", "an object"])):
+            with self.subTest(status=status):
+                self.api.route("GET", "/control", (status, body))
+                with self.assertRaises(runner._ApiError) as cm:
+                    runner._read_gate_inputs(self.conn, strict=True)
+                self.assertEqual(runner._classify_failure(cm.exception), runner.TRANSIENT_DB)
+        self.api.route("GET", "/control", (200, self.CONTROL))
+        self.assertEqual(runner._read_gate_inputs(self.conn, strict=True), (True, 3, "analyze", True))
+
+    def test_keep_awake_releases_on_control_failure(self) -> None:
+        self.api.route("GET", "/control", (502, b"<html>"))
+        ka = mock.Mock(enabled=True)
+        runner._evaluate_keep_awake(self.conn, False, False, None, "idle", keep_awake=ka)
+        ka.release.assert_called_once()
+        ka.update.assert_not_called()
+
+
+class ApiClaimTests(_APITestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self._flag = tempfile.TemporaryDirectory()
+        self.addCleanup(self._flag.cleanup)
+        patcher = mock.patch.object(runner, "BUSY_FLAG_PATH", Path(self._flag.name) / "busy")
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_claim_returns_the_job_and_its_bias_terms(self) -> None:
+        job = {"id": "11111111-1111-1111-1111-111111111111", "filePath": "/books/A/b.m4b",
+               "checksum": "abc", "biasTerms": ["  Muad'Dib ", "", "  ", "Arrakis"]}
+        self.api.route("POST", "/claim", (200, {"job": job, "reason": "claimed"}))
+        got = runner._claim_job(self.conn)
+        self.assertEqual(got, {"id": job["id"], "file_path": "/books/A/b.m4b", "checksum": "abc"})
+        req = self.api.last()
+        self.assertEqual((req["method"], req["path"]), ("POST", "/api/v1/asr/claim"))
+        self.assertEqual(req["body"], {"runner": "runner-under-test"})
+        # _fetch_bias_terms reads the claim's terms — no second request — with
+        # today's strip/empty filtering.
+        n = len(self.api.requests)
+        self.assertEqual(runner._fetch_bias_terms(self.conn, "/books/A/b.m4b"),
+                         ["Muad'Dib", "Arrakis"])
+        self.assertEqual(len(self.api.requests), n)
+
+    def test_claim_with_null_or_blank_bias_terms(self) -> None:
+        for terms in (None, [], ["  "]):
+            with self.subTest(terms=terms):
+                job = {"id": "j", "filePath": "/books/A/b.m4b", "checksum": "c", "biasTerms": terms}
+                self.api.route("POST", "/claim", (200, {"job": job, "reason": "claimed"}))
+                runner._claim_job(self.conn)
+                self.assertIsNone(runner._fetch_bias_terms(self.conn, "/books/A/b.m4b"))
+
+    def test_claim_with_job_null(self) -> None:
+        for reason in ("empty", "paused", "run_limit"):
+            with self.subTest(reason=reason):
+                self.api.route("POST", "/claim", (200, {"job": None, "reason": reason}))
+                self.assertIsNone(runner._claim_job(self.conn))
+
+    def test_claim_errors_raise_with_no_ungated_fallback(self) -> None:
+        self.api.route("POST", "/claim", (503, b"<html>"))
+        with self.assertRaises(runner._ApiError):
+            runner._claim_job(self.conn)
+        self.assertEqual([r["path"] for r in self.api.requests], ["/api/v1/asr/claim"])
+
+    def test_malformed_claim_with_an_id_is_released_before_raising(self) -> None:
+        job_id = "44444444-4444-4444-4444-444444444444"
+        self.api.route("POST", "/claim", (200, {"job": {"id": job_id, "filePath": None},
+                                                "reason": "claimed"}))
+        self.api.route("POST", f"/jobs/{job_id}/release", (200, {"released": True}))
+        with self.assertRaises(runner._ApiError) as cm:
+            runner._claim_job(self.conn)
+        self.assertIsNone(runner._classify_failure(cm.exception))
+        self.assertEqual(
+            [(r["method"], r["path"]) for r in self.api.requests],
+            [("POST", "/api/v1/asr/claim"), ("POST", f"/api/v1/asr/jobs/{job_id}/release")],
+        )
+        self.assertEqual(self.api.last()["body"], {"runner": "runner-under-test"})
+
+    def test_malformed_claim_without_an_id_releases_nothing(self) -> None:
+        for job in ({"filePath": "/b/x.m4b"}, ["not", "a", "dict"]):
+            with self.subTest(job=job):
+                self.api.requests.clear()
+                self.api.route("POST", "/claim", (200, {"job": job, "reason": "claimed"}))
+                with self.assertRaises(runner._ApiError):
+                    runner._claim_job(self.conn)
+                self.assertEqual([r["path"] for r in self.api.requests], ["/api/v1/asr/claim"])
+
+    def test_busy_flag_skips_the_request(self) -> None:
+        runner.BUSY_FLAG_PATH.touch()
+        self.assertIsNone(runner._claim_job(self.conn))
+        self.assertEqual(self.api.requests, [])
+
+
+class ApiJobWriteTests(_APITestCase):
+    JOB = "22222222-2222-2222-2222-222222222222"
+
+    def test_job_heartbeat_204_409_500(self) -> None:
+        path = f"/jobs/{self.JOB}/heartbeat"
+        self.api.route("POST", path, (204, None), (409, {"error": "claim lost"}), (500, None))
+        self.assertIs(runner._heartbeat(self.conn, self.JOB), True)
+        self.assertEqual(self.api.last()["body"], {"runner": "runner-under-test"})
+        self.assertIsNone(runner._heartbeat(self.conn, self.JOB))
+        self.assertIs(runner._heartbeat(self.conn, self.JOB), False)
+
+    def test_heartbeat_loop_stops_on_a_lost_claim(self) -> None:
+        self.api.route("POST", f"/jobs/{self.JOB}/heartbeat", (409, {"error": "claim lost"}))
+        ctx = runner._JobContext(self.JOB, "f")
+        stop = threading.Event()
+        with mock.patch.object(runner, "_active_job", ctx):
+            # In a thread with a deadline: a loop that missed the 409 would
+            # otherwise stamp forever and hang the suite instead of failing it.
+            t = threading.Thread(
+                target=runner._heartbeat_loop, args=(stop, self.JOB, 0.001, self.api.conn),
+                daemon=True,
+            )
+            t.start()
+            t.join(timeout=5)
+            stop.set()
+            t.join(timeout=5)
+        self.assertTrue(ctx.claim_lost.is_set(), "a 409 heartbeat flags the claim lost")
+
+    def test_release_body_and_path(self) -> None:
+        self.api.route("POST", f"/jobs/{self.JOB}/release", (200, {"released": True}))
+        runner._release_job(self.conn, self.JOB)
+        req = self.api.last()
+        self.assertEqual(req["path"], f"/api/v1/asr/jobs/{self.JOB}/release")
+        self.assertEqual(req["body"], {"runner": "runner-under-test"})
+
+    def test_release_transient_body_and_path(self) -> None:
+        self.api.route("POST", f"/jobs/{self.JOB}/release-transient", (200, {"status": "pending"}))
+        with self.assertLogs(runner.log, "WARNING") as logs:
+            runner._release_job_transient(self.conn, self.JOB, "x" * 5000)
+        req = self.api.last()
+        self.assertEqual(req["path"], f"/api/v1/asr/jobs/{self.JOB}/release-transient")
+        self.assertEqual(req["body"], {"runner": "runner-under-test",
+                                       "error": "x" * runner.MAX_ERROR_LEN})
+        self.assertIn("now pending", "\n".join(logs.output))
+
+    def test_fail_body_and_path(self) -> None:
+        self.api.route("POST", f"/jobs/{self.JOB}/fail", (200, {"failed": True}))
+        runner._mark_failed(self.conn, self.JOB, "bad audio")
+        req = self.api.last()
+        self.assertEqual(req["path"], f"/api/v1/asr/jobs/{self.JOB}/fail")
+        self.assertEqual(req["body"], {"runner": "runner-under-test", "error": "bad audio"})
+
+    def test_job_write_retries_once_on_a_fresh_conn(self) -> None:
+        self.api.route("POST", f"/jobs/{self.JOB}/fail", (502, b"<html>"), (200, {"failed": True}))
+        with mock.patch.object(runner, "_connect", side_effect=lambda **kw: self.api.conn()) as c:
+            runner._mark_failed(self.conn, self.JOB, "bad audio")
+        c.assert_called_once()
+        self.assertEqual(len(self.api.requests), 2)
+
+
+class ApiMarkDoneTests(_APITestCase):
+    JOB = "33333333-3333-3333-3333-333333333333"
+
+    def result(self, **over: Any) -> dict[str, Any]:
+        res: dict[str, Any] = {
+            "language": "en", "duration_seconds": 12.5, "speaker_count": None,
+            "segments": [{"start": 0.0, "end": 1.5, "text": "héllo", "words": []}],
+            "raw_text": "héllo", "embedded_asin": "B000000001",
+            "transcribe_started_at": datetime(2026, 12, 1, 10, 0, 0, tzinfo=timezone.utc),
+            "transcribe_finished_at": datetime(2026, 12, 1, 10, 5, 0),  # naive → UTC
+            "chunked": False, "n_windows": 1, "char_count": 5, "word_count": 0,
+            "segment_count": 1, "audio_channels": 2, "audio_sample_rate": 44100,
+            "audio_codec": "aac", "audio_format": "mov,mp4", "audio_bytes": 1234,
+            "asr_family": "nemo-parakeet", "asr_runtime": "nemo-cuda",
+            "caps_applied": {"word_timestamps": True}, "caps_requested": {"word_timestamps": True},
+            "caps_skipped_reason": None, "mean_word_confidence": float("nan"),
+        }
+        res.update(over)
+        return res
+
+    def path(self) -> str:
+        return f"/jobs/{self.JOB}/complete"
+
+    def done(self, **over: Any) -> tuple[int, Any]:
+        return 200, {"status": "done", "alreadyDone": False, "metricsWritten": True, **over}
+
+    def test_complete_payload_shape(self) -> None:
+        self.api.route("POST", self.path(), self.done())
+        with mock.patch.object(runner, "_ASR_MODEL_SHA256", "f" * 64), \
+                mock.patch.object(runner, "RUNNER_VERSION", "v1.2.3"):
+            runner._mark_done(self.conn, self.JOB, "/books/A/b.m4b", "ck", self.result())
+        req = self.api.last()
+        self.assertEqual(req["path"], "/api/v1/asr" + self.path())
+        body = req["body"]
+        self.assertEqual(set(body), {
+            "runner", "language", "durationSeconds", "speakerCount", "segments", "rawText",
+            "modelName", "embeddedAsin", "asrModelSha256", "asrRunnerVersion", "asrParams",
+            "metrics",
+        })
+        self.assertEqual(body["runner"], "runner-under-test")
+        self.assertEqual(body["durationSeconds"], 12.5)
+        self.assertIsNone(body["speakerCount"])
+        self.assertEqual(body["segments"], self.result()["segments"])  # a JSON array
+        self.assertEqual(body["rawText"], "héllo")
+        self.assertEqual(body["modelName"], runner.ASR_MODEL_ID)
+        self.assertEqual(body["embeddedAsin"], "B000000001")
+        self.assertEqual(body["asrModelSha256"], "f" * 64)
+        self.assertEqual(body["asrRunnerVersion"], "v1.2.3")
+        self.assertEqual(body["asrParams"], runner._asr_params())
+        m = body["metrics"]
+        self.assertEqual(set(m), {
+            "audioBytes", "audioChannels", "audioSampleRate", "audioCodec", "audioFormat",
+            "transcribeStartedAt", "transcribeFinishedAt", "asrModel", "computeType",
+            "runnerHost", "chunked", "nWindows", "charCount", "wordCount", "segmentCount",
+            "asrFamily", "asrRuntime", "capsApplied", "capsRequested", "capsSkippedReason",
+            "meanWordConfidence",
+        })
+        self.assertEqual(m["transcribeStartedAt"], "2026-12-01T10:00:00+00:00")
+        self.assertEqual(m["transcribeFinishedAt"], "2026-12-01T10:05:00+00:00")
+        for ts in (m["transcribeStartedAt"], m["transcribeFinishedAt"]):
+            self.assertEqual(datetime.fromisoformat(ts).utcoffset().total_seconds(), 0)
+        self.assertIsNone(m["meanWordConfidence"], "NaN metric → null")
+        self.assertEqual(m["audioBytes"], 1234)
+        self.assertEqual(m["capsApplied"], {"word_timestamps": True})
+        self.assertEqual(m["asrModel"], runner.ASR_MODEL_ID)
+        self.assertEqual(m["computeType"], runner.ASR_COMPUTE_TYPE)
+        # No NaN/Infinity tokens anywhere on the wire, and UTF-8 encoded.
+        self.assertNotIn(b"NaN", req["raw"])
+        self.assertIn("héllo".encode(), req["raw"])
+
+    def test_nan_in_segments_is_a_permanent_error(self) -> None:
+        self.api.route("POST", self.path(), self.done())
+        bad = self.result(segments=[{"start": float("nan"), "end": 1.0, "text": "x"}])
+        with self.assertRaises(ValueError) as cm:
+            runner._mark_done(self.conn, self.JOB, "f", "c", bad)
+        self.assertIsNone(runner._classify_failure(cm.exception))
+        self.assertEqual(self.api.requests, [], "nothing sent")
+
+    def test_complete_already_done_is_success(self) -> None:
+        self.api.route("POST", self.path(), self.done(alreadyDone=True))
+        with self.assertLogs(runner.log, "INFO") as logs:
+            runner._mark_done(self.conn, self.JOB, "f", "c", self.result())
+        self.assertIn("already done", "\n".join(logs.output))
+
+    def test_complete_409_is_claim_lost(self) -> None:
+        self.api.route("POST", self.path(), (409, {"error": "claim lost"}))
+        with self.assertRaises(runner._ClaimLost):
+            runner._mark_done(self.conn, self.JOB, "f", "c", self.result())
+
+    def test_complete_503_then_200_is_retried_and_succeeds(self) -> None:
+        self.api.route("POST", self.path(), (503, b"<html>Service Unavailable</html>"),
+                       self.done())
+        self.api.route("GET", f"/jobs/{self.JOB}", (200, {"id": self.JOB, "status": "claimed"}))
+        ref = runner._ConnRef(self.conn)
+        with mock.patch.object(runner, "_backoff_delay", return_value=0.0), \
+                mock.patch.object(runner, "_connect", side_effect=lambda **kw: self.api.conn()):
+            runner._mark_done_with_retry(ref, self.JOB, "f", "c", self.result())
+        self.assertEqual(
+            [(r["method"], r["path"].rsplit("/", 1)[-1]) for r in self.api.requests],
+            [("POST", "complete"), ("GET", self.JOB), ("POST", "complete")],
+        )
+        self.assertIsInstance(ref.conn, runner._ApiConn)
+        self.assertIsNot(ref.conn, self.conn, "a fresh handle after the transient error")
+
+    def test_complete_retry_stops_when_the_first_write_landed(self) -> None:
+        self.api.route("POST", self.path(), (504, b"<html>"))
+        self.api.route("GET", f"/jobs/{self.JOB}", (200, {"id": self.JOB, "status": "done"}))
+        ref = runner._ConnRef(self.conn)
+        with mock.patch.object(runner, "_backoff_delay", return_value=0.0), \
+                mock.patch.object(runner, "_connect", side_effect=lambda **kw: self.api.conn()):
+            runner._mark_done_with_retry(ref, self.JOB, "f", "c", self.result())
+        self.assertEqual([r["method"] for r in self.api.requests], ["POST", "GET"])
+
+    def test_complete_400_is_permanent_and_not_retried(self) -> None:
+        self.api.route("POST", self.path(), (400, {"error": "segments must be an array"}))
+        ref = runner._ConnRef(self.conn)
+        with self.assertRaises(runner._ApiError) as cm:
+            runner._mark_done_with_retry(ref, self.JOB, "f", "c", self.result())
+        self.assertIsNone(runner._classify_failure(cm.exception))
+        self.assertEqual(len(self.api.requests), 1)
+
+    def test_write_run_metrics_is_a_no_op(self) -> None:
+        # Not a swallowed failure (the SQL path would hit cursor() and warn).
+        with self.assertNoLogs(runner.log, "WARNING"):
+            runner._write_run_metrics(self.conn, self.JOB, self.result())
+        self.assertEqual(self.api.requests, [])
+
+    def test_unserializable_metrics_are_dropped_not_the_transcript(self) -> None:
+        self.api.route("POST", self.path(), self.done())
+        runner._mark_done(self.conn, self.JOB, "f", "c", self.result(caps_applied={"x": object()}))
+        self.assertIsNone(self.api.last()["body"]["metrics"])
+
+
+class _ParkedLoopProvider(_RecordingProvider):
+    """A provider main() can drive (load/capabilities) that records park and
+    unpark calls; it starts parked, as during an arbiter yield."""
+
+    def load(self) -> None:
+        pass
+
+    def capabilities(self) -> set[str]:
+        return set()
+
+
+class ApiMainLoopTests(unittest.TestCase):
+    """main() in HTTP API mode against the fake server, for the behaviours that
+    only show at the loop level (an outage must not unpark the GPU; an auth
+    failure on complete must not throw a finished job away)."""
+
+    JOB = "55555555-5555-5555-5555-555555555555"
+
+    def setUp(self) -> None:
+        runner._shutdown.clear()
+        self.addCleanup(runner._shutdown.clear)
+        self.api = _FakeAPI()
+        self.addCleanup(self.api.close)
+        self.keep_awake = mock.Mock(unsupported=False)
+        self.waits = 0
+        flag = tempfile.TemporaryDirectory()
+        self.addCleanup(flag.cleanup)
+
+        def wait_then_stop(_delay: float = 0) -> bool:
+            self.waits += 1
+            runner._shutdown.set()
+            return True
+
+        for p in (
+            mock.patch.object(runner, "API_MODE", True),
+            mock.patch.object(runner, "EARMARK_API_URL", self.api.url.rstrip("/")),
+            mock.patch.object(runner, "EARMARK_RUNNER_TOKEN", _TOKEN),
+            mock.patch.object(runner, "_connect", side_effect=lambda **kw: self.api.conn()),
+            mock.patch.object(runner, "_maybe_self_update", return_value=False),
+            mock.patch.object(runner, "_init_checkpoint_dir"),
+            mock.patch.object(runner, "_keep_awake", self.keep_awake),
+            mock.patch.object(runner, "POLL_INTERVAL", 0),
+            mock.patch.object(runner._shutdown, "wait", side_effect=wait_then_stop),
+            mock.patch.object(runner, "_backoff_delay", return_value=0.0),
+            mock.patch.object(runner, "_retry_wait"),
+            mock.patch.object(runner, "BUSY_FLAG_PATH", Path(flag.name) / "busy"),
+        ):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def _paths(self, method: str | None = None) -> list[str]:
+        return [r["path"] for r in self.api.requests if method in (None, r["method"])]
+
+    def test_control_outage_neither_unparks_nor_claims(self) -> None:
+        # The model is parked (arbiter yield); then the control plane goes down.
+        # A degraded read would say "not paused, idle, no yield" and unpark.
+        self.api.route("GET", "/control", (502, b"<html>Bad Gateway</html>"))
+        self.api.route("POST", "/heartbeat", (204, None))
+        provider = _ParkedLoopProvider()
+        with mock.patch.object(runner, "_make_provider", return_value=provider), \
+                mock.patch.object(runner, "_claim_job", wraps=runner._claim_job) as claim, \
+                self.assertLogs(runner.log, "ERROR") as logs:
+            runner.main()
+        self.assertEqual(provider.unparked, 0, "an outage must never unpark the GPU")
+        self.assertEqual(provider.parked, 0, "nor change the park state at all")
+        claim.assert_not_called()
+        self.assertNotIn("/api/v1/asr/claim", self._paths())
+        self.assertNotIn("/api/v1/asr/gpu-parked", self._paths(), "no gpu-parked stamp")
+        self.keep_awake.release.assert_called()
+        self.assertEqual(self.waits, 1, "waited one poll, like a DB connect failure")
+        self.assertIn("API error during claim", "\n".join(logs.output))
+
+    def test_control_ok_still_gates_normally(self) -> None:
+        # Control: the same loop with a healthy /control and arbiter yield parks.
+        self.api.route("GET", "/control", (200, {"paused": False, "runLimit": None,
+                                                  "phase": "idle", "arbiterYield": True}))
+        self.api.route("PUT", "/gpu-parked", (204, None))
+        provider = _ParkedLoopProvider()
+        with mock.patch.object(runner, "_make_provider", return_value=provider), \
+                mock.patch.object(runner, "_evaluate_keep_awake"):
+            runner.main()
+        self.assertEqual((provider.parked, provider.unparked), (1, 0))
+        self.assertNotIn("/api/v1/asr/claim", self._paths())
+
+    def test_401_on_complete_keeps_the_checkpoint_and_releases_transiently(self) -> None:
+        job = {"id": self.JOB, "filePath": "A/B/01.mp3", "checksum": "abc", "biasTerms": None}
+        self.api.route("GET", "/control", (200, {"paused": False, "runLimit": None,
+                                                  "phase": "idle", "arbiterYield": False}))
+        self.api.route("PUT", "/gpu-parked", (204, None))
+        self.api.route("POST", "/claim", (200, {"job": job, "reason": "claimed"}),
+                       (200, {"job": None, "reason": "empty"}))
+        self.api.route("POST", f"/jobs/{self.JOB}/heartbeat", (204, None))
+        self.api.route("POST", f"/jobs/{self.JOB}/complete", (401, {"error": "unauthorized"}))
+        self.api.route("GET", f"/jobs/{self.JOB}", (200, {"id": self.JOB, "status": "claimed"}))
+        self.api.route("POST", f"/jobs/{self.JOB}/release-transient", (200, {"status": "pending"}))
+        result = ApiMarkDoneTests.result(self)  # type: ignore[arg-type]
+        runner._api_hint_logged.clear()
+        with mock.patch.object(runner, "_make_provider", return_value=_ParkedLoopProvider()), \
+                mock.patch.object(runner, "_require_audio", return_value=Path("/books/x.mp3")), \
+                mock.patch.object(runner, "_transcribe_interruptibly", return_value=result), \
+                mock.patch.object(runner, "_evaluate_keep_awake"), \
+                mock.patch.object(runner, "_delete_checkpoint") as delete, \
+                self.assertLogs(runner.log, "WARNING"):
+            runner.main()
+        posts = self._paths("POST")
+        self.assertEqual(posts.count(f"/api/v1/asr/jobs/{self.JOB}/complete"),
+                         runner.RETRY_DB_ATTEMPTS + 1, "retried within RETRY_DB_ATTEMPTS")
+        self.assertIn(f"/api/v1/asr/jobs/{self.JOB}/release-transient", posts)
+        self.assertNotIn(f"/api/v1/asr/jobs/{self.JOB}/fail", posts, "never marked failed")
+        delete.assert_not_called()  # the finished transcript's checkpoint is kept
+
+
+class AsrWireContractGuardTests(_APITestCase):
+    """Every JSON key the Python client sends to, or reads from, /api/v1/asr/*
+    must be a json tag in the Go server's internal/mcp/asrapi.go — so a
+    server-side rename breaks this test instead of silently dropping a field."""
+
+    _ASRAPI_GO = _RUNNER_PATH.parent.parent / "internal" / "mcp" / "asrapi.go"
+    JOB = "66666666-6666-6666-6666-666666666666"
+
+    def setUp(self) -> None:
+        if not self._ASRAPI_GO.is_file():
+            self.skipTest(f"{self._ASRAPI_GO} not present (runner checked out alone)")
+        import re
+
+        text = self._ASRAPI_GO.read_text(encoding="utf-8")
+        self.server_keys = {
+            m.split(",")[0] for m in re.findall(r'json:"([^"]*)"', text)
+        } - {"", "-"}
+        super().setUp()
+
+    def test_client_keys_are_server_json_tags(self) -> None:
+        read: set[str] = set()
+
+        class _Recording(dict):  # type: ignore[type-arg]
+            def get(self, key: Any, default: Any = None) -> Any:
+                read.add(key)
+                return super().get(key, default)
+
+            def __getitem__(self, key: Any) -> Any:
+                read.add(key)
+                return super().__getitem__(key)
+
+        def wrap(doc: Any) -> Any:
+            if isinstance(doc, dict):
+                return _Recording({k: wrap(v) if k == "job" else v for k, v in doc.items()})
+            return doc
+
+        real_decode = runner._ApiConn._decode
+        control = {"paused": False, "runLimit": None, "phase": "idle", "arbiterYield": False,
+                   "pendingWork": True, "desiredRunnerVersion": None, "runnerUpdateState": None}
+        job = {"id": self.JOB, "filePath": "/b/x.m4b", "checksum": "c", "biasTerms": ["x"]}
+        for method, path, reply in (
+            ("GET", "/info", {"apiVersion": 1, "serverVersion": "v", "schemaVersion": 1,
+                              "features": []}),
+            ("GET", "/control", control),
+            ("POST", "/heartbeat", None),
+            ("PUT", "/gpu-parked", None),
+            ("PUT", "/update-state", None),
+            ("POST", "/claim", {"job": job, "reason": "claimed"}),
+            ("POST", f"/jobs/{self.JOB}/heartbeat", None),
+            ("POST", f"/jobs/{self.JOB}/complete",
+             {"status": "done", "alreadyDone": False, "metricsWritten": True}),
+            ("POST", f"/jobs/{self.JOB}/release", {"released": True}),
+            ("POST", f"/jobs/{self.JOB}/release-transient", {"status": "pending"}),
+            ("POST", f"/jobs/{self.JOB}/fail", {"failed": True}),
+            ("GET", f"/jobs/{self.JOB}", {"id": self.JOB, "status": "claimed"}),
+        ):
+            self.api.route(method, path, (200, reply) if reply is not None else (204, None))
+
+        flag = tempfile.TemporaryDirectory()
+        self.addCleanup(flag.cleanup)
+        with mock.patch.object(runner._ApiConn, "_decode",
+                               lambda s, *a: wrap(real_decode(s, *a))), \
+                mock.patch.object(runner, "BUSY_FLAG_PATH", Path(flag.name) / "busy"), \
+                self.assertLogs(runner.log, "DEBUG"):
+            runner._api_info(self.conn)
+            runner._read_gate_inputs(self.conn)
+            runner._read_gate_inputs(self.conn, strict=True)
+            runner._read_update_request(self.conn)
+            runner._pending_work_exists(self.conn)
+            runner._runner_heartbeat(self.conn)
+            runner._stamp_gpu_parked(self.conn, True)
+            runner._set_update_state(self.conn, runner.UPDATE_STATE_FAILED, "e")
+            runner._claim_job(self.conn)
+            runner._heartbeat(self.conn, self.JOB)
+            runner._mark_done(self.conn, self.JOB, "f", "c",
+                              ApiMarkDoneTests.result(self))  # type: ignore[arg-type]
+            runner._release_job(self.conn, self.JOB)
+            runner._release_job_transient(self.conn, self.JOB, "e")
+            runner._mark_failed(self.conn, self.JOB, "e")
+            runner._job_status(self.conn, self.JOB)
+
+        sent: set[str] = set()
+        for req in self.api.requests:
+            body = req["body"]
+            if isinstance(body, dict):
+                sent |= set(body)
+                if isinstance(body.get("metrics"), dict):
+                    sent |= set(body["metrics"])
+        self.assertGreater(len(sent), 30, "the complete body + metrics were exercised")
+        self.assertTrue({"paused", "runLimit", "job", "filePath", "alreadyDone"} <= read)
+        self.assertEqual(sent - self.server_keys, set(), "sent keys the server does not declare")
+        self.assertEqual(read - self.server_keys, set(), "read keys the server does not declare")

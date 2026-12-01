@@ -132,11 +132,18 @@ func TestAuditDocsMatchRegistry(t *testing.T) {
 		}
 		doc := string(raw)
 		start := strings.Index(doc, "#### 2.12.2")
-		end := strings.Index(doc, "### 2.13")
-		if start < 0 || end < start {
+		if start < 0 {
 			t.Fatal("CONTRACT.md has no §2.12.2 section")
 		}
-		section := doc[start:end]
+		// The section runs to the next heading of its level or above (§2.12.3).
+		body := doc[start+len("#### 2.12.2"):]
+		end := len(body)
+		for _, h := range []string{"\n#### ", "\n### ", "\n## "} {
+			if i := strings.Index(body, h); i >= 0 && i < end {
+				end = i
+			}
+		}
+		section := doc[start : start+len("#### 2.12.2")+end]
 
 		if want := fmt.Sprintf("cut to its first %d characters", auditClip); !strings.Contains(strings.Join(strings.Fields(section), " "), want) {
 			t.Errorf("§2.12.2 does not say text is cut to its first %d characters", auditClip)

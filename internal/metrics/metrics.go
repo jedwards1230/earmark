@@ -18,6 +18,7 @@ package metrics
 import (
 	"context"
 	"net/http"
+	"strconv"
 	"sync"
 	"time"
 
@@ -53,6 +54,7 @@ type Registry struct {
 	jobsFailedTotal    prometheus.Counter
 	jobsCompletedTotal prometheus.Counter
 	stageDuration      *prometheus.HistogramVec
+	asrAPIRequests     *prometheus.CounterVec
 }
 
 // New builds the earmark metric registry backed by src for the scrape-time
@@ -79,9 +81,13 @@ func New(src StatsSource, scrapeTimeout time.Duration) *Registry {
 			// Buckets span sub-second embeds to multi-hour transcribes.
 			Buckets: []float64{0.5, 1, 2, 5, 10, 30, 60, 120, 300, 600, 1800, 3600, 7200},
 		}, []string{"stage"}),
+		asrAPIRequests: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "earmark_asr_api_requests_total",
+			Help: "ASR runner API requests (/api/v1/asr/*) by route pattern and HTTP status code, auth failures included.",
+		}, []string{"route", "code"}),
 	}
 
-	reg.MustRegister(r.jobsFailedTotal, r.jobsCompletedTotal, r.stageDuration)
+	reg.MustRegister(r.jobsFailedTotal, r.jobsCompletedTotal, r.stageDuration, r.asrAPIRequests)
 	reg.MustRegister(newStatsCollector(src, scrapeTimeout))
 	// Standard Go runtime + process collectors for baseline observability.
 	reg.MustRegister(collectors.NewGoCollector())
@@ -144,4 +150,14 @@ func (r *Registry) RecordJobFailed() {
 		return
 	}
 	r.jobsFailedTotal.Inc()
+}
+
+// RecordASRAPIRequest counts one ASR runner API request. route is the
+// registered pattern (e.g. "/api/v1/asr/jobs/{id}/complete"), never the raw
+// path, so the label set stays bounded. Safe on a nil Registry.
+func (r *Registry) RecordASRAPIRequest(route string, code int) {
+	if r == nil {
+		return
+	}
+	r.asrAPIRequests.WithLabelValues(route, strconv.Itoa(code)).Inc()
 }

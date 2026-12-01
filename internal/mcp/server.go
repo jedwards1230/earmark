@@ -44,6 +44,11 @@ type MCPServer struct {
 	// Empty → those endpoints fail closed (503); see requireToken in api.go.
 	controlToken string
 
+	// runnerToken is the bearer token required on every ASR runner API route
+	// (/api/v1/asr/*, asrapi.go) — a separate secret from controlToken. Empty →
+	// those routes fail closed (503).
+	runnerToken string
+
 	// asrServers is the static ASR_SERVERS registry (may be empty) the Servers
 	// page merges with observed runner activity. Read-only; not used for routing.
 	asrServers []config.ASRServer
@@ -391,6 +396,7 @@ func NewMCPServer(database DBInterface, cfg *config.Config) *MCPServer {
 		embedURL:         cfg.EmbeddingsBaseURL,
 		meta:             meta,
 		controlToken:     cfg.ControlAPIToken,
+		runnerToken:      cfg.RunnerAPIToken,
 		asrServers:       cfg.ASRServers,
 		cfg:              cfg,
 		evalInPipeline:   cfg.EvalInPipeline,
@@ -401,6 +407,9 @@ func NewMCPServer(database DBInterface, cfg *config.Config) *MCPServer {
 		// prober so a slow upstream can't stall the Models page.
 		endpointProber: newHTTPEndpointProber(2*time.Second, 5*time.Second),
 		gatewayProber:  newHTTPGatewayProber(2*time.Second, gatewayProbeTTL),
+	}
+	if s.runnerToken != "" && s.runnerToken == s.controlToken {
+		logger.Warn("RUNNER_API_TOKEN equals CONTROL_API_TOKEN: the runner and control APIs are not separated; set distinct tokens")
 	}
 	s.models = newModelsCaches(database, logger.Warn)
 	s.initEval(cfg)
@@ -507,6 +516,7 @@ func getOnly(h http.HandlerFunc) http.HandlerFunc {
 //	DELETE /api/v1/pipeline/run      — clear a bounded run (JSON, bearer token)
 //	POST /api/v1/runner/update       — request a runner self-update (JSON, bearer token)
 //	GET  /api/v1/openapi.yaml        — this API's OpenAPI 3.1 contract (YAML, no auth)
+//	*    /api/v1/asr/*               — ASR runner API (JSON, RUNNER_API_TOKEN; asrapi.go)
 //	GET  /health               — liveness probe (always 200 "ok")
 //	GET  /readyz               — readiness probe (200 if DB ping OK, 503 otherwise)
 //	POST /mcp                  — MCP streamable-HTTP handler (stateless; GET/DELETE answer 405)

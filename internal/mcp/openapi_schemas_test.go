@@ -151,7 +151,7 @@ var requestOnlyAnnotationKeys = []string{"required"}
 func requestSchemaNames() map[string]bool {
 	m := map[string]bool{}
 	for _, st := range schemaTypes() {
-		if st.Role == roleRequest {
+		if st.Role.isRequest() {
 			m[st.Name] = true
 		}
 	}

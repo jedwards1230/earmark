@@ -1,0 +1,98 @@
+package mcp
+
+// Postgres proof of the ASR runner API's status mapping (CONTRACT §2.12.3):
+// a request Postgres rejects for its own data is a 422 (permanent — the runner
+// must not retry it) that writes nothing, and a complete for a job another
+// runner finished is a 409. Skipped unless EARMARK_TEST_DATABASE_URL.
+
+import (
+	"context"
+	"net/http"
+	"testing"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+// seedASRJob inserts a job with the given status and claimant.
+func seedASRJob(t *testing.T, conn *pgx.Conn, sum, status string, claimedBy *string) string {
+	t.Helper()
+	var id string
+	require.NoError(t, conn.QueryRow(context.Background(), `
+		INSERT INTO transcription_jobs (file_path, checksum, status, attempts, claimed_by, claimed_at)
+		VALUES ('/books/A/' || $1 || '/01.m4b', $1, $2, 1, $3::text,
+		        CASE WHEN $3::text IS NULL THEN NULL ELSE now() END)
+		RETURNING id::text`, sum, status, claimedBy).Scan(&id))
+	return id
+}
+
+func countASR(t *testing.T, conn *pgx.Conn, sql string, args ...any) int {
+	t.Helper()
+	var n int
+	require.NoError(t, conn.QueryRow(context.Background(), sql, args...).Scan(&n))
+	return n
+}
+
+func TestIntegrationASRDataErrors(t *testing.T) {
+	d, conn := modelsIntegrationDB(t)
+	_, h := asrServer(d)
+	r1 := "r1"
+	id := seedASRJob(t, conn, "it-nul", "claimed", &r1)
+	complete := "/api/v1/asr/jobs/" + id + "/complete"
+
+	// A NUL byte in rawText (22021) and a \u0000 escape in segments (22P05):
+	// 422, nothing written, the claim intact.
+	for name, body := range map[string]string{
+		"NUL in rawText": `{"runner":"r1","language":"en","modelName":"m","durationSeconds":1,
+			"segments":[],"rawText":"hel\u0000lo","metrics":{"runnerHost":"desktop-2"}}`,
+		`\u0000 in segments`: `{"runner":"r1","language":"en","modelName":"m","durationSeconds":1,
+			"segments":[{"text":"a\u0000b"}],"rawText":"ab"}`,
+	} {
+		w := asrDo(t, h, http.MethodPost, complete, testRunnerToken, body)
+		require.Equal(t, http.StatusUnprocessableEntity, w.Code, "%s: %s", name, w.Body)
+		assert.Zero(t, countASR(t, conn, `SELECT count(*) FROM transcripts WHERE job_id = $1`, id), name)
+		assert.Zero(t, countASR(t, conn, `SELECT count(*) FROM run_metrics WHERE job_id = $1`, id), name)
+		assert.Equal(t, 1, countASR(t, conn,
+			`SELECT count(*) FROM transcription_jobs WHERE id = $1 AND status = 'claimed' AND claimed_by = 'r1'`, id), name)
+	}
+
+	// A NUL in the runner identity on claim: 422, the claim rolled back.
+	pending := seedASRJob(t, conn, "it-claim", "pending", nil)
+	w := asrDo(t, h, http.MethodPost, "/api/v1/asr/claim", testRunnerToken, `{"runner":"r\u00001"}`)
+	require.Equal(t, http.StatusUnprocessableEntity, w.Code, w.Body.String())
+	assert.Equal(t, 1, countASR(t, conn,
+		`SELECT count(*) FROM transcription_jobs WHERE id = $1 AND status = 'pending' AND attempts = 1`, pending))
+
+	// The corrected complete still lands.
+	w = asrDo(t, h, http.MethodPost, complete, testRunnerToken,
+		`{"runner":"r1","language":"en","modelName":"m","durationSeconds":1,"segments":[],"rawText":"hello"}`)
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	assert.Equal(t, 1, countASR(t, conn, `SELECT count(*) FROM transcripts WHERE job_id = $1`, id))
+}
+
+func TestIntegrationASRCompleteDoneByAnother(t *testing.T) {
+	d, conn := modelsIntegrationDB(t)
+	_, h := asrServer(d)
+	r1 := "r1"
+	id := seedASRJob(t, conn, "it-other", "claimed", &r1)
+	complete := "/api/v1/asr/jobs/" + id + "/complete"
+	body := func(runner, host string) string {
+		return `{"runner":"` + runner + `","language":"en","modelName":"m","durationSeconds":1,
+			"segments":[],"rawText":"x","metrics":{"runnerHost":"` + host + `"}}`
+	}
+
+	w := asrDo(t, h, http.MethodPost, complete, testRunnerToken, body("r1", "desktop-2"))
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+
+	// Another runner's complete for the finished job: 409, metrics untouched.
+	w = asrDo(t, h, http.MethodPost, complete, testRunnerToken, body("r2", "intruder"))
+	require.Equal(t, http.StatusConflict, w.Code, w.Body.String())
+	assert.Equal(t, 1, countASR(t, conn,
+		`SELECT count(*) FROM run_metrics WHERE job_id = $1 AND runner_host = 'desktop-2'`, id))
+
+	// The finishing runner's replay: 200 alreadyDone.
+	w = asrDo(t, h, http.MethodPost, complete, testRunnerToken, body("r1", "desktop-2"))
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	assert.True(t, decodeBody[asrCompleteResponse](t, w).AlreadyDone)
+}

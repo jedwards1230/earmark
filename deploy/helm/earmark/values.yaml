@@ -459,6 +459,19 @@ secrets:
     key: API_TOKEN
     itemPath: ""
 
+  # Bearer token for the ASR runner API (/api/v1/asr/*): the runner's claim /
+  # heartbeat / done / fail / release protocol and gpu-arbiter's resume over
+  # HTTP (CONTRACT §2.12). A SEPARATE secret from controlApiToken — neither
+  # opens the other's routes. When itemPath is set, the 1Password item is synced
+  # to a Secret and wired to the MCP pod's RUNNER_API_TOKEN env. Leave itemPath
+  # empty to omit it — every runner route then fails closed (503) and the runner
+  # stays on its direct DATABASE_URL. `key` is the field label in the 1Password
+  # item that holds the token.
+  runnerApiToken:
+    name: earmark-runner-api
+    key: API_TOKEN
+    itemPath: ""
+
   # Audiobookshelf API bearer token — synced to a Secret consumed by the ingest
   # pod's ABS_TOKEN env (used when config.metadataProvider includes "abs").
   # Leave itemPath empty to omit it — the metadata factory then falls back to the

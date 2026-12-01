@@ -442,6 +442,15 @@
             "itemPath": { "type": "string" }
           }
         },
+        "runnerApiToken": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "name":     { "type": "string", "minLength": 1 },
+            "key":      { "type": "string", "minLength": 1 },
+            "itemPath": { "type": "string" }
+          }
+        },
         "absToken": {
           "type": "object",
           "required": [],
