@@ -352,7 +352,7 @@ func sampleResult(runner string) TranscriptResult {
 			AudioBytes: ptr(int64(1234)), AudioChannels: ptr(int64(2)), AudioCodec: ptr("aac"),
 			TranscribeStartedAt:  ptr("2026-11-30T10:00:00Z"),
 			TranscribeFinishedAt: ptr("2026-11-30T10:05:00+01:00"),
-			ASRModel:             ptr("nvidia/parakeet-tdt-0.6b-v3"), RunnerHost: ptr("desktop-2"),
+			ASRModel:             ptr("nvidia/parakeet-tdt-0.6b-v3"), RunnerHost: ptr("gpu-1"),
 			Chunked: ptr(true), WordCount: ptr(int64(1)),
 			CapsApplied: []byte(`{"word_timestamps":true}`), MeanWordConfidence: ptr(0.9),
 		},
@@ -404,7 +404,7 @@ func TestIntegrationRunnerComplete(t *testing.T) {
 		  FROM run_metrics WHERE job_id = $1`, id).Scan(&bytes, &host, &caps, &started, &finished); err != nil {
 		t.Fatalf("run_metrics row: %v", err)
 	}
-	if bytes != 1234 || host != "desktop-2" || caps != `{"word_timestamps": true}` ||
+	if bytes != 1234 || host != "gpu-1" || caps != `{"word_timestamps": true}` ||
 		!started.Equal(time.Date(2026, 11, 30, 10, 0, 0, 0, time.UTC)) ||
 		!finished.Equal(time.Date(2026, 11, 30, 9, 5, 0, 0, time.UTC)) {
 		t.Fatalf("run_metrics: %d %s %s %v %v", bytes, host, caps, started, finished)
@@ -413,7 +413,7 @@ func TestIntegrationRunnerComplete(t *testing.T) {
 	// Replay after done: success, nothing re-written, metrics upserted again.
 	again := sampleResult("r1")
 	again.RawText = "different"
-	again.Metrics.RunnerHost = ptr("desktop-2b")
+	again.Metrics.RunnerHost = ptr("gpu-1b")
 	res, err = d.CompleteJob(ctx, id, again)
 	if err != nil || !res.AlreadyDone || !res.MetricsWritten {
 		t.Fatalf("replay: %+v, %v", res, err)
@@ -421,7 +421,7 @@ func TestIntegrationRunnerComplete(t *testing.T) {
 	if n := countRowsPool(t, d, `SELECT count(*) FROM transcripts WHERE job_id = $1 AND raw_text = 'hello'`, id); n != 1 {
 		t.Fatal("a replay rewrote the transcript")
 	}
-	if n := countRowsPool(t, d, `SELECT count(*) FROM run_metrics WHERE job_id = $1 AND runner_host = 'desktop-2b'`, id); n != 1 {
+	if n := countRowsPool(t, d, `SELECT count(*) FROM run_metrics WHERE job_id = $1 AND runner_host = 'gpu-1b'`, id); n != 1 {
 		t.Fatal("a replay did not upsert the metrics")
 	}
 }
@@ -470,7 +470,7 @@ func TestIntegrationRunnerCompleteDoneByAnother(t *testing.T) {
 	if _, err := d.CompleteJob(ctx, id, other); !errors.Is(err, ErrClaimLost) {
 		t.Fatalf("another runner's replay: err = %v, want ErrClaimLost", err)
 	}
-	if n := countRowsPool(t, d, `SELECT count(*) FROM run_metrics WHERE job_id = $1 AND runner_host = 'desktop-2'`, id); n != 1 {
+	if n := countRowsPool(t, d, `SELECT count(*) FROM run_metrics WHERE job_id = $1 AND runner_host = 'gpu-1'`, id); n != 1 {
 		t.Fatal("another runner's replay overwrote the metrics")
 	}
 
@@ -529,7 +529,7 @@ func TestIntegrationRunnerCompleteNUL(t *testing.T) {
 	r.Segments = []byte(`[{"id":0,"start":0.10,"end":1.5,"text":"hello world",` +
 		`"words":[{"word":"hel\u0000lo","start":0.10,"end":0.5},{"wo\u0000rd":"world","start":0.6,"end":1.5}]}]`)
 	r.ASRParams = []byte(`{"beam":4,"note":"\u0000"}`)
-	r.Metrics.RunnerHost = ptr("desk\x00top-2")
+	r.Metrics.RunnerHost = ptr("gpu\x00-1")
 	r.Metrics.CapsApplied = []byte(`{"word_timestamps\u0000":true}`)
 
 	res, err := d.CompleteJob(ctx, id, r)
@@ -552,7 +552,7 @@ func TestIntegrationRunnerCompleteNUL(t *testing.T) {
 	for name, tc := range map[string]struct{ got, want string }{
 		"raw_text": {raw, "hello world"}, "language": {lang, "en"}, "segment word": {word0, "hello"},
 		"segment key": {word1Key, "word"}, "number text": {start, "0.10"},
-		"asr_params": {params, `{"beam": 4, "note": ""}`}, "runner_host": {host, "desktop-2"},
+		"asr_params": {params, `{"beam": 4, "note": ""}`}, "runner_host": {host, "gpu-1"},
 		"caps_applied": {caps, `{"word_timestamps": true}`},
 	} {
 		if tc.got != tc.want {

@@ -576,13 +576,13 @@ func TestASRClaimMapping(t *testing.T) {
 	f.claim = db.ClaimResult{Reason: db.ClaimClaimed, Job: &db.ClaimedJob{
 		ID: testJobID, FilePath: "/books/a/b/01.m4b", Checksum: "abc", BiasTerms: []string{"Muad'Dib"},
 	}}
-	w := asrDo(t, h, "POST", "/api/v1/asr/claim", testRunnerToken, `{"runner":"desktop-2"}`)
+	w := asrDo(t, h, "POST", "/api/v1/asr/claim", testRunnerToken, `{"runner":"gpu-1"}`)
 	got := decodeBody[asrClaimResponse](t, w)
 	if w.Code != 200 || got.Reason != "claimed" || got.Job == nil || got.Job.ID != testJobID ||
 		got.Job.FilePath != "/books/a/b/01.m4b" || len(got.Job.BiasTerms) != 1 {
 		t.Fatalf("%d %s", w.Code, w.Body)
 	}
-	if f.args[0].([]any)[0] != "desktop-2" {
+	if f.args[0].([]any)[0] != "gpu-1" {
 		t.Errorf("runner passed = %v", f.args[0])
 	}
 

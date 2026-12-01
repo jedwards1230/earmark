@@ -83,8 +83,8 @@ that described it.
   original span and the normalized correction, joined by U+001F so the parts
   cannot run into each other. Normalizing collapses every whitespace run
   (tabs, newlines, NBSP and the other Unicode spaces included) to one space,
-  trims, and lower-cases under the ICU root collation — the live cluster is
-  `LC_CTYPE=C`, where plain `lower()` would leave `ÉMILE` unequal to `émile`.
+  trims, and lower-cases under the ICU root collation — under `LC_CTYPE=C`,
+  plain `lower()` would leave `ÉMILE` unequal to `émile`.
   Accents are not folded: `é` and `e` are different corrections. Code reads
   the column rather than recomputing the key. It deliberately excludes the
   recipe: two recipes proposing the same fix to the same chunk text share a

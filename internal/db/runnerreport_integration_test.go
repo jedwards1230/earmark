@@ -24,7 +24,7 @@ func TestIntegrationRunnerReportUpsertAndRead(t *testing.T) {
 	v1, host, pid := "v1", "gpu-host", int64(4242)
 	started := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
 	first := RunnerReportWrite{
-		Runner: "desktop-2", Version: &v1, Host: &host, PID: &pid, StartedAt: &started,
+		Runner: "gpu-1", Version: &v1, Host: &host, PID: &pid, StartedAt: &started,
 		GPU:       []byte(`{"name":"RTX 5090","vramUsedMb":5120,"vramTotalMb":32607,"utilPercent":null}`),
 		LastError: []byte(`{"message":"boom","at":"t","kind":"job_failed"}`),
 		LogTail:   []byte(`[{"at":"a","level":"WARNING","logger":"asr-runner","message":"w1"},{"at":"b","level":"ERROR","logger":"asr-runner","message":"e1"}]`),
@@ -32,11 +32,11 @@ func TestIntegrationRunnerReportUpsertAndRead(t *testing.T) {
 	if err := d.UpsertRunnerReport(ctx, first); err != nil {
 		t.Fatal(err)
 	}
-	r, err := d.RunnerReport(ctx, "desktop-2")
+	r, err := d.RunnerReport(ctx, "gpu-1")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if r.Runner != "desktop-2" || *r.Version != "v1" || *r.Host != "gpu-host" || *r.PID != 4242 ||
+	if r.Runner != "gpu-1" || *r.Version != "v1" || *r.Host != "gpu-host" || *r.PID != 4242 ||
 		!r.StartedAt.Equal(started) || r.LogTailCount != 2 || r.AgeSeconds < 0 || r.AgeSeconds > 60 {
 		t.Errorf("read back %+v", r)
 	}
@@ -51,7 +51,7 @@ func TestIntegrationRunnerReportUpsertAndRead(t *testing.T) {
 
 	// A second report replaces the row: NULLs clear, a nil log tail is [].
 	v2 := "v2"
-	if err := d.UpsertRunnerReport(ctx, RunnerReportWrite{Runner: "desktop-2", Version: &v2}); err != nil {
+	if err := d.UpsertRunnerReport(ctx, RunnerReportWrite{Runner: "gpu-1", Version: &v2}); err != nil {
 		t.Fatal(err)
 	}
 	r2, err := d.RunnerReport(ctx, "")
@@ -71,7 +71,7 @@ func TestIntegrationRunnerReportUpsertAndRead(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(list) != 2 || list[0].Runner != "other" || list[1].Runner != "desktop-2" || list[0].LogTail != nil {
+	if len(list) != 2 || list[0].Runner != "other" || list[1].Runner != "gpu-1" || list[0].LogTail != nil {
 		t.Errorf("summaries %+v", list)
 	}
 	if one, _ := d.RunnerReports(ctx, 1); len(one) != 1 {

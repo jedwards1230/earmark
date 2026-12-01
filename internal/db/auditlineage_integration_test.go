@@ -515,8 +515,8 @@ func TestIntegrationReanchorEvents(t *testing.T) {
 // testClearActor is the attribution the tests pass to ClearFindings.
 const testClearActor = "mcp:dashboard"
 
-// newTestDatabaseCLocale is newTestDatabase with LC_COLLATE/LC_CTYPE = C, the
-// way the live cluster was initdb'd.
+// newTestDatabaseCLocale is newTestDatabase with LC_COLLATE/LC_CTYPE = C, like
+// a cluster initdb'd with LC_CTYPE=C.
 func newTestDatabaseCLocale(t *testing.T) string {
 	t.Helper()
 	admin := integrationServer(t)
@@ -564,7 +564,7 @@ func deref(s *string) string {
 // correction as ”, and is NULL without a chunk hash.
 func TestIntegrationCorrectionKey(t *testing.T) {
 	ctx := context.Background()
-	// The live cluster is initdb'd LC_CTYPE=C / LC_COLLATE=C: build the test
+	// A cluster initdb'd LC_CTYPE=C / LC_COLLATE=C is supported: build the test
 	// database the same way, so plain lower() would fold ASCII only.
 	dbURL := newTestDatabaseCLocale(t)
 	if err := migrate(itCtx(t), dbURL, testLog()); err != nil {

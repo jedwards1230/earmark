@@ -1,0 +1,9 @@
+{{- /* extraObjects: arbitrary extra manifests (maps or strings), rendered with tpl. */}}
+{{- range .Values.extraObjects }}
+---
+{{- if typeIs "string" . }}
+{{ tpl . $ }}
+{{- else }}
+{{ tpl (toYaml .) $ }}
+{{- end }}
+{{- end }}

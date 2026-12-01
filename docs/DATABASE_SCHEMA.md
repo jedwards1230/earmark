@@ -443,7 +443,7 @@ duplicate_of         UUID REFERENCES transcript_findings (id) ON DELETE SET NULL
 requeue archived before migration 13 have it NULL (their transcript id was
 never kept). `correction_key` is recipe-independent: two recipes proposing the
 same fix to the same chunk text share it. Case is folded with the ICU root
-collation (the live cluster is `LC_CTYPE=C`, where `lower()` is ASCII-only),
+collation (under `LC_CTYPE=C`, plain `lower()` is ASCII-only),
 whitespace runs (incl. tabs, newlines, NBSP) collapse to one space, accents
 are kept (`é` ≠ `e`). Read the column; never recompute the key. A `duplicate` finding agrees with
 `duplicate_of` and is never replayed; a requeue or clear archives it with
@@ -936,8 +936,8 @@ redacted by the runner before it is sent (tokens, `Bearer`, URL passwords,
 
 What the decide step still reads from the finished second-ASR pilot. Nothing
 writes either table. The full `pilot_transcripts` table (segments, timings,
-VRAM) was dropped by migration 23; its last contents are in a `pg_dump` on
-nas-1 (path and sha256 in CONTRACT §1.11).
+VRAM) was dropped by migration 23; take a `pg_dump` of it before applying
+(CONTRACT §1.11).
 
 ```sql
 CREATE TABLE pilot_texts (

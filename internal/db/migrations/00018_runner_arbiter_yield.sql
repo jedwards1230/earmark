@@ -15,7 +15,7 @@
 -- `phase` is then written only by `earmark batch` and operators. A runner that
 -- predates this column never reads it; a runner that reads it treats a missing
 -- column as false. The gate change that writes it ships only with a runner pin
--- that reads it (homelab-ansible), so the column is never set with no reader.
+-- that reads it, so the column is never set with no reader.
 --
 -- Locks. ADD COLUMN with a constant default rewrites nothing (PostgreSQL 11+),
 -- but takes ACCESS EXCLUSIVE on the one-row runner_control briefly; the

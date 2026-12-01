@@ -35,7 +35,7 @@ Key facts:
 ## Contract
 
 `docs/CONTRACT.md` is **authoritative**. Do not change env var names, column
-names, or the MCP upstream key without updating it first.
+names, or the MCP URL path without updating it first.
 
 ## Commands
 

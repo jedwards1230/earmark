@@ -67,9 +67,14 @@ spec:
           {{- end }}
         spec:
           restartPolicy: Never
+          {{- with .Values.batch.priorityClassName }}
+          priorityClassName: {{ . | quote }}
+          {{- end }}
           terminationGracePeriodSeconds: {{ int .Values.batch.terminationGracePeriodSeconds }}
+          {{- with .Values.podSecurityContext }}
           securityContext:
-            {{- include "earmark.podSecurityContext" . | nindent 12 }}
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
 
           containers:
             - name: batch
@@ -93,9 +98,15 @@ spec:
                 - {{ . | quote }}
                 {{- end }}
 
+              {{- with .Values.securityContext }}
               securityContext:
-                {{- include "earmark.containerSecurityContext" . | nindent 16 }}
+                {{- toYaml . | nindent 16 }}
+              {{- end }}
 
+              {{- with .Values.envFrom }}
+              envFrom:
+                {{- toYaml . | nindent 16 }}
+              {{- end }}
               env:
                 {{- include "earmark.commonEnv" . | nindent 16 }}
                 {{- with .Values.batch.gpuArbiterUrl }}

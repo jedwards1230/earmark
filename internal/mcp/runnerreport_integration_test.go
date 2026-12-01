@@ -30,7 +30,7 @@ func TestIntegrationRunnerSelfReport(t *testing.T) {
 			"message": strings.Repeat("x", 900) + "\u0000" + strings.Repeat("y", 300)}
 	}
 	body, err := json.Marshal(map[string]any{
-		"version": "v9.9.9", "runner": "desktop-2", "host": "gpu-host", "pid": 77,
+		"version": "v9.9.9", "runner": "gpu-1", "host": "gpu-host", "pid": 77,
 		"startedAt": "2026-12-01T09:00:00Z",
 		"gpu":       map[string]any{"name": "RTX 5090", "vramUsedMb": 100, "vramTotalMb": 32607, "utilPercent": nil},
 		"lastError": map[string]any{"message": "claim failed", "at": "2026-12-01T09:01:00Z", "kind": "claim_loop"},
@@ -51,7 +51,7 @@ func TestIntegrationRunnerSelfReport(t *testing.T) {
 		SELECT jsonb_array_length(log_tail),
 		       (SELECT max(char_length(e->>'message')) FROM jsonb_array_elements(log_tail) e),
 		       strpos(log_tail::text, '\u0000') > 0
-		  FROM runner_reports WHERE runner = 'desktop-2'`).Scan(&n, &maxLen, &hasNUL))
+		  FROM runner_reports WHERE runner = 'gpu-1'`).Scan(&n, &maxLen, &hasNUL))
 	assert.Equal(t, 40, n)
 	assert.Equal(t, reportMaxMessage, maxLen, "every message capped at 1000 characters")
 	assert.False(t, hasNUL)
@@ -66,7 +66,7 @@ func TestIntegrationRunnerSelfReport(t *testing.T) {
 	require.NoError(t, json.Unmarshal(sw.Body.Bytes(), &st))
 	require.Len(t, st.RunnerReports, 1)
 	s0 := st.RunnerReports[0]
-	assert.Equal(t, "desktop-2", s0.Runner)
+	assert.Equal(t, "gpu-1", s0.Runner)
 	assert.Equal(t, 40, s0.LogTailCount)
 	require.NotNil(t, s0.GPU)
 	assert.Equal(t, "RTX 5090", *s0.GPU.Name)
@@ -77,7 +77,7 @@ func TestIntegrationRunnerSelfReport(t *testing.T) {
 
 	// The full report.
 	rw := httptest.NewRecorder()
-	h.ServeHTTP(rw, httptest.NewRequest(http.MethodGet, "/api/v1/runner/report?runner=desktop-2", nil))
+	h.ServeHTTP(rw, httptest.NewRequest(http.MethodGet, "/api/v1/runner/report?runner=gpu-1", nil))
 	require.Equal(t, http.StatusOK, rw.Code, rw.Body.String())
 	full := decodeBody[apiRunnerReportDetail](t, rw)
 	require.Len(t, full.LogTail, 40)

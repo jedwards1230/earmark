@@ -75,7 +75,7 @@ Streamable-HTTP MCP server on `:8081/mcp`. Status dashboard (htmx, auto-refresh)
 | `get_transcript` | A track's transcript, paginated: corrected chunks when it has reviewed corrections, else timestamped ASR segments (`corrected` says which). |
 | `get_chunk_context` | Neighbouring chunks around a chunk UUID. |
 
-Exposed to AI clients via mcp-proxy upstream key `"audiobooks"` at `http://earmark.earmark:8081/mcp`.
+Exposed to AI clients over streamable HTTP at `http://<release>.<namespace>:8081/mcp` — point any MCP client or gateway at it.
 
 ### AI endpoint registry (`internal/config`, CONTRACT §2.14)
 
@@ -89,7 +89,7 @@ Read-only LLM-as-judge: reads `transcript_chunks`, calls an OpenAI-compatible ch
 
 Two Kubernetes Deployments rendered by the in-repo OCI Helm chart (`deploy/helm/earmark/`):
 
-- **ingest**: monitor + embed worker (reads NFS, writes DB)
+- **ingest**: monitor + embed worker (reads the books volume, writes DB)
 - **mcp**: MCP server + dashboard (serves `:8081`)
 
-Both run in the `earmark` namespace. Image: `ghcr.io/jedwards1230/earmark`. ArgoCD auto-syncs from `homelab-k8s`. Python ASR runners are native host services (not K8s pods) — they connect to CNPG directly over the LAN and are declared in `ASR_SERVERS` for observability.
+Both run in the release namespace. Image: `ghcr.io/jedwards1230/earmark`. Python ASR runners are native host services (not K8s pods) — they reach the queue through the runner HTTP API or directly over Postgres, and are declared in `ASR_SERVERS` for observability.

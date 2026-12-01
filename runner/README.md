@@ -38,17 +38,18 @@ capability vocabulary (§2.13), and the result shape. This file is just orientat
 
 ## Deployment
 
-Not deployed from this repo. The [homelab-ansible](https://github.com/jedwards1230/homelab-ansible)
-`asr-runner` role owns the host concerns — Python 3.12 venv, the cu130 torch +
-NeMo install, the systemd unit, the env file (the `DATABASE_URL` DSN, or the
-`EARMARK_API_URL` + `EARMARK_RUNNER_TOKEN` pair for the HTTP API),
-the NFS books mount, and GPU-arbiter wiring. The role fetches this `runner.py`
-from a pinned earmark tag, so the contract, runner, and tests version together.
+Not deployed from this repo: the runner is a native host service on a GPU
+machine, not a Kubernetes pod. The host install owns the host concerns — a
+Python 3.12 venv, the cu130 torch + NeMo install (see `requirements.txt`), a
+service unit, the env file (the `DATABASE_URL` DSN, or the `EARMARK_API_URL` +
+`EARMARK_RUNNER_TOKEN` pair for the HTTP API), a read-only mount of the books
+library, and optional GPU-arbiter wiring. Pin `runner.py` to the same earmark
+tag as the server, so the contract, runner, and tests version together.
 
 Configuration is entirely env-driven (systemd `EnvironmentFile`); see the module
 docstring in `runner.py` for the full variable list. There are no secrets or
 host-specific values baked into the source — the code defaults are generic and
-the role supplies the real values.
+the host install supplies the real values.
 
 ## Transport: HTTP API or direct Postgres
 

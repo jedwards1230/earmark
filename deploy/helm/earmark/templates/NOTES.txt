@@ -3,14 +3,11 @@ earmark deployed successfully.
 ━━━ MCP server ────────────────────────────────────────────────────────────────
 In-cluster:  http://{{ include "earmark.fullname" . }}.{{ .Release.Namespace }}:{{ .Values.service.port }}/mcp
 {{- if .Values.ingress.enabled }}
-External:    https://{{ .Values.ingress.host }}/mcp
+External:    http{{ if .Values.ingress.tlsSecretName }}s{{ end }}://{{ .Values.ingress.host }}/mcp
 {{- end }}
 
-Add to mcp-proxy configmap:
-  "audiobooks": {
-    "url": "http://{{ include "earmark.fullname" . }}.{{ .Release.Namespace }}:{{ .Values.service.port }}/mcp",
-    "transportType": "streamable-http"
-  }
+Point any MCP client (or MCP gateway) at that /mcp URL with the
+streamable-HTTP transport.
 
 ━━━ Health endpoints (mcp pod only) ──────────────────────────────────────────
 Liveness:   GET :{{ .Values.service.port }}/health  → 200 "ok"
@@ -50,25 +47,31 @@ kubectl get cronjob,jobs -n {{ .Release.Namespace }} -l app.kubernetes.io/compon
 kubectl create job -n {{ .Release.Namespace }} --from=cronjob/{{ include "earmark.batch.name" . }} {{ include "earmark.batch.name" . }}-manual
 {{- if not .Values.batch.gpuArbiterUrl }}
 
-  ! batch.gpuArbiterUrl is empty: batches will not wait out games on the GPU host.
+  ! batch.gpuArbiterUrl is empty: batches will not wait for the GPU to be free.
 {{- end }}
 {{- end }}
 
 ━━━ Prerequisites in namespace {{ .Release.Namespace }} ───────────────────────
-{{- if .Values.secrets.enabled }}
-  ✓ OnePasswordItems will be created by this chart (1Password operator required)
-{{- else }}
-  ! secrets.enabled=false — manually create:
-    - Secret "{{ .Values.databaseSecret.name }}" with key "{{ .Values.databaseSecret.key }}"
-    - Secret "{{ .Values.secrets.garageSecret.name }}" with ACCESS_KEY_ID / ACCESS_SECRET_KEY
-{{- end }}
-  - PVC "{{ .Values.booksPvcName }}" (ReadOnlyMany, bound to your NFS books export)
+The chart creates no Secrets (ship them via extraObjects if you like). Create:
+  - Secret "{{ include "earmark.databaseSecretName" . }}" with key "{{ .Values.databaseSecret.key }}"
 {{- if .Values.cnpg.enabled }}
-  ✓ CNPG Cluster "earmark-pg" will be created by this chart (CNPG operator required)
+    (type kubernetes.io/basic-auth, plus username/password: it also bootstraps CNPG)
+{{- end }}
+{{- if and .Values.cnpg.enabled .Values.cnpg.backup.enabled }}
+  - Secret "{{ include "earmark.cnpg.s3SecretName" . }}" with keys {{ .Values.cnpg.backup.accessKeyIdKey }} / {{ .Values.cnpg.backup.secretAccessKeyKey }} / {{ .Values.cnpg.backup.regionKey }}
+{{- end }}
+{{- range $k, $v := .Values.secrets }}
+{{- with $v.existingSecret }}
+  - Secret "{{ . }}" with key "{{ $v.key }}" (secrets.{{ $k }})
+{{- end }}
+{{- end }}
+  - PVC "{{ include "earmark.booksPvcName" . }}" with the audiobook library (mounted read-only)
+{{- if .Values.cnpg.enabled }}
+  ✓ CNPG Cluster "{{ include "earmark.cnpg.clusterName" . }}" will be created by this chart (CNPG operator required)
 {{- end }}
 
 ━━━ Image note ────────────────────────────────────────────────────────────────
 CNPG image: {{ .Values.cnpg.imageName }}
-pgvector is bundled in the standard-bookworm variant and activated via postInitSQL.
+pgvector is bundled in the standard-bookworm variant and activated via postInitApplicationSQL.
 Verify the image tag resolves before the first deploy:
   docker pull {{ .Values.cnpg.imageName }}

@@ -221,7 +221,7 @@ func NewMCPServer(database DBInterface, cfg *config.Config) *MCPServer {
 	// the server in a picker; Instructions carries the long-form description
 	// mcp-go exposed via the (non-spec) Implementation.Description field,
 	// which the official Implementation struct has no equivalent of.
-	// websiteUrl/icons are omitted — the only HTTP surface is the LAN-only
+	// websiteUrl/icons are omitted — the only HTTP surface is the self-hosted
 	// status dashboard, not a public site, so there's no canonical URL to
 	// advertise.
 	mcpServer := mcp.NewServer(&mcp.Implementation{
