@@ -22,6 +22,8 @@ Backends (one per runtime; each needs only its own stack in the venv):
   granite  transformers: granite-speech-4.1-2b / 5.0-2b. --bias names appends
            "Keywords: a, b, ..." (the model card's keyword-biasing prompt).
   qwen3    qwen-asr package: Qwen3-ASR-1.7B. --bias names passes context=.
+  nemotron Nemotron 3.5 Transcribe 30B-A4B via a running `nemo-speech serve`
+           (NeMo-Speech.cpp, NVFP4 GGUF). --bias names adds "Context terms: ...".
 
 --bias names uses the reference's own proper nouns (the manifest's top
 --bias-top names per book). That is an ORACLE: it measures the most a good
@@ -112,6 +114,23 @@ class Backend:
     def load(self) -> None:
         raise NotImplementedError
 
+    # Device hooks: torch's view of this process. NemotronBackend overrides them,
+    # because its model lives in another process.
+    def sync(self) -> None:
+        self.torch.cuda.synchronize()
+
+    def reset_peak(self) -> None:
+        self.torch.cuda.reset_peak_memory_stats()
+
+    def device_info(self) -> dict[str, Any]:
+        torch, mib = self.torch, 1024 * 1024
+        return {
+            "peak_allocated_mib": int(torch.cuda.max_memory_allocated() // mib),
+            "peak_reserved_mib": int(torch.cuda.max_memory_reserved() // mib),
+            "device": torch.cuda.get_device_name(0), "torch": torch.__version__,
+            "cuda": torch.version.cuda,
+        }
+
     def transcribe(self, audios: list[Any], terms: list[str]) -> list[str]:
         raise NotImplementedError
 
@@ -166,9 +185,11 @@ class NeMoBackend(Backend):
             for i, a in enumerate(audios):
                 paths.append(str(Path(d) / f"w{i}.wav"))
                 write_wav(Path(paths[-1]), a)
-            with self.torch.inference_mode():
-                out = self.model.transcribe(paths, batch_size=self.args.batch, timestamps=True,
-                                            verbose=False)
+            # No torch.inference_mode() here: NeMo's GPU-PB boosting tree updates
+            # tensors that inference mode freezes ("Inference tensors do not track
+            # version counter"). transcribe() runs under no_grad by itself.
+            out = self.model.transcribe(paths, batch_size=self.args.batch, timestamps=True,
+                                        verbose=False)
         if isinstance(out, tuple):  # RNNT/TDT can return (best, all)
             out = out[0]
         return [getattr(h, "text", h) for h in out]
@@ -214,7 +235,13 @@ class GraniteBackend(Backend):
 
     def transcribe(self, audios: list[Any], terms: list[str]) -> list[str]:
         torch = self.torch
-        text = self.base_prompt + (f" Keywords: {', '.join(terms)}" if terms else "")
+        text = self.base_prompt
+        if terms and self.args.bias_place == "before":
+            text = f"Keywords: {', '.join(terms)}\n" + text
+        elif terms:
+            # The model card's keyword-biasing form. With the base model it can drop
+            # casing and punctuation (Phase 1, 2026-12-01): compare --bias-place before.
+            text += f" Keywords: {', '.join(terms)}"
         prompt = self.tok.apply_chat_template([{"role": "user", "content": text}],
                                               tokenize=False, add_generation_prompt=True)
         inputs = self.processor([prompt] * len(audios), [torch.from_numpy(a) for a in audios],
@@ -237,16 +264,106 @@ class Qwen3Backend(Backend):
             max_inference_batch_size=self.args.batch, max_new_tokens=4096)
 
     def transcribe(self, audios: list[Any], terms: list[str]) -> list[str]:
-        kw: dict[str, Any] = {}
-        if terms:
-            kw["context"] = ", ".join(terms)  # unverified kwarg name: fails loudly if wrong
+        # qwen-asr 0.0.6: transcribe(audio, context="", language=None,
+        # return_time_stamps=False). context is sent as the system message, one
+        # string for every item. language="English" forces text-only output.
         res = self.model.transcribe(audio=[(a, SAMPLE_RATE) for a in audios],
-                                    language="English", **kw)
+                                    context=", ".join(terms), language="English")
         return [r.text for r in res]
 
 
-BACKENDS = {b.name: b for b in (NeMoBackend, SALMBackend, GraniteBackend, Qwen3Backend)}
-DEFAULT_WINDOW = {"nemo": 300.0, "salm": 38.0, "granite": 60.0, "qwen3": 300.0}
+class NemotronBackend(Backend):
+    """Nemotron 3.5 Transcribe through a running ``nemo-speech serve`` (NeMo-Speech.cpp).
+
+    Start the server first (it loads the ~23 GB NVFP4 GGUF once):
+        nemo-speech serve --asr-model <dir>/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B-NVFP4.gguf
+                          --host 127.0.0.1 --port 8080
+    Each window is one POST /v1/chat/completions with the instruction as a text part
+    and the audio as an ``input_audio`` part; --batch requests run concurrently (the
+    server batches up to its max_sequences). The model is in another process, so
+    VRAM is sampled from nvidia-smi (whole card, including other tenants).
+    """
+
+    name = "nemotron"
+    instruction = "Transcribe with punctuation and capitalization."
+
+    def __init__(self, args: argparse.Namespace) -> None:  # no torch in this process
+        self.args = args
+        self._peak = 0
+        self._stop = False
+
+    def _vram_mib(self) -> int:
+        import subprocess
+
+        out = subprocess.run(["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits"],
+                             capture_output=True, text=True, check=True)
+        return int(out.stdout.split()[0])
+
+    def load(self) -> None:
+        import threading
+        import urllib.request
+
+        with urllib.request.urlopen(self.args.server.rstrip("/") + "/v1/models", timeout=30) as r:
+            r.read()  # fails fast when the server is not up
+
+        def sample() -> None:
+            while not self._stop:
+                try:
+                    self._peak = max(self._peak, self._vram_mib())
+                except (OSError, ValueError, IndexError):
+                    pass
+                time.sleep(1)
+
+        threading.Thread(target=sample, daemon=True).start()
+
+    def _one(self, audio: Any, terms: list[str]) -> str:
+        import base64
+        import io
+        import urllib.request
+        import wave
+
+        import numpy as np
+
+        buf = io.BytesIO()
+        with wave.open(buf, "wb") as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(SAMPLE_RATE)
+            w.writeframes((np.clip(audio, -1.0, 1.0) * 32767.0).astype("<i2").tobytes())
+        text = self.instruction + (f" Context terms: {', '.join(terms)}." if terms else "")
+        body = {"language": "en", "messages": [{"role": "user", "content": [
+            {"type": "text", "text": text},
+            {"type": "input_audio", "input_audio": {
+                "data": base64.b64encode(buf.getvalue()).decode("ascii"), "format": "wav"}}]}]}
+        req = urllib.request.Request(self.args.server.rstrip("/") + "/v1/chat/completions",
+                                     data=json.dumps(body).encode(), method="POST",
+                                     headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=3600) as r:
+            reply = json.loads(r.read())
+        return reply["choices"][0]["message"]["content"].strip()
+
+    def transcribe(self, audios: list[Any], terms: list[str]) -> list[str]:
+        from concurrent.futures import ThreadPoolExecutor
+
+        with ThreadPoolExecutor(max_workers=len(audios)) as pool:
+            return list(pool.map(lambda a: self._one(a, terms), audios))
+
+    def sync(self) -> None:
+        pass
+
+    def reset_peak(self) -> None:
+        self._peak = 0
+
+    def device_info(self) -> dict[str, Any]:
+        self._stop = True
+        return {"peak_card_used_mib": self._peak, "server": self.args.server,
+                "note": "VRAM is nvidia-smi memory.used for the whole card"}
+
+
+BACKENDS = {b.name: b for b in (NeMoBackend, SALMBackend, GraniteBackend, Qwen3Backend,
+                                NemotronBackend)}
+DEFAULT_WINDOW = {"nemo": 300.0, "salm": 38.0, "granite": 60.0, "qwen3": 300.0,
+                  "nemotron": 1200.0}
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -262,8 +379,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--bias", choices=("none", "names"), default="none")
     ap.add_argument("--bias-top", type=int, default=60)
     ap.add_argument("--bias-alpha", type=float, default=2.5, help="nemo boosting weight")
+    ap.add_argument("--bias-place", choices=("after", "before"), default="after",
+                    help="granite: keyword list after (model card) or before the instruction")
     ap.add_argument("--bf16", action=argparse.BooleanOptionalAction, default=True, help="nemo dtype")
     ap.add_argument("--clips", help="comma list of clip ids (default: all)")
+    ap.add_argument("--server", default="http://127.0.0.1:8080", help="nemotron: nemo-speech serve URL")
     args = ap.parse_args(argv)
 
     man = json.loads(args.manifest.read_text(encoding="utf-8"))
@@ -274,11 +394,10 @@ def main(argv: list[str] | None = None) -> int:
     wanted = set(args.clips.split(",")) if args.clips else None
 
     backend = BACKENDS[args.backend](args)
-    torch = backend.torch
     t0 = time.perf_counter()
     backend.load()
     load_sec = time.perf_counter() - t0
-    torch.cuda.reset_peak_memory_stats()
+    backend.reset_peak()
 
     for clip in man["clips"]:
         if wanted and clip["id"] not in wanted:
@@ -292,12 +411,12 @@ def main(argv: list[str] | None = None) -> int:
         chunks = [audio[int(a * SAMPLE_RATE):int(b * SAMPLE_RATE)] for a, b in wins]
         names = man["books"][clip["book"]].get("name_forms") or man["books"][clip["book"]]["names"]
         terms = names[: args.bias_top] if args.bias == "names" else []
-        torch.cuda.synchronize()
+        backend.sync()
         t = time.perf_counter()
         texts: list[str] = []
         for i in range(0, len(chunks), args.batch):
             texts.extend(backend.transcribe(chunks[i:i + args.batch], terms))
-        torch.cuda.synchronize()
+        backend.sync()
         wall = time.perf_counter() - t
         dst.write_text(json.dumps({
             "clip": clip["id"], "text": " ".join(texts), "audio_sec": round(dur, 3),
@@ -306,17 +425,14 @@ def main(argv: list[str] | None = None) -> int:
         print(f"{clip['id']}: {dur / 60:.1f} min in {wall:.1f} s ({dur / wall:.0f}x), "
               f"{len(wins)} windows", flush=True)
 
-    mib = 1024 * 1024
     (out / "run.json").write_text(json.dumps({
         "model": args.model, "revision": args.revision, "backend": args.backend,
         "params": {"window": window, "batch": args.batch, "bias": args.bias,
+                   "bias_place": args.bias_place if args.backend == "granite" and args.bias != "none" else None,
                    "bias_top": args.bias_top if args.bias != "none" else None,
                    "bias_alpha": args.bias_alpha if args.backend == "nemo" and args.bias != "none" else None},
-        "load_sec": round(load_sec, 1),
-        "peak_allocated_mib": int(torch.cuda.max_memory_allocated() // mib),
-        "peak_reserved_mib": int(torch.cuda.max_memory_reserved() // mib),
-        "device": torch.cuda.get_device_name(0), "torch": torch.__version__,
-        "cuda": torch.version.cuda, "python": sys.version.split()[0], "os": platform.platform(),
+        "load_sec": round(load_sec, 1), **backend.device_info(),
+        "python": sys.version.split()[0], "os": platform.platform(),
     }, indent=1), encoding="utf-8")
     return 0
 

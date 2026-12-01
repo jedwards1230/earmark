@@ -80,7 +80,9 @@ run.
 
 - **GPU.** Hold the ASR tenant first with `POST http://127.0.0.1:48750/units/earmark-asr/stop`,
   then release it with `/start`. `start` returns 409 while a game runs, and games always
-  win.
+  win. The stop call can outlast a short client timeout and still complete, so treat the
+  unit as held from the moment you send it: always send `/start` in a `finally`, even
+  when `/stop` errored.
 - **Existing venvs** cover most backends without installing anything. Run `run.py` with
   their `python.exe`, read-only:
   - `nemo` → production's `C:\Program Files\earmark-asr\venv` (NeMo 2.7.3).
