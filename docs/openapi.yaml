@@ -77,8 +77,9 @@ paths:
         Full pipeline snapshot: queue counts, pause/run-limit state, runner
         heartbeat and update state, the empirical ETA, the configured-vs-observed
         transcription servers, the AI endpoint registry with health probes, and
-        the derived 3-stage `pipeline` lifecycle view. Unauthenticated — the
-        snapshot is non-sensitive.
+        the derived 3-stage `pipeline` lifecycle view, and the ASR runners'
+        self-report summaries (`runnerReports`, CONTRACT §1.12). Unauthenticated
+        — the snapshot is non-sensitive.
 
 
         Supplementary sections degrade rather than fail the response: a
@@ -444,6 +445,46 @@ paths:
         "500": { $ref: "#/components/responses/InternalError" }
         "503": { $ref: "#/components/responses/TokenNotConfigured" }
 
+  /api/v1/runner/report:
+    get:
+      tags: [runner]
+      operationId: getRunnerReport
+      summary: The ASR runner's latest self-report, log tail included
+      description: >
+        The latest report a runner in HTTP mode carried on its liveness
+        heartbeat (CONTRACT §1.12): host, pid, start time, the GPU it sees,
+        its latest failure and its last (≤ 50) WARNING-and-above log records,
+        oldest first. With `runner` the named runner's report, else the most
+        recently reported runner's. Unauthenticated like the other reads: the
+        runner redacts secrets (its token, bearer values, URL passwords,
+        password=/token= pairs) and caps every message at 1000 characters
+        before sending, and the server re-caps what it stores.
+      security: []
+      parameters:
+        - name: runner
+          in: query
+          required: false
+          description: The runner identity (RUNNER_IDENTITY), 1..200 characters.
+          schema: { type: string, minLength: 1, maxLength: 200 }
+      responses:
+        "200":
+          description: The report.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/RunnerReportDetail" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "404":
+          description: No report (for that runner).
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "500": { $ref: "#/components/responses/InternalError" }
+        "503":
+          description: This server keeps no runner reports (the demo).
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+
   /api/v1/runner/update:
     post:
       tags: [runner]
@@ -547,7 +588,12 @@ paths:
       description: >
         Stamps `runner_heartbeat_at = now()` and, when `version` is non-empty,
         `runner_version` (an empty version is the liveness-only stamp). Sent
-        every poll cycle, working or idle.
+        every poll cycle, working or idle. That stamp alone decides the
+        response. Every other field is the runner's optional self-report
+        (CONTRACT §1.12): with `runner` set it is upserted into
+        `runner_reports` after the stamp, best-effort — a report that does
+        not decode or validate is skipped and a failed upsert logged, never
+        turning the 204 into an error.
       security:
         - runnerBearer: []
       requestBody:
@@ -555,7 +601,16 @@ paths:
         content:
           application/json:
             schema: { $ref: "#/components/schemas/ASRHeartbeatRequest" }
-            example: { version: "v0.60.0" }
+            example:
+              version: "v0.60.0"
+              runner: "desktop-2"
+              host: "desktop-2"
+              pid: 4242
+              startedAt: "2026-12-01T09:00:00+00:00"
+              gpu: { name: "NVIDIA GeForce RTX 5090", vramUsedMb: 5120, vramTotalMb: 32607, utilPercent: 87 }
+              lastError: null
+              logTail:
+                - { at: "2026-12-01T09:05:00+00:00", level: "WARNING", logger: "asr-runner", message: "Heartbeat failed for job …" }
       responses:
         "204": { description: Stamped. }
         "400": { $ref: "#/components/responses/ASRBadRequest" }
@@ -1397,6 +1452,36 @@ components:
       description: |
         Liveness heartbeat. An absent or empty `version` stamps liveness only.
       properties:
+        gpu:
+          oneOf:
+            - $ref: '#/components/schemas/RunnerGPU'
+            - type: "null"
+        host:
+          type:
+            - string
+            - "null"
+        lastError:
+          oneOf:
+            - $ref: '#/components/schemas/RunnerLastError'
+            - type: "null"
+        logTail:
+          items:
+            $ref: '#/components/schemas/RunnerLogEntry'
+          type:
+            - array
+            - "null"
+        pid:
+          type:
+            - integer
+            - "null"
+        runner:
+          type:
+            - string
+            - "null"
+        startedAt:
+          type:
+            - string
+            - "null"
         version:
           description: |
             The earmark tag the runner runs (stamped into `runner_version`).
@@ -2112,6 +2197,162 @@ components:
       required:
         - limit
       type: object
+    RunnerGPU:
+      properties:
+        name:
+          type:
+            - string
+            - "null"
+        utilPercent:
+          type:
+            - number
+            - "null"
+        vramTotalMb:
+          type:
+            - number
+            - "null"
+        vramUsedMb:
+          type:
+            - number
+            - "null"
+      required:
+        - name
+        - vramUsedMb
+        - vramTotalMb
+        - utilPercent
+      type: object
+    RunnerLastError:
+      properties:
+        at:
+          type:
+            - string
+            - "null"
+        kind:
+          type:
+            - string
+            - "null"
+        message:
+          type: string
+      required:
+        - message
+        - at
+        - kind
+      type: object
+    RunnerLogEntry:
+      properties:
+        at:
+          type: string
+        level:
+          type: string
+        logger:
+          type: string
+        message:
+          type: string
+      required:
+        - at
+        - level
+        - logger
+        - message
+      type: object
+    RunnerReport:
+      properties:
+        ageSeconds:
+          type: number
+        gpu:
+          oneOf:
+            - $ref: '#/components/schemas/RunnerGPU'
+            - type: "null"
+        host:
+          type:
+            - string
+            - "null"
+        lastError:
+          oneOf:
+            - $ref: '#/components/schemas/RunnerLastError'
+            - type: "null"
+        logTailCount:
+          type: integer
+        pid:
+          type:
+            - integer
+            - "null"
+        reportedAt:
+          type: string
+        runner:
+          type: string
+        startedAt:
+          type:
+            - string
+            - "null"
+        version:
+          type:
+            - string
+            - "null"
+      required:
+        - runner
+        - version
+        - host
+        - pid
+        - startedAt
+        - reportedAt
+        - ageSeconds
+        - gpu
+        - lastError
+        - logTailCount
+      type: object
+    RunnerReportDetail:
+      properties:
+        ageSeconds:
+          type: number
+        gpu:
+          oneOf:
+            - $ref: '#/components/schemas/RunnerGPU'
+            - type: "null"
+        host:
+          type:
+            - string
+            - "null"
+        lastError:
+          oneOf:
+            - $ref: '#/components/schemas/RunnerLastError'
+            - type: "null"
+        logTail:
+          items:
+            $ref: '#/components/schemas/RunnerLogEntry'
+          type:
+            - array
+            - "null"
+        logTailCount:
+          type: integer
+        pid:
+          type:
+            - integer
+            - "null"
+        reportedAt:
+          type: string
+        runner:
+          type: string
+        startedAt:
+          type:
+            - string
+            - "null"
+        version:
+          type:
+            - string
+            - "null"
+      required:
+        - runner
+        - version
+        - host
+        - pid
+        - startedAt
+        - reportedAt
+        - ageSeconds
+        - gpu
+        - lastError
+        - logTailCount
+        - logTail
+      type: object
     RunnerUpdate:
       description: |
         Runner version-skew and self-update state (CONTRACT §2.12). Absent from a status response entirely until the runner reports a version or an update is requested, so runners predating the feature stay invisible.
@@ -2305,6 +2546,12 @@ components:
         runnerId:
           description: Reporting runner's id. Omitted when no runner has checked in.
           type: string
+        runnerReports:
+          items:
+            $ref: '#/components/schemas/RunnerReport'
+          type:
+            - array
+            - "null"
         runnerUpdate:
           $ref: '#/components/schemas/RunnerUpdate'
         runs:
@@ -2352,6 +2599,7 @@ components:
         - runs
         - gateways
         - pipeline
+        - runnerReports
       type: object
     StepRun:
       properties:

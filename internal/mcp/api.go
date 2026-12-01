@@ -94,6 +94,10 @@ type apiStatus struct {
 	// agent can read one self-describing object rather than piecing it together
 	// from Pending/Claimed/EmbedBacklog/Paused.
 	Pipeline *pipelineLifecycle `json:"pipeline"`
+	// RunnerReports is the ASR runners' self-report summaries (CONTRACT §1.12),
+	// newest first: [] when none, null when this server keeps no reports or the
+	// read failed. Additive: no other key depends on it.
+	RunnerReports []apiRunnerReport `json:"runnerReports"`
 }
 
 // apiEndpoint is the JSON shape of one AI endpoint in GET /api/v1/status.
@@ -599,6 +603,9 @@ func (s *MCPServer) handleAPIStatus(w http.ResponseWriter, r *http.Request) {
 		runs := apiRunsFrom(l)
 		out.Runs = &runs
 	}
+
+	// Runner self-reports (CONTRACT §1.12): best-effort, under their own deadline.
+	out.RunnerReports = s.statusRunnerReports(r.Context())
 
 	writeJSON(w, http.StatusOK, out)
 }

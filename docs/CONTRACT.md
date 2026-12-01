@@ -440,7 +440,9 @@ INSERT INTO runner_control (id, paused) VALUES (1, false) ON CONFLICT (id) DO NO
   job is *claimed*), it stays fresh on a drained queue, so it distinguishes
   "alive but idle" from "down" (§1.7). The Go collector exposes it as
   `earmark_runner_alive_seconds` (§2.16). `NULL` until the first stamp; writes
-  are best-effort and never block the claim path.
+  are best-effort and never block the claim path. A runner in HTTP mode also
+  carries its self-report (host, GPU, latest error, recent warnings) on this
+  heartbeat; the server keeps it in `runner_reports` (§1.12).
 - **`runner_version` / `desired_runner_version`** — the runner self-update
   channel (§2.12). `runner_version` is the earmark git tag the runner reports it
   is **running** (stamped alongside the heartbeat; resolved from a
@@ -1522,6 +1524,7 @@ there is no other schema code. The version is recorded in `goose_db_version`.
 | 18 | `00018_runner_arbiter_yield.sql` | (Version 16 is unused: it was planned for this migration, which merged after 17.) gpu-arbiter's own yield request (§1.4 "gpu-arbiter yield"): `runner_control.arbiter_yield BOOLEAN NOT NULL DEFAULT false` and `arbiter_yield_at TIMESTAMPTZ`, both `ADD COLUMN IF NOT EXISTS` (Down `DROP COLUMN IF EXISTS`). A constant default rewrites nothing; ACCESS EXCLUSIVE on the one-row `runner_control` only, `lock_timeout` 5s. |
 | 19 | `00019_finding_events_detail.sql` | The audio-vote rung's audit record (§2.17 "Version history", §2.19 "Audio-vote rung"): `finding_events.detail JSONB`, nullable, with `CHECK (detail IS NULL OR jsonb_typeof(detail) = 'object')` added `NOT VALID` (every existing row is NULL, so a validating scan under the lock would prove nothing). No default, no rewrite, no backfill; neither statement is `IF NOT EXISTS`-guarded (goose applies the version once, in one transaction); ACCESS EXCLUSIVE on `finding_events` for a moment, `lock_timeout` 5s; the append-only triggers are row triggers and do not fire for DDL. Ends 17's "nothing reads it in decide": the rung reads `finding_asr_votes`. Down refuses while any row carries a detail unless `earmark.allow_data_loss = 'on'`. |
 | 21 | `00021_runner_desired_version_source.sql` | (There is no version 20; goose allows gaps, as with 16. Versions are applied in order, so merge order is jedwards1230/earmark#242 → #243 (this, 21) → #244 (22) → #245 (23).) Who set the runner's desired version (§1.4 "Following the server version"): `runner_control.desired_runner_version_source TEXT`, nullable, `CHECK (… IS NULL OR … IN ('operator','follow'))`, `ADD COLUMN IF NOT EXISTS` (Down `DROP COLUMN IF EXISTS`). No default, no rewrite, no backfill — `NULL` reads as an operator's (or no) request. ACCESS EXCLUSIVE on the one-row `runner_control` only, `lock_timeout` 5s. |
+| 22 | `00022_runner_reports.sql` | The runner self-report (§1.12): `runner_reports` — the latest report per runner identity (`runner` PK, `version`, `host`, `pid`, `started_at`, `gpu`/`last_error` JSONB objects, `log_tail` JSONB array, `reported_at`) plus `runner_reports_reported_at_idx`. New table only: no ALTER, no lock on an existing table, nothing backfilled (`lock_timeout` 5s by convention). Down drops it without a guard — every row is re-sent by the next heartbeat. Versions apply strictly in order and there is no version 20 (goose allows gaps), so the merge order is jedwards1230/earmark#242 → #243 (21) → #244 (this, 22) → #245 (23). |
 
 **Rules.** Schema changes are new numbered files; a migration that has shipped
 is never edited. **Migrations are merged and deployed strictly in version
@@ -2478,6 +2481,88 @@ database**: like every command, both subcommands connect through `db.New`,
 which applies pending migrations on connect — even for a dry run or the
 read-only report.
 
+### 1.12 Runner self-report — `runner_reports` (migration 22)
+
+Checking the GPU host needs no remote shell. A runner in **HTTP mode**
+(§2.12.3) carries a self-report on its liveness heartbeat
+(`POST /api/v1/asr/heartbeat`, every poll cycle): who and where it is, the GPU
+it sees, its latest failure, and its most recent WARNING-and-above log lines.
+The server keeps the **latest copy per runner identity** and serves it
+read-only: a summary per runner in `GET /api/v1/status` (`runnerReports[]`)
+and the full report, log tail included, at `GET /api/v1/runner/report`
+(§2.12). A runner in DB mode sends nothing new; its row never appears.
+
+```sql
+CREATE TABLE runner_reports (
+    runner      TEXT        PRIMARY KEY
+                            CHECK (char_length(runner) BETWEEN 1 AND 200), -- RUNNER_IDENTITY
+    version     TEXT,        -- the heartbeat's version: the tag the runner runs
+    host        TEXT,        -- the runner host's hostname
+    pid         BIGINT,      -- the runner's process id
+    started_at  TIMESTAMPTZ, -- when the runner process started
+    gpu         JSONB CHECK (gpu IS NULL OR jsonb_typeof(gpu) = 'object'),
+    last_error  JSONB CHECK (last_error IS NULL OR jsonb_typeof(last_error) = 'object'),
+    log_tail    JSONB NOT NULL DEFAULT '[]' CHECK (jsonb_typeof(log_tail) = 'array'),
+    reported_at TIMESTAMPTZ NOT NULL DEFAULT now()  -- the server's clock at the last report
+);
+CREATE INDEX runner_reports_reported_at_idx ON runner_reports (reported_at DESC);
+```
+
+- **`gpu`** — `{"name", "vramUsedMb", "vramTotalMb", "utilPercent"}`, each
+  nullable (whatever the probe could read), or NULL when the runner could not
+  read the GPU at all. VRAM is device-wide (other processes included).
+- **`last_error`** — `{"message", "at", "kind"}`: the runner's latest failure
+  since it started, or NULL. `kind` is `job_failed` (a permanent failure marked
+  a job failed), `job_transient` (a job was released transiently after its
+  retries were spent) or `claim_loop` (a poll cycle's control read or claim
+  failed — an API outage, a rejected token, an unreachable database). `at` is
+  the runner's clock, RFC 3339.
+- **`log_tail`** — `[{"at", "level", "logger", "message"}, …]`, oldest first:
+  the runner's last ≤ 50 log records at WARNING and above.
+
+**Best-effort; liveness decides.** The heartbeat's liveness `UPDATE
+runner_control` (§2.12.3) runs first, unchanged, and alone decides the
+response. The report is decoded leniently — a report the server cannot use (a
+field of the wrong type, a `runner` outside 1–200 characters) is skipped with
+a warning — and upserted under its own 5 s deadline after the liveness stamp;
+a failed upsert is logged and the heartbeat still answers `204`. A heartbeat
+without `runner` (an older runner) writes no report.
+
+**Retention.** One row per runner identity, replaced on every report
+(`reported_at = now()`). The same transaction keeps only the **20 most
+recently reported** rows: a runner without a fixed `RUNNER_IDENTITY` takes a
+new one (`earmark-runner-pid-<pid>`) on every start, and the last report of a
+runner that died is what an operator most wants to read, so rows are trimmed by
+count, never by age. Nothing else writes the table; the readers are the two
+endpoints above.
+
+**Bounds.** The runner caps every message at 1000 characters, the log tail at
+50 records and the whole report at 32 KiB serialized (dropping the oldest log
+records first); the heartbeat body limit stays 64 KiB. The server re-caps what
+it stores whatever the client sent — strings truncated (`runner`, `version`,
+`logger` and the GPU `name` 200 characters, `host` 255, `kind`/`level` 32,
+each `at` 64, each `message` 1000), the log tail to its last 50 records, NUL
+characters removed — and stores its own re-serialization, never the client's
+bytes. `startedAt` that is not RFC 3339 is stored as NULL.
+
+**Redaction (the runner's obligation).** Every string is redacted before it
+enters the runner's log buffer and again before the report leaves the
+process: the literal `EARMARK_RUNNER_TOKEN` value, `Bearer <x>`, URL userinfo
+passwords (`scheme://user:pass@` → `scheme://user:***@`), and
+`key=value`/`key: value` pairs whose key ends in `password`, `passwd`, `pwd`,
+`secret`, `token` or `api_key`/`apikey` (case-insensitive) → `key=***`. The
+server does not redact. Log lines still carry operational detail (book paths,
+host names), so the read endpoints are open like the other `/api/v1` reads —
+LAN-only ingress, no token (§2.12) — and the content is capped as above.
+
+**GPU probe.** Cheap and best-effort: the name and VRAM from `torch.cuda`
+(`get_device_name`, `mem_get_info`) only when torch is already loaded, the
+utilization (and anything torch could not give) from `pynvml` when importable,
+else `nvidia-smi --query-gpu=utilization.gpu,memory.used,memory.total,name
+--format=csv,noheader,nounits` with a 5 s timeout; at most once per 60 s, the
+result cached in between. Any failure is `gpu: null`; it never breaks the
+heartbeat.
+
 ---
 
 ## 2. DEPLOYMENT INTERFACE CONTRACT
@@ -3102,10 +3187,11 @@ actions (`/actions/*`, guarded by the `HX-Request` header). It writes the
 
 | Method | Path | Auth | Body | Result |
 |--------|------|------|------|--------|
-| `GET` | `/api/v1/status` | none | — | `200` queue/runner snapshot (JSON), incl. a `servers[]` array (name, host, role, configured, state, model, modelSize, computeMode, jobsDone; plus gpuProbed/gpuReachable/gpuState/vramUsedMb/vramTotalMb when a `gpuArbiterUrl` is configured), an `endpoints[]` array (id, type, backend, baseURL, model, options, role, state, probed, gateway, gatewayInferred — the AI endpoint registry with **liveness-only** probes, §2.14), a **`roles[]`** array (the Models page role board — see below), an `eta` object (the empirical ETA, §4: `{remainingChunks, workSeconds, calendarSeconds, calendarKnown, evalIncluded, hasWork, label}`; `null` when no estimate could be computed), a **`pipeline`** object (see below), and a **`runs`** object (the `GET /api/v1/runs` body; `null` when its read failed) |
+| `GET` | `/api/v1/status` | none | — | `200` queue/runner snapshot (JSON), incl. a `servers[]` array (name, host, role, configured, state, model, modelSize, computeMode, jobsDone; plus gpuProbed/gpuReachable/gpuState/vramUsedMb/vramTotalMb when a `gpuArbiterUrl` is configured), an `endpoints[]` array (id, type, backend, baseURL, model, options, role, state, probed, gateway, gatewayInferred — the AI endpoint registry with **liveness-only** probes, §2.14), a **`roles[]`** array (the Models page role board — see below), an `eta` object (the empirical ETA, §4: `{remainingChunks, workSeconds, calendarSeconds, calendarKnown, evalIncluded, hasWork, label}`; `null` when no estimate could be computed), a **`pipeline`** object (see below), a **`runs`** object (the `GET /api/v1/runs` body; `null` when its read failed), and a **`runnerReports[]`** array (§1.12: one summary per runner that self-reported, newest first — `runner, version, host, pid, startedAt, reportedAt, ageSeconds, gpu, lastError, logTailCount`; `[]` when none; `null` when its read failed or this server keeps no reports). `runnerReports` is additive: every other key is unchanged |
 | `GET` | `/api/v1/runs[?recent=N]` | none | — | `200 {"active":[…],"recent":[…],"staleAfterSeconds":120}` — the ad-hoc step runs (§1.10): `active` = open runs with a heartbeat under 24 h old, newest first; `recent` = the newest N (1–100, default 10) other runs. Each: `id, step, mode, status` (`running`·`stale`·`done`·`failed`·`cancelled`), `stale, recipeId, model, args, host, startedAt, heartbeatAt, finishedAt, total, done, progress` (0..1, null without a total), `elapsedSeconds, etaSeconds` (live runs with a total only), `counters, costUsd, message` (the current phase), `error`. `400` on a bad `recent`. |
 | `GET` | `/api/v1/audit/{source}[?after=ID \| order=desc[&before=ID]][&limit=N][&<filter>=V]` | none | — | `200 {"source":"…","rows":[…],"next":ID\|null}` — the audit trail served as stored: `source` is one of `finding_events`, `judge_passes`, `fn_calls`, `step_runs`, `pipeline_events`; by default `rows` are ordered by `id` ascending, strictly after `after` (default 0), at most `limit` (1–500, default 100), and `next` is the last row's `id` (feed it back as `after`); with `order=desc` they are **newest first**, strictly below `before` (default: from the newest row), and `next` is the last — lowest — row's `id` (feed it back as `before`); `next` is `null` exactly when `rows` is empty. `404` unknown source; `400` malformed query string, unknown/repeated/empty parameter, bad `after`/`before`/`limit`/`order`, `order=desc` together with `after`, `before` without `order=desc`, bad filter value; `429` (`Retry-After: 1`) three audit reads already running; `503` the query hit its 5 s statement timeout. Columns and filters per source: §2.12.2 |
 | `GET` | `/api/v1/pipeline/pause` | none | — | `200 {"paused":bool,"runLimit":int\|null}` |
+| `GET` | `/api/v1/runner/report[?runner=<id>]` | none | — | `200` the latest full self-report (§1.12) of `runner` — by default the most recently reported runner: `runner, version, host, pid, startedAt, reportedAt, ageSeconds, gpu, lastError, logTailCount` and `logTail[]` (`{at, level, logger, message}`, oldest first). `404` no report (for that runner); `400` an empty or over-200-character `runner`, a repeated `runner`, or any other parameter; `503` this server keeps no reports (the demo). Open like the other reads: the runner redacts and caps what it sends (§1.12) |
 | `PUT` | `/api/v1/pipeline/pause` | bearer | `{"paused":bool}` | `200` current state (`paused:false` resumes + clears bound) |
 | `POST` | `/api/v1/pipeline/run` | bearer | `{"limit":N}` (N≥1) | `202 {"paused":false,"runLimit":N}` — run N then auto-pause |
 | `DELETE` | `/api/v1/pipeline/run` | bearer | — | `200` clears the bounded run (`run_limit→NULL`) |
@@ -3249,7 +3335,7 @@ a runner token is a `401` on the control mutations and a control token a `401`
 on the runner routes.
 
 **Machine-readable contract**: `docs/openapi.yaml` (OpenAPI 3.1) specifies the
-nine control `/api/v1` operations above plus the thirteen ASR runner
+ten control `/api/v1` operations above plus the thirteen ASR runner
 operations of §2.12.3 (security scheme `runnerBearer`), and is embedded in the binary, served at
 `GET /api/v1/openapi.yaml`. It covers **only** this JSON API — the htmx
 dashboard routes below return HTML fragments and are deliberately out of scope.
@@ -3568,7 +3654,8 @@ transition, served over HTTP by the same MCP pod, so the runner host needs no
 route to Postgres. Every statement is the runner's own SQL moved server-side
 (`internal/db/runnerapi.go`) with the same semantics, so a runner in HTTP mode
 and a runner still on `DATABASE_URL` drive the same rows the same way and can be
-deployed in either order; no schema change. The one addition is the claim's
+deployed in either order; the API itself needs no schema change (the
+heartbeat's optional self-report is stored in `runner_reports`, §1.12). The one addition is the claim's
 recovery of the caller's own orphaned claim (§1.3 "Claim recovery"). The runner
 picks the mode from its environment (§2.4): `EARMARK_API_URL` +
 `EARMARK_RUNNER_TOKEN` → HTTP. **HTTPS only**: the runner refuses an `http://`
@@ -3636,7 +3723,7 @@ the status code alone, never the body (see Auth):
 |---|---|---|---|
 | `GET` | `/api/v1/asr/info` | — | `200 {"apiVersion":1,"serverVersion":"<build>","schemaVersion":<goose version>,"features":[…]}` — discovery; `features` names the supported route groups: `control`, `heartbeat`, `gpu-parked`, `update-state`, `claim`, `jobs`, `arbiter-resume`. Replaces a client's direct check for migration 00018's columns (any server serving this route is far past 00018). |
 | `GET` | `/api/v1/asr/control` | — | `200 {"paused","runLimit","phase","arbiterYield","arbiterYieldAt","pendingWork","desiredRunnerVersion","runnerUpdateState","runnerVersion","gpuParked","heartbeatAgeSeconds","desiredRunnerVersionSource"}` — one unlocked read of `runner_control` (missing row → not paused, `runLimit` null, `phase` `"idle"`, no yield, versions null; NULL phase → `"idle"`) plus `EXISTS (pending AND attempts < 3)`. `gpuParked` is `runner_gpu_parked` (only a definite `true` means parked); `heartbeatAgeSeconds` is `now() - runner_heartbeat_at` (null = never stamped); `arbiterYieldAt` RFC 3339; `desiredRunnerVersionSource` (added with migration 00021) is `operator`, `follow` or null — who set `desiredRunnerVersion` (§1.4 "Following the server version"), informational. Advisory, like the runner's own reads. |
-| `POST` | `/api/v1/asr/heartbeat` | `{"version":string}` | `204` — `runner_heartbeat_at = now()`, plus `runner_version` when `version` is non-empty (empty/absent = liveness only). |
+| `POST` | `/api/v1/asr/heartbeat` | `{"version":string}` + the optional self-report `{"runner","host","pid","startedAt","gpu","lastError","logTail"}` (§1.12) | `204` — `runner_heartbeat_at = now()`, plus `runner_version` when `version` is non-empty (empty/absent = liveness only). That UPDATE alone decides the response. With `runner` set, the self-report is then upserted into `runner_reports` best-effort: a malformed report is skipped and a failed upsert logged, never turning the `204` into an error (§1.12). |
 | `PUT` | `/api/v1/asr/gpu-parked` | `{"parked":bool}` (required) | `204` — `runner_gpu_parked = parked` (§1.4 "Acknowledgement"). |
 | `PUT` | `/api/v1/asr/update-state` | `{"state":"updating"\|"success"\|"failed","error":string\|null,"version"?:string\|null}` | `204` — `runner_update_state`, `runner_update_error` (NUL bytes dropped, truncated to 2000 characters), `runner_update_at = now()`. Any other state, `requested` and `idle` included (the control API's), → `400`. `version` (optional, additive) is the target the transition belongs to: when present the write applies only `WHERE desired_runner_version IS NOT DISTINCT FROM version` and is otherwise a **no-op that still answers `204`** (the target was replaced meanwhile; nothing to retry — §1.4 "Following the server version"); absent or `null` is the legacy unconditional write (older runners). A server that predates the field ignores it (unknown fields are ignored) and writes unconditionally. |
 | `POST` | `/api/v1/asr/claim` | `{"runner"}` | `200 {"job":{"id","filePath","checksum","biasTerms":[string]\|null}\|null,"reason":"claimed"\|"paused"\|"run_limit"\|"empty","resumed":bool}` — the gated claim of §1.4 in **one transaction**: `runner_control` row `FOR UPDATE` (missing → not paused, unlimited); paused → `paused`; a job still `claimed` by this runner is recovered (§1.3 "Claim recovery": under 3 attempts it is returned with `attempts + 1` and `resumed:true`, `run_limit` untouched; at 3 it is failed and the claim continues); `run_limit ≤ 0` → `run_limit`; else the §1.3 claim (`FOR UPDATE SKIP LOCKED`, `attempts < 3`, oldest first) and, only when a row was claimed and the run is bounded, `run_limit - 1`. `biasTerms` is `book_metadata.bias_terms` for the track's directory, as stored (the runner strips/filters), read after the commit, best-effort (error → logged, null). |
@@ -3734,7 +3821,8 @@ transaction is never cut by it. Each handler bounds its own database work
 complete request peaks at roughly **3–4× its body size** (the body is decoded
 whole, `segments` held verbatim, then bound as a query parameter) — ~40 MB for
 the largest measured transcript, ~250 MB at the 64 MiB cap; size the MCP pod's
-memory limit for the concurrent completes it may see. No migration.
+memory limit for the concurrent completes it may see. No migration for the
+API itself; the heartbeat self-report is migration 22 (§1.12).
 The runner's direct database route stays until a separate deployment change
 removes it after cutover.
 

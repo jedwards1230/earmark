@@ -54,6 +54,9 @@ var apiRoutes = []apiRoute{
 	{Method: "GET", Pattern: "/api/v1/runs", handler: (*MCPServer).handleAPIRuns},
 	{Method: "GET", Pattern: "/api/v1/audit/{source}", handler: (*MCPServer).handleAPIAudit},
 	{Method: "GET", Pattern: "/api/v1/pipeline/pause", handler: (*MCPServer).handleAPIPauseGet},
+	// The ASR runner's self-report (CONTRACT §1.12): redacted and capped by the
+	// runner, so open like the other reads.
+	{Method: "GET", Pattern: "/api/v1/runner/report", handler: (*MCPServer).handleAPIRunnerReport},
 	{Method: "GET", Pattern: "/api/v1/openapi.yaml", handler: (*MCPServer).handleOpenAPISpec},
 
 	// Mutating routes — bearer-token guarded, fail-closed (503) when
