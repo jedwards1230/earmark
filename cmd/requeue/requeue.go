@@ -28,7 +28,7 @@ type Requeuer interface {
 // pilotCounter is optional (*db.DB implements it): the requeue preview warns
 // how many second-ASR pilot rows the transcript delete will cascade to.
 type pilotCounter interface {
-	PilotRowsForJobs(ctx context.Context, jobIDs []string) (transcripts, votes int64, err error)
+	PilotRowsForJobs(ctx context.Context, jobIDs []string) (texts, votes int64, err error)
 }
 
 type options struct {
@@ -148,7 +148,7 @@ func run(ctx context.Context, out io.Writer, q Requeuer, substr string, o option
 				return err
 			}
 			if pt > 0 {
-				p("WARNING: %d ASR-pilot transcript(s) and %d asr vote(s) of these tracks will be DELETED, not archived "+
+				p("WARNING: %d ASR-pilot text(s) and %d asr vote(s) of these tracks will be DELETED, not archived "+
 					"(they cascade from the transcript; CONTRACT §1.11). Back them up first if they matter.\n", pt, pv)
 			}
 		}

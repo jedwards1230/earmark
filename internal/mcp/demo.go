@@ -799,13 +799,19 @@ func (d demoDB) GetServiceStatus(context.Context) (*db.QueueStats, error) {
 		st := "requested"
 		q.DesiredRunnerVersion = &dv
 		q.RunnerUpdateState = &st
+		if d.scenario != "failed" {
+			// active: the server follows its own release
+			// (RUNNER_FOLLOW_SERVER_VERSION); failed: an operator's request.
+			src := db.RunnerVersionSourceFollow
+			q.DesiredRunnerVersionSource = &src
+		}
 	}
 	if d.runnerUpd != nil {
 		if touched, desired := d.runnerUpd.get(); touched {
-			q.DesiredRunnerVersion, q.RunnerUpdateState = nil, nil
+			q.DesiredRunnerVersion, q.RunnerUpdateState, q.DesiredRunnerVersionSource = nil, nil, nil
 			if desired != nil {
-				dv, st := *desired, "requested"
-				q.DesiredRunnerVersion, q.RunnerUpdateState = &dv, &st
+				dv, st, src := *desired, "requested", db.RunnerVersionSourceOperator
+				q.DesiredRunnerVersion, q.RunnerUpdateState, q.DesiredRunnerVersionSource = &dv, &st, &src
 			}
 		}
 	}

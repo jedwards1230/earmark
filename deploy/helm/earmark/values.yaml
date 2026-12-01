@@ -9,6 +9,22 @@ image:
 # The ingest worker is always 1 replica (Recreate strategy).
 mcp:
   replicaCount: 1
+  # -- Make the ASR runner follow this release (RUNNER_FOLLOW_SERVER_VERSION,
+  #    CONTRACT §1.4 "Following the server version"). When true, the mcp pod
+  #    requests its own release tag (vX.Y.Z) as the runner's desired version,
+  #    so a chart/image bump updates the runner with no runner-host re-pin. An
+  #    operator's POST /api/v1/runner/update wins until cleared (clearing
+  #    re-arms following: the server tag is requested again — the retry); a
+  #    non-release image (dev/dirty build) writes nothing. Safe with
+  #    replicaCount > 1.
+  #    STAGED ROLLOUT: turn this on only in a later change, once every
+  #    earmark-mcp replica already runs a release >= the one that added it.
+  #    An older replica writes the desired version without the ownership
+  #    marker, so an operator pin made through it can be overwritten. With the
+  #    default single replica the only exposure is an operator write through
+  #    the old pod during the rolling update's brief overlap (the follower's
+  #    first write is the new pod's startup tick).
+  runnerFollowServerVersion: false
   # Extra env vars (core/v1 EnvVar list) appended after the shared env and the
   # pod's own env. This is where per-workload OTEL_* goes, e.g.
   #   - {name: OTEL_EXPORTER_OTLP_ENDPOINT, value: "http://collector:4318"}
@@ -193,7 +209,7 @@ config:
   #       embed:   {expected_model: nomic-embed-text, revision: "sha256:0a109f422b47"}
   # audio_vote configures `earmark decide --audio-vote` (CONTRACT §2.19
   # "Audio-vote rung"): the vote rule it counts and the second-ASR pilot models
-  # (pilot_transcripts.model_id + model_revision) that must all agree, at least
+  # (finding_asr_votes.model_id + model_revision) that must all agree, at least
   # two. Without it the rung refuses to run unless given --audio-rule and
   # --audio-model. The pilots this deployment runs:
   #     audio_vote:
@@ -456,6 +472,19 @@ secrets:
   # the 1Password item that holds the token.
   controlApiToken:
     name: earmark-control-api
+    key: API_TOKEN
+    itemPath: ""
+
+  # Bearer token for the ASR runner API (/api/v1/asr/*): the runner's claim /
+  # heartbeat / done / fail / release protocol and gpu-arbiter's resume over
+  # HTTP (CONTRACT §2.12). A SEPARATE secret from controlApiToken — neither
+  # opens the other's routes. When itemPath is set, the 1Password item is synced
+  # to a Secret and wired to the MCP pod's RUNNER_API_TOKEN env. Leave itemPath
+  # empty to omit it — every runner route then fails closed (503) and the runner
+  # stays on its direct DATABASE_URL. `key` is the field label in the 1Password
+  # item that holds the token.
+  runnerApiToken:
+    name: earmark-runner-api
     key: API_TOKEN
     itemPath: ""
 

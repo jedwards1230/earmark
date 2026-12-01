@@ -77,9 +77,10 @@ func seedAudioVote(t *testing.T, d *db.DB, conn *pgx.Conn) string {
 
 	pilot := func(model, rev, scope string) int64 {
 		var id int64
-		if err := conn.QueryRow(ctx, `INSERT INTO pilot_transcripts (file_path, production_transcript_id, backend,
-			model_id, model_revision, scope, has_word_times, segments, raw_text)
-			VALUES ('/b/PHM/01.m4b', $1, 'x', $2, $3, $4, false, '[]', 'x') RETURNING id`, itT, model, rev, scope).Scan(&id); err != nil {
+		if err := conn.QueryRow(ctx, `INSERT INTO pilot_texts (id, file_path, production_transcript_id,
+			model_id, model_revision, scope, raw_text)
+			SELECT COALESCE(max(id), 0) + 1, '/b/PHM/01.m4b', $1, $2, $3, $4, 'x' FROM pilot_texts RETURNING id`,
+			itT, model, rev, scope).Scan(&id); err != nil {
 			t.Fatal(err)
 		}
 		return id
@@ -89,8 +90,9 @@ func seedAudioVote(t *testing.T, d *db.DB, conn *pgx.Conn) string {
 	pbRev := pilot(avB, "3333333333333333333333333333333333333333", "full")
 	R, O := asrpilot.VoteHeardReplacement, asrpilot.VoteHeardOriginal
 	ins := func(finding string, pid int64, model, sha, v, rule, updated string) {
-		if _, err := conn.Exec(ctx, `INSERT INTO finding_asr_votes (finding_id, pilot_transcript_id, model_id,
-			chunk_text_sha256, vote, detail, updated_at) VALUES ($1, $2, $3, $4, $5, jsonb_build_object('rule', $6::text), $7::timestamptz)`,
+		if _, err := conn.Exec(ctx, `INSERT INTO finding_asr_votes (finding_id, pilot_transcript_id, model_id, model_revision,
+			chunk_text_sha256, vote, detail, updated_at)
+			VALUES ($1, $2, $3, (SELECT model_revision FROM pilot_texts WHERE id = $2), $4, $5, jsonb_build_object('rule', $6::text), $7::timestamptz)`,
 			finding, pid, model, sha, v, rule, updated); err != nil {
 			t.Fatalf("vote %s/%d: %v", finding, pid, err)
 		}
@@ -212,7 +214,7 @@ func TestIntegrationAudioVote(t *testing.T) {
 	}
 	var voteIDs []int64
 	if err := conn.QueryRow(ctx, `SELECT array_agg(v.id ORDER BY p.model_id) FROM finding_asr_votes v
-		JOIN pilot_transcripts p ON p.id = v.pilot_transcript_id
+		JOIN pilot_texts p ON p.id = v.pilot_transcript_id
 		WHERE v.finding_id = $1 AND p.scope = 'full' AND p.model_revision IN ($2, $3)`, avIT1, avRevA, avRevB).Scan(&voteIDs); err != nil {
 		t.Fatal(err)
 	}
@@ -334,16 +336,16 @@ func voteBoth(t *testing.T, conn *pgx.Conn, finding string, a, b string) {
 			continue
 		}
 		var pid int64
-		if err := conn.QueryRow(ctx, `INSERT INTO pilot_transcripts (file_path, production_transcript_id, backend,
-			model_id, model_revision, scope, has_word_times, segments, raw_text)
-			VALUES ('/b/PHM/01.m4b', $1, 'x', $2, $3, 'full', false, '[]', 'x')
+		if err := conn.QueryRow(ctx, `INSERT INTO pilot_texts (id, file_path, production_transcript_id,
+			model_id, model_revision, scope, raw_text)
+			SELECT COALESCE(max(id), 0) + 1, '/b/PHM/01.m4b', $1, $2, $3, 'full', 'x' FROM pilot_texts
 			ON CONFLICT (file_path, model_id, model_revision, scope) DO UPDATE SET raw_text = 'x'
 			RETURNING id`, itT, m.model, m.rev).Scan(&pid); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := conn.Exec(ctx, `INSERT INTO finding_asr_votes (finding_id, pilot_transcript_id, model_id,
-			chunk_text_sha256, vote, detail) VALUES ($1, $2, $3, $4, $5, jsonb_build_object('rule', $6::text))`,
-			finding, pid, m.model, patch.ChunkHash(runText), m.vote, asrpilot.VoteRule); err != nil {
+		if _, err := conn.Exec(ctx, `INSERT INTO finding_asr_votes (finding_id, pilot_transcript_id, model_id, model_revision,
+			chunk_text_sha256, vote, detail) VALUES ($1, $2, $3, $4, $5, $6, jsonb_build_object('rule', $7::text))`,
+			finding, pid, m.model, m.rev, patch.ChunkHash(runText), m.vote, asrpilot.VoteRule); err != nil {
 			t.Fatal(err)
 		}
 	}

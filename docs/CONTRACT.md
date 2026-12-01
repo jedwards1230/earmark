@@ -184,6 +184,12 @@ Rules:
 
 ### 1.3 Claim Semantics
 
+These are the runner's statements. The same claim, heartbeat, mark-done,
+mark-failed and release semantics are also served over HTTP by the ASR runner
+API (§2.12.3), which runs exactly this SQL server-side for a runner in HTTP mode
+(`EARMARK_API_URL`, §2.4) — plus the claim recovery below; a runner in either
+mode drives the same rows the same way.
+
 #### Atomic claim (Python runner, on startup of each claim cycle)
 
 ```sql
@@ -207,6 +213,37 @@ RETURNING id, file_path, checksum;
 
 If no rows are returned, the runner sleeps and retries (poll interval:
 `RUNNER_POLL_INTERVAL_SECONDS`, default `30`).
+
+#### Claim recovery (runner API claim only)
+
+`POST /api/v1/asr/claim` (§2.12.3) commits the claim, the attempt and the
+`run_limit` decrement before it answers, so a lost or timed-out response would
+leave a job `claimed` by the caller that the caller never heard of, waiting for
+the stale sweep with its run budget spent. The server therefore makes the claim
+**recover the caller's own orphan**, in the same transaction, after the pause
+gate and before the `run_limit` gate: a runner works one job at a time and asks
+for work only between jobs, so a job still `status = 'claimed' AND claimed_by =
+<runner>` is a claim the runner lost (or one held by a process that restarted
+under the same `RUNNER_IDENTITY`). The oldest such row is locked (`FOR UPDATE`,
+waiting: a complete for it still in flight commits first, and the row then no
+longer matches) and:
+
+- `attempts < 3` → `attempts = attempts + 1, claimed_at = now(), updated_at =
+  now()`, returned as the claimed job with `"resumed": true`. `run_limit` is
+  **not** decremented (it was spent when the job was first claimed), and is not
+  consulted: a spent budget does not hold back a job it already paid for. The
+  runner resumes from its checkpoint, if it has one.
+- `attempts >= 3` → `status = 'failed', error = 'max attempts reached (claim
+  re-requested by its own runner)'`, and the claim continues as normal (the
+  `run_limit` gate, then a pending job).
+
+Paused declines before any of this: the orphan is left as it is. Another
+runner's claims are never candidates. No schema change, and no client retry: a
+lost claim response is recovered by the runner's next poll. `RUNNER_IDENTITY`
+must therefore be unique per runner process (the default,
+`earmark-runner-pid-<pid>`, is; a restart under the default gets a new identity
+and leaves the old claim to the stale sweep). The direct-Postgres claim above is
+unchanged.
 
 #### Heartbeat
 
@@ -377,6 +414,9 @@ CREATE TABLE IF NOT EXISTS runner_control (
     runner_heartbeat_at TIMESTAMPTZ,  -- liveness stamp; runner writes it every poll cycle
     runner_version         TEXT,         -- tag the runner reports it is RUNNING (stamped on heartbeat)
     desired_runner_version TEXT,         -- tag the dashboard asks it to run (self-update target)
+    desired_runner_version_source TEXT   CHECK (desired_runner_version_source IS NULL OR
+                                            desired_runner_version_source IN ('operator','follow')),
+                                         -- who set it (00021): operator request | the server's own release
     runner_update_state    TEXT          CHECK (runner_update_state IS NULL OR runner_update_state IN
                                             ('idle','requested','updating','success','failed')),
     runner_update_error    TEXT,         -- failure detail for the last update attempt
@@ -400,16 +440,21 @@ INSERT INTO runner_control (id, paused) VALUES (1, false) ON CONFLICT (id) DO NO
   job is *claimed*), it stays fresh on a drained queue, so it distinguishes
   "alive but idle" from "down" (§1.7). The Go collector exposes it as
   `earmark_runner_alive_seconds` (§2.16). `NULL` until the first stamp; writes
-  are best-effort and never block the claim path.
+  are best-effort and never block the claim path. A runner in HTTP mode also
+  carries its self-report (host, GPU, latest error, recent warnings) on this
+  heartbeat; the server keeps it in `runner_reports` (§1.12).
 - **`runner_version` / `desired_runner_version`** — the runner self-update
   channel (§2.12). `runner_version` is the earmark git tag the runner reports it
   is **running** (stamped alongside the heartbeat; resolved from a
   `/opt/asr-runner/VERSION` file written by a self-update, else the
   `RUNNER_VERSION` env the ansible role renders from `asr_runner_source_ref`).
-  `desired_runner_version` is the tag the dashboard button asks it to run. Skew =
+  `desired_runner_version` is the tag the dashboard button asks it to run — or,
+  under `RUNNER_FOLLOW_SERVER_VERSION`, the server's own release tag
+  (`desired_runner_version_source`, see "Following the server version" below). Skew =
   `desired_runner_version` set and ≠ `runner_version`. The runner reads the
   desired version every poll cycle and, **between jobs** (no claimed job) and not
-  in `analyze` phase, fetches `runner/runner.py` at that tag from
+  in `analyze` phase, fetches `runner/runner.py` at that ref (a release tag, or a
+  full commit SHA — the ref must match `[A-Za-z0-9._-]+`) from
   `raw.githubusercontent.com` (mirroring the ansible `get_url`), runs it with
   `--self-check` (parse/import, no model load), atomically swaps it in (keeping a
   `.backup`), writes the `VERSION` file, and re-execs. Updating while `paused` is
@@ -421,8 +466,16 @@ INSERT INTO runner_control (id, paused) VALUES (1, false) ON CONFLICT (id) DO NO
   `success` (the re-exec'd new version stamped its version) | `failed`
   (`runner_update_error` carries why; the running version is unchanged — the swap
   is atomic and self-check-gated, so a broken candidate never replaces a good
-  one). No retry until the button is pressed again (which resets to `requested`).
-  `runner_update_at` timestamps the last transition. **Precondition:** the
+  one). No retry until the button is pressed again (which resets to `requested`)
+  — or, for a target the server is following, until the server's release changes
+  or an operator clears the request (see "Following the server version").
+  `runner_update_at` timestamps the last transition. **The runner's stamps are
+  target-scoped:** each carries the desired version it is attempting (or has
+  reached) and applies only `WHERE desired_runner_version IS NOT DISTINCT FROM`
+  it, so an attempt at a target that was replaced meanwhile (by the follower or
+  an operator) never marks the new target `updating` / `success` / `failed` — the
+  new target stays `requested` and is picked up on the next poll. A runner that
+  predates this stamps unconditionally (HTTP mode: no `version` field, §2.12.3). **Precondition:** the
   runner's install dir must be writable by the runner's user (the swap renames
   `runner.py.new` into it); a non-writable dir fails fast with an actionable
   `failed` error before any fetch, rather than a cryptic mid-swap `EACCES`.
@@ -625,6 +678,122 @@ The Go service exposes these write shapes (see §2.7 Control API):
 resume/run set `run_limit` **before** flipping `paused=false`, so the runner is
 never momentarily unbounded.
 
+#### Following the server version — `desired_runner_version_source` (migration 00021)
+
+With `RUNNER_FOLLOW_SERVER_VERSION=true` (§2.4; chart `mcp.runnerFollowServerVersion`)
+the server's own release becomes the runner's desired version, so merge → release →
+chart/image bump → the runner updates itself, with no re-pin on the runner host. It
+works for DB-mode and HTTP-mode runners alike because it is **materialised in
+`runner_control`**: the runner's self-update above is unchanged and reads the same
+`desired_runner_version` / `runner_update_state` either way.
+
+- **Writer.** `earmark mcp` with the HTTP transport (the deployed pod that also serves
+  the runner API; a stdio session never writes) runs one tick at startup and one every
+  60 s (`internal/runnerfollow`): one primary-key read of `runner_control`, and a write
+  only when the rules below call for one. Only a **release build** follows: the build
+  version must be `X.Y.Z` or `vX.Y.Z` (the release workflow stamps the image tag,
+  `X.Y.Z`); the tag requested is the git tag `vX.Y.Z`. `dev`, a `-dirty` build, a
+  pre-release suffix — anything else — writes nothing (logged once at startup).
+- **What it writes.** `desired_runner_version = 'vX.Y.Z'`,
+  `desired_runner_version_source = 'follow'`, `runner_update_state = 'requested'`,
+  `runner_update_error = NULL`, `runner_update_at = now()` — **never** `paused`,
+  `run_limit`, `phase`, `updated_at` or `updated_by`. `updated_by` is the other writers'
+  audit column (the batch coordinator, the pause controls, gpu-arbiter's legacy hold,
+  which its resume reads), so it is not the ownership marker; the source column is.
+- **Ownership — an operator request wins.** The operator writes
+  (`POST /api/v1/runner/update`, `/actions/runner-update`) set
+  `desired_runner_version_source = 'operator'`; a clear sets the version **and** the
+  source to `NULL` (state `idle`, except mid-attempt — see "Never mid-attempt"). The
+  follower writes only when
+  1. no version is desired (`desired_runner_version` NULL/empty — never set, or
+     cleared), or
+  2. the desired version is the follower's own (`source = 'follow'`) **and** the
+     server's tag is a **strictly newer** release than it.
+
+  So an operator's request (a commit SHA to test a branch, an older tag to roll back)
+  stands across any number of server releases until it is cleared; after a clear the
+  next tick (≤ 60 s) requests the server tag again. A desired version with source
+  `NULL` and a value — written by a server predating 00021 — counts as an operator's.
+- **No automatic retry loop — a clear is the retry.** Ticks never request the same tag
+  twice: once the follower's target ends `failed` (or `success`) no tick touches it
+  until the server's release changes or an operator requests something. **Clearing
+  re-arms following**: the clear empties the request, so the next tick (≤ 60 s)
+  requests the server tag again — the same tag that just failed included (a clear
+  while an attempt is in flight re-arms following only once that attempt is past the
+  in-flight bound — see "Never mid-attempt"). That is
+  deliberate: with following on, "clear" is the operator's "retry the server release",
+  not a dismissal. To stop the runner from following, pin a version (or turn
+  `RUNNER_FOLLOW_SERVER_VERSION` off) instead of clearing.
+- **Never mid-attempt.** While `runner_update_state = 'updating'` and
+  `runner_update_at` is younger than **15 minutes** (`db.RunnerUpdateInFlightBound`,
+  measured on the database clock) the follower writes nothing — not even into an empty
+  request: the runner is fetching / swapping / restarting into its target, and the
+  attempt finishes against it. Past the bound the attempt is presumed crashed (a runner
+  that dies mid-update never stamps `success` / `failed`), so a stale `updating` does
+  not block following forever. Together with the target-scoped stamps above, a release
+  landing mid-attempt is requested once the attempt ends, and a failure of the old
+  target never marks the new one. **A clear does not lift the guard.** A clear cannot
+  stop an attempt the runner already started (it has read its target and is fetching /
+  swapping), so `ClearRunnerUpdate` empties the request and its source but, while the
+  `updating` stamp is younger than the bound, keeps it — `runner_update_state` stays
+  `updating` and `runner_update_at` keeps the attempt's own timestamp (otherwise
+  `idle` and `now()`, as before). The follower therefore writes nothing into the
+  emptied request mid-swap. The attempt's closing stamp is target-scoped and the
+  request is now empty, so it does not land; following resumes (≤ 60 s) once the
+  stamp ages past the bound, i.e. at most 15 minutes after the attempt started.
+  Meanwhile the API reports `state: updating` with no desired version (the Models page
+  shows no update line without a desired version). An operator **request** (not a
+  clear) mid-attempt still overrides as before — it sets `requested` outright.
+- **Forward only.** Replacing its own target only with a *newer* release keeps two
+  replicas of different versions (a rolling update) from flapping the runner between
+  them. Rolling the server back therefore does **not** roll the runner back; pin the
+  older tag as an operator for that.
+- **Concurrency.** The write is a compare-and-set: it applies only if
+  `(desired_runner_version, desired_runner_version_source)` still holds what the tick
+  read and no attempt is in flight (`INSERT … ON CONFLICT (id) DO UPDATE … WHERE … IS
+  NOT DISTINCT FROM … AND NOT <in flight>`; a missing row is created). Any number of
+  replicas, a concurrent operator write and an attempt starting between the read and
+  the write are safe: at most one write lands, never over an operator's, never
+  mid-attempt. A failed tick is logged and retried on the next interval.
+- **Success marking is unchanged.** The runner stamps `updating` → `success` |
+  `failed` exactly as above (target-scoped); the source column is carried through
+  untouched.
+- **Rollout — every writer first.** Turn `RUNNER_FOLLOW_SERVER_VERSION` on only once
+  **every** `earmark mcp` replica (every server that serves `POST /api/v1/runner/update`
+  or the dashboard) runs a release that has it, i.e. ≥ the one that added migration
+  00021. A server predating 00021 writes `desired_runner_version` without touching
+  `desired_runner_version_source`, so an operator request made through it over a
+  follower-owned target keeps the `follow` marker and the follower can overwrite it
+  (operator precedence lost). The follower narrows this where it can: a value under a
+  `follow` marker that is not a `vX.Y.Z` release tag (a commit SHA) is one it could
+  never have written, so it is treated as a legacy writer's (an operator's) and left
+  alone. An older **release tag** pinned through a legacy server, though, is
+  indistinguishable from the follower's own target and is replaced by the newer
+  server release. Enable following in
+  a separate change after the upgrade has rolled out. The chart's mcp Deployment is
+  single-replica by default; its rolling update overlaps the old and new pod briefly,
+  and the follower's first write happens only after the new pod's startup tick, so the
+  only exposure is an operator write through the old pod in that overlap window.
+- **Readers.** `GET /api/v1/asr/control` returns `desiredRunnerVersionSource`;
+  `GET /api/v1/status` and `POST /api/v1/runner/update` return `runnerUpdate.desiredSource`
+  (§2.12); the Models page notes "(following the server release)". The runner logs the
+  source when it starts an update; its decision does not depend on it, so runners that
+  predate 00021 follow too.
+
+**What does not follow.** Self-update replaces `runner/runner.py` and nothing else.
+Everything the runner host's deployment tooling installs stays at whatever that tooling
+last applied: the Python venv and its packages (a `runner.py` that needs a new
+dependency cannot self-update into it — its `--self-check` fails the import and the
+update ends `failed`, the running file untouched), the gpu-arbiter gate helper, the
+stop/reap helpers, and the service wrapper's configuration and environment. A
+self-update **rollback to a runner tag that predates the HTTP API** (§2.12.3) on a host
+in HTTP mode silently falls back to `DATABASE_URL` if that is still set in the service
+env — it ignores `EARMARK_API_URL` / `EARMARK_RUNNER_TOKEN` and talks to Postgres
+directly again. With `DATABASE_URL` removed (the cutover step), such a candidate cannot
+even import (it reads `DATABASE_URL` at import time), so its `--self-check` fails and
+the update ends `failed` with the running file untouched. Remove `DATABASE_URL` after
+the HTTP cutover.
+
 #### gpu-arbiter yield — `runner_control.arbiter_yield` (migration 00018)
 
 `arbiter_yield` is gpu-arbiter's **own** request that the ASR runner step off the GPU (a
@@ -653,7 +822,10 @@ only reads it — `/api/v1/status` `pipeline.arbiterYield` / `arbiterYieldAt` ("
 gpu-arbiter"). **Deploy order:** an earmark release containing 00018 and a runner pin bump in
 homelab-ansible (`asr_runner_windows_source_ref`) first; the `gpu_gate` change that writes
 `arbiter_yield` ships with or after that pin bump, never before (the gate does not tolerate a
-schema without the column).
+schema without the column). The gate's `resume`, `busy` and `heartbeat-age` are
+also served over HTTP (`POST /api/v1/asr/arbiter/resume`, `GET /api/v1/asr/control`,
+§2.12.3), with the same transaction and timeouts, for a gate configured with the
+runner API's credentials.
 
 #### GPU phase control + self-parking — `runner_control.phase`
 
@@ -1348,9 +1520,12 @@ there is no other schema code. The version is recorded in `goose_db_version`.
 | 12 | `00012_model_settings.sql` | `model_settings` (one row per AI step overriding its env model, §2.20) and the append-only `model_setting_events` history (an append-only trigger refuses UPDATE/DELETE). Two new tables; no ALTER, no lock on an existing table, nothing backfilled — an empty `model_settings` is exactly the env behaviour. |
 | 14 | `00014_finding_labels_scorecard.sql` | Model quality over time (§2.15 "Labels and scorecards"): the append-only `finding_labels` table (UPDATE/DELETE refused by a row trigger, TRUNCATE by a statement trigger; generated `correction_key` and `target`), the `finding_correction_key()` function (13's `correction_key` expression verbatim), and the read-only views `finding_label_current`, `recipe_scorecard` and `decide_scorecard`. One new table, three views, two functions; no ALTER, no backfill, no lock beyond the ACCESS SHARE a view takes (`lock_timeout` 5s). Down refuses while `finding_labels` has rows unless the session sets `earmark.allow_data_loss = 'on'`. |
 | 15 | `00015_decide_duplicates.sql` | The decide step records agreement and conflict (§2.17 "Version history", §2.19 "Agreeing and conflicting findings"): `finding_events.outcome` gains `duplicate` (a duplicate decision must name its representative), and `finding_events.related_finding_id` — a plain column, no foreign key on the append-only log — names a duplicate's representative or an `overlap_dup` loser's winner, with a partial index. Locks only `finding_events` (ACCESS EXCLUSIVE, `lock_timeout` 5s); no rewrite. The representative CHECK is added `NOT VALID`, so Up after an opted-in Down (which keeps the append-only log's `duplicate` decisions and drops their pointer) succeeds. Down refuses while any event names a related finding unless `earmark.allow_data_loss = 'on'`, and restores the old outcome CHECK `NOT VALID` (recorded `duplicate` decisions are kept). Its Down takes the lock before the refusal check. 14 (jedwards1230/earmark#193) must be merged first (versions are applied strictly in order). |
-| 17 | `00017_asr_pilot.sql` | The second-ASR pilot (§1.11): `pilot_transcripts` (one row per track × model × revision × scope, written by `runner/pilot.py`; `production_transcript_id` → `transcripts(id) ON DELETE CASCADE`) and `finding_asr_votes` (one asr_vote per finding × pilot transcript — `heard_replacement`, `heard_original`, `neither`, `unmappable` or `style_only` — written by `earmark asr-pilot vote --yes`; cascades from both the finding and the pilot transcript). Two new tables, no ALTER, no backfill; the two foreign keys take SHARE ROW EXCLUSIVE on `transcript_findings` then `transcripts`, locked up front (`lock_timeout` 5s) in the order that cannot deadlock against a requeue (which row-locks transcripts, writes findings, then deletes transcripts). Down refuses while `pilot_transcripts` has rows unless `earmark.allow_data_loss = 'on'`. |
+| 17 | `00017_asr_pilot.sql` | The second-ASR pilot (§1.11): `pilot_transcripts` (one row per track × model × revision × scope, written by `runner/pilot.py`; `production_transcript_id` → `transcripts(id) ON DELETE CASCADE`) and `finding_asr_votes` (one asr_vote per finding × pilot transcript — `heard_replacement`, `heard_original`, `neither`, `unmappable` or `style_only` — written by `earmark asr-pilot vote --yes`; cascades from both the finding and the pilot transcript). Two new tables, no ALTER, no backfill; the two foreign keys take SHARE ROW EXCLUSIVE on `transcript_findings` then `transcripts`, locked up front (`lock_timeout` 5s) in the order that cannot deadlock against a requeue (which row-locks transcripts, writes findings, then deletes transcripts). Down refuses while `pilot_transcripts` has rows unless `earmark.allow_data_loss = 'on'`. `pilot_transcripts` is replaced by `pilot_texts` in 23. |
 | 18 | `00018_runner_arbiter_yield.sql` | (Version 16 is unused: it was planned for this migration, which merged after 17.) gpu-arbiter's own yield request (§1.4 "gpu-arbiter yield"): `runner_control.arbiter_yield BOOLEAN NOT NULL DEFAULT false` and `arbiter_yield_at TIMESTAMPTZ`, both `ADD COLUMN IF NOT EXISTS` (Down `DROP COLUMN IF EXISTS`). A constant default rewrites nothing; ACCESS EXCLUSIVE on the one-row `runner_control` only, `lock_timeout` 5s. |
 | 19 | `00019_finding_events_detail.sql` | The audio-vote rung's audit record (§2.17 "Version history", §2.19 "Audio-vote rung"): `finding_events.detail JSONB`, nullable, with `CHECK (detail IS NULL OR jsonb_typeof(detail) = 'object')` added `NOT VALID` (every existing row is NULL, so a validating scan under the lock would prove nothing). No default, no rewrite, no backfill; neither statement is `IF NOT EXISTS`-guarded (goose applies the version once, in one transaction); ACCESS EXCLUSIVE on `finding_events` for a moment, `lock_timeout` 5s; the append-only triggers are row triggers and do not fire for DDL. Ends 17's "nothing reads it in decide": the rung reads `finding_asr_votes`. Down refuses while any row carries a detail unless `earmark.allow_data_loss = 'on'`. |
+| 21 | `00021_runner_desired_version_source.sql` | (There is no version 20; goose allows gaps, as with 16. Versions are applied in order, so merge order is jedwards1230/earmark#242 → #243 (this, 21) → #244 (22) → #245 (23).) Who set the runner's desired version (§1.4 "Following the server version"): `runner_control.desired_runner_version_source TEXT`, nullable, `CHECK (… IS NULL OR … IN ('operator','follow'))`, `ADD COLUMN IF NOT EXISTS` (Down `DROP COLUMN IF EXISTS`). No default, no rewrite, no backfill — `NULL` reads as an operator's (or no) request. ACCESS EXCLUSIVE on the one-row `runner_control` only, `lock_timeout` 5s. |
+| 22 | `00022_runner_reports.sql` | The runner self-report (§1.12): `runner_reports` — the latest report per runner identity (`runner` PK, `version`, `host`, `pid`, `started_at`, `gpu`/`last_error` JSONB objects, `log_tail` JSONB array, `reported_at`) plus `runner_reports_reported_at_idx`. New table only: no ALTER, no lock on an existing table, nothing backfilled (`lock_timeout` 5s by convention). Down drops it without a guard — every row is re-sent by the next heartbeat. Versions apply strictly in order and there is no version 20 (goose allows gaps), so the merge order is jedwards1230/earmark#242 → #243 (21) → #244 (this, 22) → #245 (23). |
+| 23 | `00023_pilot_texts.sql` | (Follows 21 and 22, jedwards1230/earmark#243 and #244.) Retires the second-ASR pilot's bulk (§1.11): `pilot_texts` (`id` = the `pilot_transcripts` id, `file_path`, `production_transcript_id` → `transcripts(id) ON DELETE CASCADE`, `model_id`, `model_revision`, `scope` with 17's CHECK, `raw_text`, `created_at`; 17's unique key and production index) filled from `pilot_transcripts` verbatim, so the spelling pass reads the same rows; `finding_asr_votes.model_revision TEXT NOT NULL` (and `model_id`) set from each vote's pilot row; the votes' foreign key moves from `pilot_transcripts` to `pilot_texts` (same ids, `ON DELETE CASCADE`); `DROP TABLE pilot_transcripts` (547 MB, 415 MB of it segments; the files are returned at once). Locks `transcripts`, `pilot_transcripts`, `finding_asr_votes` ACCESS EXCLUSIVE up front, in that order (dropping a table with a foreign key locks the referenced table's RI triggers; a requeue locks `transcripts` first), `lock_timeout` 5s; readers of `transcripts` wait for the ~100 MB copy (about 2 s on a local disk). Down recreates `pilot_transcripts` empty with 17's schema and foreign key, and refuses while `pilot_texts` or `finding_asr_votes` has rows unless `earmark.allow_data_loss = 'on'` (then the votes are deleted); the data is in the nas-1 dump named in the file. |
 
 **Rules.** Schema changes are new numbered files; a migration that has shipped
 is never edited. **Migrations are merged and deployed strictly in version
@@ -1780,7 +1955,10 @@ CREATE INDEX fn_calls_recipe_id_idx ON fn_calls (recipe_id, created_at);
 - **Cache.** The partial unique index admits one successful, non-cached row
   per `(fn, prompt_sha256, model_alias, input_sha256)`; that row is the cache
   entry. Writers insert with `ON CONFLICT … DO NOTHING` (`db.InsertFnCall`), so
-  an input is never paid for twice and log rows are never updated.
+  an input is never paid for twice and log rows are never updated — with one
+  documented exception: `earmark prune-fn-calls` overwrites the `input` and
+  `output` of old cache-hit rows (below, "Pruning cache-hit bodies"); no other
+  column and no non-hit row is ever updated.
 - **Serving** (`db.LookupFnCache`) returns that row only when its
   `model_resolved` is the expected model (the registry's `expected_model`,
   else the alias), compared without case or a route prefix
@@ -1789,7 +1967,9 @@ CREATE INDEX fn_calls_recipe_id_idx ON fn_calls (recipe_id, created_at);
   'model_fallback'` and its output kept, which also keeps it out of the cache
   slot; the caller still receives it, flagged as a fallback.
 - **A served call is still logged**, as its own row with `cache_hit = true`
-  and `cached_from` set, so the table counts every call.
+  and `cached_from` set, so the table counts every call. The row copies both
+  bodies from the served row; once pruned (below) it holds a marker instead,
+  and its bodies are read from its `cached_from` row.
 - **Errors** are logged with `error_class` and no output; they are never
   served. `error_class` is a bounded label: the HTTP status (`422`, `429`,
   `503`…), `timeout`, `canceled`, `invalid_reply` (a 200 that does not answer
@@ -1815,6 +1995,66 @@ CREATE INDEX fn_calls_recipe_id_idx ON fn_calls (recipe_id, created_at);
 - `recipe_id` is the call's recipe, registered (insert-if-absent) before the
   row is written. No prompt or completion text is stored outside `input` /
   `output`.
+
+**Pruning cache-hit bodies — `earmark prune-fn-calls`.** A cache-hit row's
+bodies are a byte-for-byte copy of its `cached_from` row's, and nothing reads
+them: `db.LookupFnCache` serves only non-hit rows, the aggregates
+(`recipe_scorecard`, `decide_scorecard`, `db.FnRoleActivity`, `earmark models
+report`) count rows and metadata, and the audit trail (§2.12.2) never serves
+`input`/`output`. On the live database (2026-12-01) 62,980 of 158,669 rows were
+such hits, holding ~51–54 MB of the table's 321 MB. The command overwrites both
+bodies of a row with the marker `{"pruned": "cache_hit; body on cached_from
+row"}` (`db.FnCallPrunedMarker`) when, and only when:
+
+```sql
+c.cache_hit AND c.cached_from IS NOT NULL AND c.error_class IS NULL
+AND c.created_at < <now() - --older-than> AND c.input <> <marker>
+AND EXISTS (SELECT 1 FROM fn_calls s WHERE s.id = c.cached_from
+            AND NOT s.cache_hit AND s.error_class IS NULL AND s.output IS NOT NULL
+            AND s.input <> <marker>
+            AND s.input = c.input AND s.output = c.output)
+```
+
+The last line makes the marker's claim checked rather than assumed: the
+writers copy both bodies, but nothing in the schema enforces it, so a hit
+whose bodies differ from its source's keeps them.
+
+- **Never a source row, never a delete.** A non-hit row's `output` is the cache
+  entry: NULLing or replacing it would make the lookup miss, and the next paid
+  answer for the key would then be dropped by `ON CONFLICT DO NOTHING` — the
+  slot poisoned for good. Rows are never deleted: `fn_calls.cached_from`,
+  `finding_events.fn_call_id`, `transcript_findings.fn_call_id` and
+  `chunk_scan.fn_call_id` all reference `fn_calls` (`ON DELETE NO ACTION`), and
+  the scorecards count rows. Every metadata column — id, key, model, recipe,
+  tokens, cost, latency, `cache_hit`, `cached_from`, `created_at` — is kept, so
+  every count, cost and the audit trail read the same before and after.
+- **A row that references a pruned hit** (a decide event's `fn_call_id` is
+  the hit row when the decision was served from cache) finds the call's
+  bodies on that row's `cached_from` row.
+- **Dry run by default**: one aggregate — rows and `sum(pg_column_size)` of
+  `input`/`output` per `fn`, the id range, the cutoff — and nothing written.
+  `--yes` applies: `max(id)` and the cutoff (database clock) are pinned at the
+  start, then the walk goes over the primary key in windows of `--batch` ids
+  (default 5000), one short transaction each (`SET LOCAL lock_timeout = '5s'`,
+  `statement_timeout = '30s'`), and runs `VACUUM (ANALYZE) fn_calls` outside a
+  transaction every `--vacuum-every` updated rows (default 20000) and at the end
+  (`--no-vacuum` skips it). The VACUUM gets a session `lock_timeout` of 5 s
+  (reset before its connection returns to the pool), and a failed VACUUM is
+  reported without stopping the prune. `--older-than` defaults to `24h`. Ctrl-C stops
+  between windows; a committed window stays committed, and a re-run skips
+  pruned rows (the marker), so it is idempotent. The report gives rows updated
+  and body bytes before/after (as stored, an estimate) and the table's size.
+- **Space.** The UPDATE plus VACUUM makes the old bodies' space (heap and TOAST)
+  reusable by new rows; the file does not shrink. `pg_repack` / `pg_squeeze` are
+  not available on the CNPG image. Shrinking is an optional **manual
+  maintenance-window step, not part of the CLI**: `VACUUM (FULL, ANALYZE)
+  fn_calls` rewrites the table under an ACCESS EXCLUSIVE lock (est. 10–60 s at
+  ~320 MB). While it runs it blocks every cache lookup and `fn_calls` write
+  (decide, scan and the judge stall), audit reads of `fn_calls`, and the
+  foreign-key checks of inserts into `finding_events`, `transcript_findings`
+  and `chunk_scan`. Run it only when no step run is live
+  (`earmark audit step_runs -f status=running` empty) and nothing is judging,
+  and with a `lock_timeout` so it gives up rather than queue behind a reader.
 
 #### Chunk scan — `chunk_scan`
 
@@ -1951,11 +2191,12 @@ CREATE INDEX step_runs_started_at_idx ON step_runs (started_at DESC, id DESC);
 | `eval_sample` / `eval_book` | `write` with `--write` | `--sample N` / NULL | `evaluated`, `errors`, `findings` | `asking <model>` |
 | `eval_backfill` | `write` with `--write` | NULL (`--limit` counts latched transcripts, not visited ones) | one per visited transcript: `latched`, `failed`, `not_embedded`, `skipped`; plus `chunks`, `chunk_errors`, `findings` | `judging <file> · asking <model>` |
 | `eval_rejudge` | `write` with `--write` | NULL | one per judge call (chunk): `judged`, `cached`, `failed`, each tick adding the call's reported cost; per transcript `transcripts_complete` / `transcripts_partial` / `transcripts_failed` / `transcripts_skipped`, plus `findings` (rows inserted) | `asking <model>` |
-| `asr_vote` | `write` with `--yes`, else `dry_run` | NULL | one per held finding voted: `heard_replacement`, `heard_original`, `neither`, `unmappable`; plus `written` (rows upserted, `--yes`) and `tracks_skipped` (no production or pilot segments) | `track i/n` |
-| `asr_pilot` | `write` (written by `runner/pilot.py` itself; `--dry-run`, `--bench` and `--self-check` record nothing) | the tracks to do | `tracks_written`, `tracks_failed`, `tracks_skipped`, `windows`, `degenerate`, `audio_sec`, `rtfx` (rounded; wall clock incl. decode), `eta_sec` (full scope only) | `loading model`, then `track i/n · W windows · D degenerate · rtfx R · eta T`. Closed `done`, `failed` (a track failed, or an error), or `cancelled` (gaming via gpu-arbiter, or `PILOT_STOP_FILE`) |
 
 `done` counts finished items; `cost_usd` sums the calls' reported cost
-(cached calls are free).
+(cached calls are free). Older rows also carry the steps `asr_vote`
+(`earmark asr-pilot vote`) and `asr_pilot` (`runner/pilot.py`), both retired
+with migration 23 (§1.11); their counters are documented in this section as
+of v0.51.0.
 
 **`duplicate` and `duplicates` are two different counters of a decide run**
 (`internal/decide/run.go` `tickOutcome`, `apply.go` `Apply`):
@@ -2010,237 +2251,185 @@ Prometheus series `earmark_step_run_items_total{outcome="duplicate"}` and
 - **Reads** are two index-backed `LIMIT` queries (`db.StepRuns`): the open
   runs newest first (partial index), and the newest other runs.
 - `DEBUG_DB_RESET` drops the table with the rest (§1.8).
-### 1.11 Second-ASR pilot — `pilot_transcripts`, `finding_asr_votes`
+### 1.11 Second-ASR pilot (retired) — `pilot_texts`, `finding_asr_votes`
 
-A pilot runs a second ASR model over tracks that already have a production
-transcript: IBM Granite Speech 4.1 2B (base, `ibm-granite/granite-speech-4.1-2b`,
-plain ASR, 90 s windows, at most 120 s — longer windows re-read and drop speech) and NVIDIA Canary-Qwen 2.5B (≤ 40 s
-windows). The pilot measures each against production (`parakeet-tdt-1.1b`) and
-records, for each held finding, which reading the second model heard. **Pilot
-output never touches production**: no `transcripts` row, no job, no chunk, no
-embedding. The `should_apply` decide recipe reads neither table; its apply
-policy and evidence kinds are unchanged (§2.19). The votes are read by the
-**audio-vote rung** (`earmark decide --audio-vote`, §2.19 "Audio-vote rung"):
-a separately registered decide recipe that decides held findings on which
-every configured pilot model agrees. It counts a vote only under its
-configured rule (`detail.rule`), by a configured `(model_id, model_revision)`
-(the revision is `pilot_transcripts.model_revision`), and against the
-finding's current `chunk_text_sha256`.
+The second-ASR pilot ran two more ASR models over tracks that already had a
+production transcript — IBM Granite Speech 4.1 2B (`ibm-granite/granite-speech-4.1-2b`)
+and NVIDIA Canary-Qwen 2.5B (`nvidia/canary-qwen-2.5b`) — and recorded, for
+each held finding, which reading each model heard. It is **finished**. Its
+writer (`runner/pilot.py`) and its tooling (`earmark asr-pilot vote` /
+`report`) were removed with migration 23, which replaced the 547 MB
+`pilot_transcripts` table with `pilot_texts`: only what the decide step still
+reads. Nothing writes either table any more. Pilot output never touched
+production: no `transcripts` row, no job, no chunk, no embedding.
+
+Two decide readers remain:
+
+- the **spelling pass** (§2.19 "One spelling per book") reads `pilot_texts`
+  through `db.StreamPilotText`: the newest `full`-scope row per (track,
+  model), by `created_at` then `id`, in `id` order;
+- the **audio-vote rung** (§2.19 "Audio-vote rung") reads
+  `finding_asr_votes` through `db.AudioVoteWork` / `db.CurrentASRVotes`. It
+  counts a vote only under its configured rule (`detail.rule`), by a
+  configured `(model_id, model_revision)` — the vote row's own columns — and
+  against the finding's current `chunk_text_sha256`.
 
 ```sql
-CREATE TABLE pilot_transcripts (
-    id                       BIGSERIAL   PRIMARY KEY,
-    file_path                TEXT        NOT NULL,   -- = transcription_jobs.file_path
+CREATE TABLE pilot_texts (                       -- migration 23; one row per former pilot_transcripts row
+    id                       BIGINT      PRIMARY KEY,  -- = the pilot_transcripts id (no sequence: nothing inserts)
+    file_path                TEXT        NOT NULL,     -- = transcription_jobs.file_path
     production_transcript_id UUID        NOT NULL REFERENCES transcripts (id) ON DELETE CASCADE,
-    backend                  TEXT        NOT NULL,   -- granite | canary
-    model_id                 TEXT        NOT NULL,   -- HF model id
-    model_revision           TEXT        NOT NULL,   -- HF commit sha
+    model_id                 TEXT        NOT NULL,     -- HF model id
+    model_revision           TEXT        NOT NULL,     -- HF commit sha
     scope                    TEXT        NOT NULL DEFAULT 'full' CHECK (scope IN ('full', 'findings')),
-    window_sec               DOUBLE PRECISION,
-    has_word_times           BOOLEAN     NOT NULL,
-    segments                 JSONB       NOT NULL CHECK (jsonb_typeof(segments) = 'array'),  -- §1.2.1 shape
     raw_text                 TEXT        NOT NULL,
-    audio_sec DOUBLE PRECISION, wall_sec DOUBLE PRECISION, rtfx DOUBLE PRECISION,  -- rtfx = audio_sec / wall_sec
-    peak_vram_mib INTEGER, peak_reserved_mib INTEGER, -- torch max allocated / reserved, per track
     created_at               TIMESTAMPTZ NOT NULL DEFAULT now(),
     UNIQUE (file_path, model_id, model_revision, scope)
 );
 CREATE TABLE finding_asr_votes (
     id                  BIGSERIAL   PRIMARY KEY,
     finding_id          UUID        NOT NULL REFERENCES transcript_findings (id) ON DELETE CASCADE,
-    pilot_transcript_id BIGINT      NOT NULL REFERENCES pilot_transcripts (id) ON DELETE CASCADE,
-    model_id            TEXT        NOT NULL,
+    pilot_transcript_id BIGINT      NOT NULL REFERENCES pilot_texts (id) ON DELETE CASCADE,  -- the pilot row voted against
+    model_id            TEXT        NOT NULL,        -- = that pilot row's model_id
     chunk_text_sha256   TEXT,                        -- the chunk revision voted against
-    span_start_sec DOUBLE PRECISION, span_end_sec DOUBLE PRECISION,  -- the span's production word times (float8: float4 is ~4 ms coarse 10 h in)
+    span_start_sec DOUBLE PRECISION, span_end_sec DOUBLE PRECISION,  -- the span's production word times
     vote                TEXT        NOT NULL CHECK (vote IN ('heard_replacement', 'heard_original', 'neither', 'unmappable', 'style_only')),
     heard_text          TEXT,                        -- as the pilot wrote it (case + punctuation kept)
     detail              JSONB       NOT NULL DEFAULT '{}' CHECK (jsonb_typeof(detail) = 'object'),
     created_at          TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at          TIMESTAMPTZ NOT NULL DEFAULT now(),
+    model_revision      TEXT        NOT NULL,        -- migration 23: = that pilot row's model_revision
     UNIQUE (finding_id, pilot_transcript_id)
 );
 ```
 
-- **Writer of `pilot_transcripts`**: `runner/pilot.py` only
-  (jedwards1230/earmark#213). It skips a `(file_path, model_id,
-  model_revision, scope)` that is already present. `--force` deletes that
-  row, and by cascade its votes, then inserts a new one.
-  - Scope `full` is the whole track.
-  - Scope `findings` is only the windows around held findings. Its segments
-    carry absolute track times, and `audio_sec` is the sum of the window
-    lengths.
-  - Both models emit window-level text: one segment per window,
-    `has_word_times = false`, and words with no `start`/`end` keys.
+- **`pilot_texts`** keeps the `pilot_transcripts` ids, text, scope and
+  timestamps verbatim, so the spelling pass reads exactly what it read
+  before. Scope `full` is the whole track; `findings` rows (only the windows
+  around held findings) are kept because votes point at them, and the
+  spelling pass skips them. Segments, backend, window, timing and VRAM
+  columns were dropped: the whole table as of 2026-12-01 (8,190 rows) is on
+  nas-1 at `/mnt/tank-hdd/backups/earmark/pilot_transcripts-20261201.dump`
+  (`pg_dump -Fc`, sha256
+  `4fef137b3498d247dd3831f2ba4f14cad73248f902c724d54161cb57364facb5`).
+- **`finding_asr_votes.pilot_transcript_id`** is kept as named (it is in the
+  audio-vote rung's `finding_events.detail` snapshots, §2.19) and now
+  references `pilot_texts (id)` — the same ids. `model_id` and
+  `model_revision` are the pilot row's, copied by migration 23, so the rung
+  reads them without a join.
+- **Vote vocabulary** (`internal/asrpilot`): `heard_replacement` /
+  `heard_original` — the model heard that reading at the finding's span;
+  `neither`; `unmappable` — the span could not be placed in time
+  (`detail.reason`); `style_only` — a case, punctuation or spelling-variant
+  correction, what was heard in `detail.style_vote`, never counted as
+  agreement on the word. `detail.rule` names the vote procedure
+  (`asr_vote@v2`, earlier `asr_vote@v1`); its full specification is this
+  section as of v0.51.0.
 - **Lifetime: a requeue deletes the pilot data.** A requeue (§1.4) supersedes
-  the findings and deletes the production transcript. `ON DELETE CASCADE`
-  then deletes that track's pilot transcripts **and their votes**. They are
-  not archived, because a pilot measured against text that no longer exists
-  measures nothing. **`earmark requeue` prints a warning with the number of
-  pilot transcripts and votes it will delete** (`db.PilotRowsForJobs`), in the
-  preview and before `--yes` applies, so they can be backed up first. The
-  dashboard's requeue buttons do not warn. Re-run the pilot after the new
-  transcript lands. A
-  finding's votes are deleted with the finding.
-- **Reads are bounded.**
-  - Metadata comes in pages of ≤ 100 (`db.PilotTranscripts`).
-  - Segments are read one pilot transcript at a time.
-  - Production segments go through `db.GetTranscriptSegments`, one track at a
-    time.
+  the findings and deletes the production transcript; `ON DELETE CASCADE`
+  then deletes that track's `pilot_texts` rows **and, through them, their
+  votes**. They are not archived and can no longer be recomputed.
+  **`earmark requeue` prints a warning with the number of pilot texts and
+  votes it will delete** (`db.PilotRowsForJobs`), in the preview and before
+  `--yes` applies, so they can be backed up first. The dashboard's requeue
+  buttons do not warn. A finding's votes are deleted with the finding.
+- **Rolling back migration 23** recreates `pilot_transcripts` empty (17's
+  schema) and refuses while `pilot_texts` or `finding_asr_votes` has rows,
+  unless the session sets `earmark.allow_data_loss = 'on'`; it then deletes
+  the votes too (17's foreign key cannot hold without their pilot rows).
+  Restore the table with `pg_restore --data-only -t pilot_transcripts` from
+  the dump above.
 
-**`earmark asr-pilot vote --model <model_id> [--revision R] (--asin A,… | --book-dir D) [--limit N] [--yes]`**
-votes on every **held** finding of the selected tracks. A finding is held
-when `patch_state = 'proposed'` and its latest unrevoked decision is a
-`hold`. A later reject or apply ends the hold; revoking that later decision
-brings the hold back.
+### 1.12 Runner self-report — `runner_reports` (migration 22)
 
-- Findings are read in pages of 100 per track.
-- One pilot transcript is used per track: scope `full` over `findings`, then
-  the newest.
-- Without `--revision`, the model must have only one revision in scope.
-- Dry-run unless `--yes`: it prints counts, reasons and a sample. `--yes`
-  upserts on `(finding_id, pilot_transcript_id)`.
-- The run is recorded in `step_runs` as `asr_vote` (§1.10).
+Checking the GPU host needs no remote shell. A runner in **HTTP mode**
+(§2.12.3) carries a self-report on its liveness heartbeat
+(`POST /api/v1/asr/heartbeat`, every poll cycle): who and where it is, the GPU
+it sees, its latest failure, and its most recent WARNING-and-above log lines.
+The server keeps the **latest copy per runner identity** and serves it
+read-only: a summary per runner in `GET /api/v1/status` (`runnerReports[]`)
+and the full report, log tail included, at `GET /api/v1/runner/report`
+(§2.12). A runner in DB mode sends nothing new; its row never appears.
 
-The vote rule is `asr_vote@v2` (`internal/asrpilot`), recorded in
-`detail.rule`:
+```sql
+CREATE TABLE runner_reports (
+    runner      TEXT        PRIMARY KEY
+                            CHECK (char_length(runner) BETWEEN 1 AND 200), -- RUNNER_IDENTITY
+    version     TEXT,        -- the heartbeat's version: the tag the runner runs
+    host        TEXT,        -- the runner host's hostname
+    pid         BIGINT,      -- the runner's process id
+    started_at  TIMESTAMPTZ, -- when the runner process started
+    gpu         JSONB CHECK (gpu IS NULL OR jsonb_typeof(gpu) = 'object'),
+    last_error  JSONB CHECK (last_error IS NULL OR jsonb_typeof(last_error) = 'object'),
+    log_tail    JSONB NOT NULL DEFAULT '[]' CHECK (jsonb_typeof(log_tail) = 'array'),
+    reported_at TIMESTAMPTZ NOT NULL DEFAULT now()  -- the server's clock at the last report
+);
+CREATE INDEX runner_reports_reported_at_idx ON runner_reports (reported_at DESC);
+```
 
-1. **Locate.** First check that `chunk_text_sha256` still matches the chunk's
-   pristine text `COALESCE(source_text, text)`. `anchor_offset` is the judge's
-   *self-reported* rune index and is often wrong (§2.17). It is used when
-   `original_text` is really there (`detail.anchor = offset`). Otherwise
-   `original_text` must occur exactly once in the chunk (`unique`; overlapping
-   matches count). More than one match with a missed offset is `unmappable`
-   (`anchor_ambiguous`): the judge's occurrence index is self-reported too and
-   is not trusted to pick one.
-2. **Span → words.** The chunk is whole segments joined by one space, the
-   same mapping decide uses (§2.19). Starting from the first segment that
-   begins at the chunk's `start_sec`, the joined segment texts must reproduce
-   the chunk exactly. The span's rune range then picks segment fields.
-   - Each field is timed by the word at the same position.
-   - When a segment's words do not pair one to one with its fields, the time
-     is interpolated by rune position (`detail.prod_times`).
-   - `[t0, t1]` runs from the first word's start to the last word's end and is
-     stored as `span_start_sec`/`span_end_sec`. The finding's own
-     `start_sec`/`end_sec` cover the whole chunk.
-   - A span inside a word is widened to the whole words. Those words are
-     compared as production wrote them and with the correction substituted in
-     (`detail.span_replaced`).
-3. **Pilot window.**
-   - For a pilot with word times: the pilot words overlapping
-     `[t0 − 3 s, t1 + 3 s]`.
-   - Otherwise (both current models): the pilot windows overlapping
-     `[t0 − 0.5 s, t1 + 0.5 s]`.
+- **`gpu`** — `{"name", "vramUsedMb", "vramTotalMb", "utilPercent"}`, each
+  nullable (whatever the probe could read), or NULL when the runner could not
+  read the GPU at all. VRAM is device-wide (other processes included).
+- **`last_error`** — `{"message", "at", "kind"}`: the runner's latest failure
+  since it started, or NULL. `kind` is `job_failed` (a permanent failure marked
+  a job failed), `job_transient` (a job was released transiently after its
+  retries were spent) or `claim_loop` (a poll cycle's control read or claim
+  failed — an API outage, a rejected token, an unreachable database). `at` is
+  the runner's clock, RFC 3339.
+- **`log_tail`** — `[{"at", "level", "logger", "message"}, …]`, oldest first:
+  the runner's last ≤ 50 log records at WARNING and above.
 
-   Those tokens are aligned with the production tokens of the same time range
-   by a **Myers O((N+M)·D) diff**. It is cheap even for 540 s windows of ~1500
-   words, with at most 5000 tokens a side (`window_too_large`) and 1500
-   differing tokens (`align_too_different`). The pilot tokens between the
-   nearest exactly agreeing words left and right of the span are what it
-   heard. A side with no agreeing word is bounded by the span's own columns,
-   widened past adjacent pilot-only columns ("bell rose" heard for
-   "belrose"). The method is
-   `segment_align` or `time_align`. A pilot with word times and no agreeing
-   neighbour falls back to its words with a midpoint in `[t0, t1]`
-   (`time_only`).
-4. **Compare**, on normalised text (as for the WER below): equal to the
-   replacement gives `heard_replacement`; equal to the original gives
-   `heard_original`.
-   - Text that is equal once spaces are ignored counts too.
-   - Otherwise the normalised similarity (1 − Levenshtein / max length) must
-     reach 0.8 and lead the other reading by 0.1; if not, the vote is
-     `neither`.
-   - When the original, the replacement and the heard text share leading or
-     trailing words, the same test is run again on the **differing core**
-     without them (`detail.core`, with its own similarities). Shared words
-     score for both readings, so left in they let a heard third word one
-     letter from one reading win ("person would voluntarily" heard for
-     "person voluntarily" → "person could voluntarily"). A `heard_*` vote
-     must pass both tests and vote the same way in each; otherwise it is
-     `neither`. The core test therefore only removes votes: scored alone,
-     its shorter texts would add some.
-   - A core empty on one side is a pure insertion or deletion. There is no
-     competing reading for a margin to beat, so anything short of an exact
-     match is `neither` (`heard_other`).
-   - `asr_vote@v1` ran only the whole-span test.
-   - A case/punctuation-only correction is compared case-sensitively when the
-     pilot writes case (≥ 1% of its words carry an uppercase letter). If it
-     does not, the vote is `unmappable` (`case_only_uncased_pilot`).
-5. **Cap.** A `heard_*` vote needs an exactly agreeing word on at least one
-   side of the span and word-timestamped production words. Without them it is
-   recorded as `neither`: `capped_no_anchor` (every `time_only` vote) or
-   `capped_interpolated_times`, with `detail.uncapped_vote`.
-6. **Style-only corrections** are counted apart. These are corrections that
-   change only case or punctuation, or a spelling variant: a listed pair such
-   as grey/gray, a British/American suffix (colour/color, realise/realize,
-   centre/center, travelled/traveled, defence/defense). There is no generic
-   short-word edit rule: pain/pan, mail/male and ned/ted are real
-   substitutions and are voted on normally. Their vote is `style_only`, what was heard goes in
-   `detail.style_vote`, and `detail.style_only`/`vote_method`
-   (`style_case_sensitive`, `style_variant`) are set. A `style_only` vote is
-   **never** counted as agreement on the word.
-7. **`unmappable`** whenever the span cannot be placed in time. The reason is
-   in `detail.reason`:
-   - chunk: `chunk_missing`, `chunk_changed`
-   - anchor: `anchor_not_found`, `anchor_ambiguous`
-   - segments: `chunk_not_in_segments`, `segments_do_not_reproduce_chunk`,
-     `span_has_no_words`, `no_timing`
-   - pilot: `pilot_no_coverage` (the pilot did not transcribe that window),
-     `window_too_large`, `align_too_different` (the window's texts differ in
-     more than 1500 tokens, too little in common to place the span)
+**Best-effort; liveness decides.** The heartbeat's liveness `UPDATE
+runner_control` (§2.12.3) runs first, unchanged, and alone decides the
+response. The report is decoded leniently — a report the server cannot use (a
+field of the wrong type, a `runner` outside 1–200 characters) is skipped with
+a warning — and upserted under its own 5 s deadline after the liveness stamp;
+a failed upsert is logged and the heartbeat still answers `204`. A heartbeat
+without `runner` (an older runner) writes no report.
 
-`detail` also carries the window (`window_start`/`window_end`), the
-production span text, which sides were anchored, up to 40 aligned
-`[production, pilot]` columns, the two whole-span similarities and, when shared
-end words were dropped, the compared cores and their similarities
-(`core.original`, `core.replacement`, `core.heard`, `core.sim_*`).
+**Retention.** One row per runner identity, replaced on every report
+(`reported_at = now()`). The same transaction keeps only the **20 most
+recently reported** rows: a runner without a fixed `RUNNER_IDENTITY` takes a
+new one (`earmark-runner-pid-<pid>`) on every start, and the last report of a
+runner that died is what an operator most wants to read, so rows are trimmed by
+count, never by age. Nothing else writes the table; the readers are the two
+endpoints above.
 
-**`earmark asr-pilot report [--asin A,… | --book-dir D] [--format text|json]`**
-is read-only. It only counts tracks where both the production transcript and
-the pilot transcript have segments; others are listed as skipped. Per model
-(`model_id@revision`) and scope it prints:
+**Bounds.** The runner caps every message at 1000 characters, the log tail at
+50 records and the whole report at 32 KiB serialized (dropping the oldest log
+records first); the heartbeat body limit stays 64 KiB. The server re-caps what
+it stores whatever the client sent — strings truncated (`runner`, `version`,
+`logger` and the GPU `name` 200 characters, `host` 255, `kind`/`level` 32,
+each `at` 64, each `message` 1000), the log tail to its last 50 records, NUL
+characters removed — and stores its own re-serialization, never the client's
+bytes. `startedAt` that is not RFC 3339 is stored as NULL.
 
-- tracks and audio hours;
-- **RTFx** = Σ audio_sec / Σ wall_sec;
-- **peak VRAM** = max `peak_vram_mib` / max `peak_reserved_mib`;
-- **WER vs parakeet-tdt-1.1b**: the word-level edit distance of the pilot text
-  against the production transcript, Σ errors / Σ production words. Production
-  is a reference, not ground truth.
-  - **Normalisation** (both sides): lowercase; dashes and slashes split words;
-    numerals spelt out. Integers become cardinals, years 1100–1999 and
-    2010–2099 are read in pairs, `3.5` becomes "three point five", `1,000`
-    becomes "one thousand" and `21st` becomes "twenty first". The titles
-    mr/mister, mrs/missus, dr/doctor and st/saint are folded to one form, and
-    the remaining punctuation is dropped.
-  - Still counted as errors, and stated in the output: currency/percent signs,
-    roman numerals, "and" inside spoken numbers, other abbreviations.
-  - **Full tracks** are compared in windows of about 250 reference words, cut
-    at the first segment boundary past that, in the middle of the pause. Each
-    token goes to the window that holds its time midpoint, so a 100k-word track
-    is not O(n²).
-  - For scope `findings`, only **the covered windows** (the union of the
-    pilot's segment start/end) are compared, each window on its own. This is
-    labelled `covered windows only` / `"wer_scope": "covered_windows_only"`.
-- **casing rate** (share of words with an uppercase letter) and **punctuation
-  rate** (share with a punctuation mark), plus the same rates for production.
+**Redaction (the runner's obligation).** Every string is redacted before it
+enters the runner's log buffer and again before the report leaves the
+process: the literal `EARMARK_RUNNER_TOKEN` value, `Bearer`/`Basic`/`Digest <x>`,
+URL userinfo passwords (`scheme://user:pass@` → `scheme://user:***@`), and
+`key=value`/`key: value` pairs whose key ends in `password`, `passwd`, `pwd`,
+`pass`, `secret`, `token`, `key` (so `api_key`, `AWS_SECRET_ACCESS_KEY`, `?key=`),
+`auth`, `sig`, `signature`, `cookie`, `credential(s)` or `session`
+(case-insensitive) → `key=***`. Deliberately broad: an over-masked log line is
+cheap, a leaked credential is not. A
+quoted value runs to its closing quote past backslash-escaped characters
+(`"ab\"cd"` is one value); one with no closing quote is masked to the end of
+the text. A huge message is cut to 4× the message cap before the patterns
+run, so the cut cannot expose part of a secret: the token is replaced in the
+whole text first, and URL userinfo whose `@` fell past the cut is masked to
+the end. Lone surrogates (a non-UTF-8 file name) become `?`, so a report
+always encodes. The server does not redact. Log lines still carry operational detail (book paths,
+host names), so the read endpoints are open like the other `/api/v1` reads —
+LAN-only ingress, no token (§2.12) — and the content is capped as above.
 
-Every pair of pilot models on the same track **in the same scope** is compared
-the same way, over the windows both cover. Full is compared with full and
-findings with findings, so a model with both scopes is not counted twice.
-
-From `finding_asr_votes`, counting only findings **still held** (the latest
-vote per finding and model):
-
-- held findings voted per model;
-- **resolved** (`heard_replacement` + `heard_original`), both **without**
-  style-only corrections and **with** them (adding the `style_only` votes
-  whose `style_vote` heard a reading);
-- the two-model agreement: equal votes among findings both mapped, and among
-  findings both resolved. `style_only` and `unmappable` are left out.
-
-**Never run a binary built from an unmerged branch against the production
-database**: like every command, both subcommands connect through `db.New`,
-which applies pending migrations on connect — even for a dry run or the
-read-only report.
+**GPU probe.** Cheap and best-effort: the name and VRAM from `torch.cuda`
+(`get_device_name`, `mem_get_info`) only when torch is already loaded, the
+utilization (and anything torch could not give) from `pynvml` when importable,
+else `nvidia-smi --query-gpu=utilization.gpu,memory.used,memory.total,name
+--format=csv,noheader,nounits` with a 5 s timeout; at most once per 60 s, the
+result cached in between. Any failure is `gpu: null`; it never breaks the
+heartbeat.
 
 ---
 
@@ -2539,6 +2728,8 @@ All env var names are fixed. No synonyms, no alternatives.
 | `EMBED_BATCH_SIZE` | no | `32`. Max transcripts the embed worker selects **per poll cycle** for BOTH gated-flow (`EVAL_GATES_EMBED`) passes — the eval pass and the embed pass each `… ORDER BY t.created_at ASC LIMIT $1`. Bounds the worker's per-cycle memory: an unbounded selection loads every matching transcript's `segments` JSONB into one slice, which OOM-kills the pod on a large backlog (e.g. a full re-embed after re-segmentation). The worker drains a backlog across cycles — a transcript that gets eval'd/embedded drops out of the next cycle's selection — and **loops immediately (no `pollInterval` sleep) whenever a pass returns a full batch**, so a multi-thousand-item backlog drains in back-to-back cycles rather than one batch per poll interval. Must be a **positive integer** — a non-positive or non-numeric value is fatal at startup (the OOM guard must never silently round-trip to unbounded). The ungated single-pass selection (`GetCompletedTranscripts`) is bounded by the same value but **keyset-paged** (`ORDER BY created_at, id`, `(created_at, id) > cursor`, `LIMIT`): each cycle walks every page, embedding one page before loading the next, so memory is bounded by one page while transcripts that keep failing to embed can never starve the ones behind them; the worker then sleeps `pollInterval` unless something was embedded (no hot retry of a failing transcript). |
 | `LIBRARY_COLLECTIONS` | no | JSON array describing each library root's shape, for the dashboard's author/title labels (see below). Empty → generic fallback. |
 | `CONTROL_API_TOKEN` | no | Bearer token required on the mutating control-API endpoints (§2.7). Empty → those endpoints fail closed (`503`); read endpoints are always open. |
+| `RUNNER_API_TOKEN` | no | Bearer token required on **every** ASR runner API route (`/api/v1/asr/*`, §2.12.3) — the runner's job protocol and gpu-arbiter's resume over HTTP. A separate secret from `CONTROL_API_TOKEN`; neither opens the other's routes, and `earmark mcp` **refuses to start** when both are set to the same value (the error names the two variables, never the value). Empty → every runner route fails closed (`503`) and runners stay on `DATABASE_URL`. Read by `earmark mcp` (chart: `secrets.runnerApiToken`). |
+| `RUNNER_FOLLOW_SERVER_VERSION` | no | `false`. When `true`, `earmark mcp` (HTTP transport only) makes **its own release tag** the runner's desired version: at startup and every 60 s it writes `desired_runner_version = v<X.Y.Z>`, `desired_runner_version_source = 'follow'`, `runner_update_state = 'requested'` into `runner_control`, so a release deployed to the cluster updates the runner with no runner-host re-pin (§1.4 "Following the server version"). Only a release build follows: a version that is not `X.Y.Z` / `vX.Y.Z` (a `dev` or dirty build) writes nothing. An operator request (`POST /api/v1/runner/update`, the dashboard) always wins until it is cleared. **Enable only once every `earmark mcp` replica runs a release ≥ the one that added it** (§1.4 "Following the server version", "Rollout"). Accepts `strconv.ParseBool` values; anything else is **fatal** at startup. Chart: `mcp.runnerFollowServerVersion`. |
 | `EVAL_MAX_FINDINGS_PER_CHUNK` | no | `12`. Cap on findings kept per chunk by the eval judge (highest-confidence retained; the judge over-flags). `<= 0` disables the cap. See §2.15. |
 | `EVAL_REASONING_EFFORT` | no | `auto`. The judge request's `reasoning_effort`, for every judge model. `auto`: `"none"` for local models, omitted when the model id contains `anthropic/`, `openrouter/` or `openai/` (aliases that hide the provider need `omit`); `omit`: never sent; any other value is sent verbatim. A propose model setting's `reasoning_effort` param outranks it. See §2.15. |
 | `EVAL_CHAT_TEMPLATE_KWARGS` | no | `auto`. The judge request's `chat_template_kwargs`, for every judge model. `auto`: `{"enable_thinking": false}` for local models, omitted when the model id contains `anthropic/`, `openrouter/` or `openai/` (aliases that hide the provider need `omit`); `omit`: never sent; a JSON object is sent verbatim. Anything else is a configuration error (the eval client fails to resolve). A propose model setting's `chat_template_kwargs` param outranks it. See §2.15. |
@@ -2616,7 +2807,10 @@ vars are new and **optional** — see §2.13 for the vocabulary.
 
 | Variable | Required | Default / Notes |
 |----------|----------|-----------------|
-| `DATABASE_URL` | yes | Same DSN as Go service — runner connects directly to CNPG rw endpoint |
+| `DATABASE_URL` | yes unless `EARMARK_API_URL` + `EARMARK_RUNNER_TOKEN` set | Same DSN as Go service — DB mode: the runner connects directly to the CNPG rw endpoint (or a LAN route to it). Ignored (logged once) in HTTP mode. |
+| `EARMARK_API_URL` | no | Base URL of the earmark MCP pod's HTTP surface, e.g. `https://earmark.example.com` (a trailing `/` is tolerated). With `EARMARK_RUNNER_TOKEN` it switches the runner to **HTTP mode**: every claim / heartbeat / done / fail / release / control read goes through the ASR runner API (§2.12.3) instead of Postgres. Setting exactly one of the pair is a startup (and `--self-check`) error; neither = DB mode exactly as before, so the server and the runner deploy in either order. Must be **`https://`** — the bearer token rides on every request, so `http://` is a startup and `--self-check` error unless `EARMARK_API_ALLOW_HTTP=1`. Also an error: credentials (`user:pass@`), a query (`?`) or a fragment (`#`) — the runner appends the route to the base, so either would swallow it and every call would 404 forever. The errors never echo the value. |
+| `EARMARK_RUNNER_TOKEN` | no | The bearer token for the runner API — the server's `RUNNER_API_TOKEN` (1Password `k8s-earmark-earmark-runner-token`, field `API_TOKEN`). Required with `EARMARK_API_URL` (see above). Printable ASCII without spaces only (`!`–`~`): anything else — whitespace inside it, a control character, non-ASCII — cannot be sent as a header and is a startup and `--self-check` error that never echoes the value (surrounding whitespace is trimmed). |
+| `EARMARK_API_ALLOW_HTTP` | no | `1` lets `EARMARK_API_URL` be `http://` — the token then crosses the network in cleartext (the runner logs a warning at startup). For a trusted local test setup only; any other value, or unset, refuses `http://`. |
 | `RUNNER_IDENTITY` | no | `asr-runner` (included in `claimed_by`) |
 | `RUNNER_POLL_INTERVAL_SECONDS` | no | `30` |
 | `RUNNER_HEARTBEAT_SECONDS` | no | `60` |
@@ -2689,6 +2883,7 @@ the obligation is additive and introduces no breaking change.
 |--------|---------------------|
 | DB credentials (CNPG) | `vaults/example/items/k8s-earmark-pg-credentials` |
 | S3 credentials for CNPG | `vaults/example/items/k8s-earmark-cnpg-garage-secret` |
+| Runner API token (`RUNNER_API_TOKEN` / runner `EARMARK_RUNNER_TOKEN`, §2.12.3) | `vaults/example/items/k8s-earmark-earmark-runner-token` (field `API_TOKEN`) |
 | HuggingFace token (runner) | Stored in a secrets manager (not a K8s secret — runner is a GPU/ASR host native service) |
 
 The `cnpg-garage-secret` secret provides `ACCESS_KEY_ID`,
@@ -2860,15 +3055,17 @@ actions (`/actions/*`, guarded by the `HX-Request` header). It writes the
 
 | Method | Path | Auth | Body | Result |
 |--------|------|------|------|--------|
-| `GET` | `/api/v1/status` | none | — | `200` queue/runner snapshot (JSON), incl. a `servers[]` array (name, host, role, configured, state, model, modelSize, computeMode, jobsDone; plus gpuProbed/gpuReachable/gpuState/vramUsedMb/vramTotalMb when a `gpuArbiterUrl` is configured), an `endpoints[]` array (id, type, backend, baseURL, model, options, role, state, probed, gateway, gatewayInferred — the AI endpoint registry with **liveness-only** probes, §2.14), a **`roles[]`** array (the Models page role board — see below), an `eta` object (the empirical ETA, §4: `{remainingChunks, workSeconds, calendarSeconds, calendarKnown, evalIncluded, hasWork, label}`; `null` when no estimate could be computed), a **`pipeline`** object (see below), and a **`runs`** object (the `GET /api/v1/runs` body; `null` when its read failed) |
+| `GET` | `/api/v1/status` | none | — | `200` queue/runner snapshot (JSON), incl. a `servers[]` array (name, host, role, configured, state, model, modelSize, computeMode, jobsDone; plus gpuProbed/gpuReachable/gpuState/vramUsedMb/vramTotalMb when a `gpuArbiterUrl` is configured), an `endpoints[]` array (id, type, backend, baseURL, model, options, role, state, probed, gateway, gatewayInferred — the AI endpoint registry with **liveness-only** probes, §2.14), a **`roles[]`** array (the Models page role board — see below), an `eta` object (the empirical ETA, §4: `{remainingChunks, workSeconds, calendarSeconds, calendarKnown, evalIncluded, hasWork, label}`; `null` when no estimate could be computed), a **`pipeline`** object (see below), a **`runs`** object (the `GET /api/v1/runs` body; `null` when its read failed), and a **`runnerReports[]`** array (§1.12: one summary per runner that self-reported, newest first — `runner, version, host, pid, startedAt, reportedAt, ageSeconds, gpu, lastError, logTailCount`; `[]` when none; `null` when its read failed or this server keeps no reports). `runnerReports` is additive: every other key is unchanged |
 | `GET` | `/api/v1/runs[?recent=N]` | none | — | `200 {"active":[…],"recent":[…],"staleAfterSeconds":120}` — the ad-hoc step runs (§1.10): `active` = open runs with a heartbeat under 24 h old, newest first; `recent` = the newest N (1–100, default 10) other runs. Each: `id, step, mode, status` (`running`·`stale`·`done`·`failed`·`cancelled`), `stale, recipeId, model, args, host, startedAt, heartbeatAt, finishedAt, total, done, progress` (0..1, null without a total), `elapsedSeconds, etaSeconds` (live runs with a total only), `counters, costUsd, message` (the current phase), `error`. `400` on a bad `recent`. |
 | `GET` | `/api/v1/audit/{source}[?after=ID \| order=desc[&before=ID]][&limit=N][&<filter>=V]` | none | — | `200 {"source":"…","rows":[…],"next":ID\|null}` — the audit trail served as stored: `source` is one of `finding_events`, `judge_passes`, `fn_calls`, `step_runs`, `pipeline_events`; by default `rows` are ordered by `id` ascending, strictly after `after` (default 0), at most `limit` (1–500, default 100), and `next` is the last row's `id` (feed it back as `after`); with `order=desc` they are **newest first**, strictly below `before` (default: from the newest row), and `next` is the last — lowest — row's `id` (feed it back as `before`); `next` is `null` exactly when `rows` is empty. `404` unknown source; `400` malformed query string, unknown/repeated/empty parameter, bad `after`/`before`/`limit`/`order`, `order=desc` together with `after`, `before` without `order=desc`, bad filter value; `429` (`Retry-After: 1`) three audit reads already running; `503` the query hit its 5 s statement timeout. Columns and filters per source: §2.12.2 |
 | `GET` | `/api/v1/pipeline/pause` | none | — | `200 {"paused":bool,"runLimit":int\|null}` |
+| `GET` | `/api/v1/runner/report[?runner=<id>]` | none | — | `200` the latest full self-report (§1.12) of `runner` — by default the most recently reported runner: `runner, version, host, pid, startedAt, reportedAt, ageSeconds, gpu, lastError, logTailCount` and `logTail[]` (`{at, level, logger, message}`, oldest first). `404` no report (for that runner); `400` an empty or over-200-character `runner`, a repeated `runner`, or any other parameter; `503` this server keeps no reports (the demo). Open like the other reads: the runner redacts and caps what it sends (§1.12) |
 | `PUT` | `/api/v1/pipeline/pause` | bearer | `{"paused":bool}` | `200` current state (`paused:false` resumes + clears bound) |
 | `POST` | `/api/v1/pipeline/run` | bearer | `{"limit":N}` (N≥1) | `202 {"paused":false,"runLimit":N}` — run N then auto-pause |
 | `DELETE` | `/api/v1/pipeline/run` | bearer | — | `200` clears the bounded run (`run_limit→NULL`) |
-| `POST` | `/api/v1/runner/update` | bearer | `{"version":"<tag>"}` (empty/omitted clears) | `202 {runningVersion,desiredVersion,state,updateAvailable,…}` — request the runner self-update to `<tag>` (sets `desired_runner_version` + `'requested'`); the runner performs the swap (§1.4) |
+| `POST` | `/api/v1/runner/update` | bearer | `{"version":"<tag or 40-char SHA>"}` (empty/omitted clears) | `202 {runningVersion,desiredVersion,desiredSource,state,updateAvailable,…}` — request the runner self-update to that ref (sets `desired_runner_version` + `'requested'`, source `operator`); the runner performs the swap (§1.4). An operator request wins over `RUNNER_FOLLOW_SERVER_VERSION` until cleared; clearing resumes following (§1.4 "Following the server version") |
 | `GET` | `/api/v1/openapi.yaml` | none | — | `200` this API's OpenAPI 3.1 contract (`application/yaml`), served verbatim from bytes embedded in the binary so a deployed instance is self-describing |
+| `*` | `/api/v1/asr/*` | runner bearer | JSON | The ASR runner API — the runner's claim / heartbeat / done / fail / release protocol and gpu-arbiter's resume, 13 operations under `RUNNER_API_TOKEN`: §2.12.3 |
 
 **`pipeline` object** — a derived 3-stage lifecycle view (Transcribe → Eval → Embed) computed at read-time from already-fetched signals:
 
@@ -2999,9 +3196,15 @@ Never carries key material:
 (constant-time compared). When `CONTROL_API_TOKEN` is unset they **fail closed**
 with `503` — the pipeline can never be paused/driven by an unauthenticated
 caller. Read endpoints are always open. This is layered on the LAN-only ingress.
+The ASR runner API (`/api/v1/asr/*`, §2.12.3) is a separate surface with its
+own token, `RUNNER_API_TOKEN`, on every route (reads included). The two tokens
+are not interchangeable: each route is bound to exactly one expected token, so
+a runner token is a `401` on the control mutations and a control token a `401`
+on the runner routes.
 
 **Machine-readable contract**: `docs/openapi.yaml` (OpenAPI 3.1) specifies the
-nine `/api/v1` operations above and is embedded in the binary, served at
+ten control `/api/v1` operations above plus the thirteen ASR runner
+operations of §2.12.3 (security scheme `runnerBearer`), and is embedded in the binary, served at
 `GET /api/v1/openapi.yaml`. It covers **only** this JSON API — the htmx
 dashboard routes below return HTML fragments and are deliberately out of scope.
 The spec cannot drift: `apiRoutes` (internal/mcp/routes.go) is the single source
@@ -3015,6 +3218,57 @@ curl -fsS -X POST https://<host>/api/v1/pipeline/run \
   -H "Authorization: Bearer $CONTROL_API_TOKEN" \
   -H 'Content-Type: application/json' -d '{"limit":1}'
 ```
+
+**Runner versions: try a branch, watch, roll back.** The runner self-updates to
+whatever `desired_runner_version` names (§1.4; on by default on the runner host,
+`RUNNER_SELF_UPDATE_ENABLED`). With `RUNNER_FOLLOW_SERVER_VERSION=true` the server keeps
+that at its own release tag; an operator request overrides it until cleared.
+
+Try a pull request's runner on the GPU host — pin the PR head's **full 40-character
+commit SHA** (a branch name has a `/`, which the runner's ref check refuses; the commit
+must be pushed to the repository the runner fetches from, `RUNNER_SOURCE_REPO`):
+
+```bash
+curl -fsS -X POST https://<host>/api/v1/runner/update \
+  -H "Authorization: Bearer $CONTROL_API_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"version":"<40-char sha>"}'
+```
+
+Watch it (open, no token) — `runnerUpdate` in the status:
+
+```bash
+curl -fsS https://<host>/api/v1/status | jq .runnerUpdate
+# {"runningVersion":"v0.51.0","desiredVersion":"<sha>","desiredSource":"operator",
+#  "state":"requested","updateAvailable":true,"updatedAt":"…"}
+```
+
+or, with the runner token, `GET /api/v1/asr/control` (`desiredRunnerVersion`,
+`desiredRunnerVersionSource`, `runnerUpdateState`, `runnerVersion`,
+`heartbeatAgeSeconds`). Expect `state` to go `requested` → `updating` → `success` and
+`runningVersion` to become the SHA within a poll interval or two (30 s by default) —
+but only **between jobs** and never in the `analyze` phase, so a job in flight or a
+batch analyze holds it. `failed` carries the reason in `error` (fetch error,
+`--self-check` failure — e.g. a missing dependency, a non-writable install dir); the
+running file is then unchanged. A `heartbeatAgeSeconds` that keeps growing after
+`updating` means the restarted runner is not coming back — check the host's service.
+The Models page shows the same line ("runner version: running … · requested …").
+
+Roll back:
+
+- **Back to following the server** — clear the request (`-d '{"version":""}'`, or
+  the dashboard's clear). With `RUNNER_FOLLOW_SERVER_VERSION` on, the server requests
+  its own release tag again within a minute and the runner updates to it; with it
+  off, the runner simply stays on what it runs now.
+- **Pin an older release** — `-d '{"version":"v0.50.0"}'`. It stays pinned across
+  server releases until cleared.
+
+The host's deployment tooling can still install `runner.py` at its own pinned ref.
+No follower tick re-requests a target that already ended `success` or `failed`, so
+after such a re-pin the runner stays on it until the next server release, or until an
+operator clears (→ the server tag is requested again: the clear is the retry) or pins. What self-update does **not**
+carry — the venv, the gate helper, the stop/reap helpers, the service wrapper's
+config — is listed under "What does not follow" in §1.4.
 
 **Dashboard mutating actions** (`/actions/*`) are the htmx-driven counterpart to
 the JSON API above: each is guarded by the `HX-Request` header (so a cross-origin
@@ -3177,7 +3431,8 @@ id, a UUID, a hash, a number, a timestamp, a boolean, a closed-vocabulary token
 large by what a model, a host or an upstream says.
 
 `step` is one of `decide`, `decide_revert`, `scan`, `eval_sample`, `eval_book`,
-`eval_backfill`, `eval_rejudge`, `asr_vote` (`internal/runs`).
+`eval_backfill`, `eval_rejudge` (`internal/runs`); older rows may carry the
+retired `asr_vote` and `asr_pilot` (§1.11).
 
 Embeddings (`transcript_chunks.embedding`), transcript text and segments, and
 every other table are not reachable through this endpoint.
@@ -3241,7 +3496,9 @@ a failed read (`add a --filter or lower --limit` on the statement timeout).
 2. *Mutable and cascading rows.* `finding_events`, `fn_calls` and
    `pipeline_events` are append-only (the retention prune of §1.7 removes
    `heartbeat` and `runner_availability` rows older than 180 days from
-   `pipeline_events`), except that `ON DELETE CASCADE` removes a job's
+   `pipeline_events`; `earmark prune-fn-calls` overwrites `input`/`output` of
+   old cache-hit `fn_calls` rows, §1.9 "Pruning cache-hit bodies" — columns
+   this endpoint never serves, so a served `fn_calls` row reads the same), except that `ON DELETE CASCADE` removes a job's
    `pipeline_events` with the job (§1.7) and a finding's `finding_events` with
    the finding (§2.17). `step_runs` (heartbeat, counters, status) and
    `judge_passes` (status, counts, `finished_at`) are updated in place until
@@ -3258,6 +3515,185 @@ Out of scope here (follow-ups): any write, SSE/streaming, a union feed across
 sources, `--follow`, MCP tools over it, a per-book audit view, a JSON scorecard, indexes for
 the unindexed filters, a dedicated connection pool, and a SELECT-only database
 role.
+
+#### 2.12.3 ASR runner API — `/api/v1/asr/*`
+
+The ASR runner's database protocol (§1.3, §1.4, §1.5) and gpu-arbiter's resume
+transition, served over HTTP by the same MCP pod, so the runner host needs no
+route to Postgres. Every statement is the runner's own SQL moved server-side
+(`internal/db/runnerapi.go`) with the same semantics, so a runner in HTTP mode
+and a runner still on `DATABASE_URL` drive the same rows the same way and can be
+deployed in either order; the API itself needs no schema change (the
+heartbeat's optional self-report is stored in `runner_reports`, §1.12). The one addition is the claim's
+recovery of the caller's own orphaned claim (§1.3 "Claim recovery"). The runner
+picks the mode from its environment (§2.4): `EARMARK_API_URL` +
+`EARMARK_RUNNER_TOKEN` → HTTP. **HTTPS only**: the runner refuses an `http://`
+base URL unless `EARMARK_API_ALLOW_HTTP=1` (the token is on every request, so it
+would cross the network in cleartext before any redirect could help — and the
+runner never follows a redirect anyway).
+
+**Auth.** Every route — reads included — requires
+`Authorization: Bearer <RUNNER_API_TOKEN>` (§2.4), compared in constant time,
+and **fails closed** with `503 {"error":"runner API token not configured"}`
+when the server has none; a missing or wrong token is `401` with
+`WWW-Authenticate: Bearer`. It is a separate secret from `CONTROL_API_TOKEN`:
+the control token is a `401` on every `/api/v1/asr/*` route and the runner
+token a `401` on every control mutation (each route is bound to exactly one
+expected token). Setting both to the same value would hand every runner host
+the control API's mutations, so the server **refuses to start** when
+`RUNNER_API_TOKEN` and `CONTROL_API_TOKEN` are both set and equal (a startup
+error naming the two variables, never the value). The prefix is deliberately not `/api/v1/runner/`:
+`POST /api/v1/runner/update` is the control-token route an operator uses to
+*request* an update. Layered, like the control API, on the LAN-only ingress;
+an ingress error-page middleware may replace the body of a 502–504 with HTML
+but keeps the status, so **clients key on status codes, never on error bodies**.
+
+**Requests.** JSON, camelCase keys, unknown fields **ignored** (the control
+API rejects them; here a newer runner may send fields an older server does not
+know). Error bodies are `{"error":"…"}`. `{id}` must be a UUID → else `400`.
+`runner` is the runner's `RUNNER_IDENTITY` (written to `claimed_by`), required
+(1–200 characters) on every call that touches a job → else `400`. A body is
+exactly **one JSON value** (or empty) followed only by whitespace: a second
+document or any trailing content → `400`. Bodies are capped at **64 KiB**,
+**64 MiB** for complete (the largest measured `segments` is 10.7 MB for a
+12.3 h track) → `413` past the cap, trailing whitespace included. A body must
+arrive within its **read deadline** — 10 s, 2 min for complete — → `408`
+otherwise (set per request on the connection, cleared once the body is read,
+so it never bounds the database work). A database error is a
+logged `500` that echoes nothing — except, on the write routes (heartbeat,
+gpu-parked, update-state, claim, and every `jobs/{id}` POST), a write Postgres
+rejects for the request's **own data**: a data exception (SQLSTATE class 22 —
+`22021` a NUL byte in a text field, `22P02` malformed JSON such as a lone
+`\ud800` surrogate in `segments`/`asrParams`, `22003` a number out of range) or an integrity
+violation (class 23) is **`422 {"error":"request data rejected by the database
+(SQLSTATE <code>)"}`**. Such an error is deterministic — the same request fails
+the same way every time — so it must not look transient. Nothing is written (a
+job keeps its claim). The complete's metrics are the exception to the
+exception: a data error there still only drops the metrics (below).
+
+**Status codes are the client's contract.** The runner and the gate decide on
+the status code alone, never the body (see Auth):
+
+- **`400`, `413`, `422` are permanent** — the request itself is bad; resending
+  it cannot succeed. The runner marks the job failed (or gives up the call).
+- **Every other non-2xx is transient** and retried with backoff, bounded by the
+  job's attempts (§1.3): `5xx` (incl. the error page's 502–504), `408` (incl.
+  a body past its read deadline), `429`, `3xx` (a redirect is never followed —
+  a misconfigured URL, or an ingress redirecting mid-change), and also
+  `401`/`403`/`404`/`405` — those appear during a token rotation (server and
+  runner briefly disagree) or a rollback to a release without these routes,
+  and must not fail work that is otherwise fine.
+- The routes' documented outcomes are answers, not errors: `409 claim lost`
+  (job heartbeat, complete — stop working on the job), `404` on
+  `GET /api/v1/asr/jobs/{id}` (no such job), `503 runner_control busy` on the
+  arbiter resume (retry).
+
+| Method | Path | Body | Success |
+|---|---|---|---|
+| `GET` | `/api/v1/asr/info` | — | `200 {"apiVersion":1,"serverVersion":"<build>","schemaVersion":<goose version>,"features":[…]}` — discovery; `features` names the supported route groups: `control`, `heartbeat`, `gpu-parked`, `update-state`, `claim`, `jobs`, `arbiter-resume`. Replaces a client's direct check for migration 00018's columns (any server serving this route is far past 00018). |
+| `GET` | `/api/v1/asr/control` | — | `200 {"paused","runLimit","phase","arbiterYield","arbiterYieldAt","pendingWork","desiredRunnerVersion","runnerUpdateState","runnerVersion","gpuParked","heartbeatAgeSeconds","desiredRunnerVersionSource"}` — one unlocked read of `runner_control` (missing row → not paused, `runLimit` null, `phase` `"idle"`, no yield, versions null; NULL phase → `"idle"`) plus `EXISTS (pending AND attempts < 3)`. `gpuParked` is `runner_gpu_parked` (only a definite `true` means parked); `heartbeatAgeSeconds` is `now() - runner_heartbeat_at` (null = never stamped); `arbiterYieldAt` RFC 3339; `desiredRunnerVersionSource` (added with migration 00021) is `operator`, `follow` or null — who set `desiredRunnerVersion` (§1.4 "Following the server version"), informational. Advisory, like the runner's own reads. |
+| `POST` | `/api/v1/asr/heartbeat` | `{"version":string}` + the optional self-report `{"runner","host","pid","startedAt","gpu","lastError","logTail"}` (§1.12) | `204` — `runner_heartbeat_at = now()`, plus `runner_version` when `version` is non-empty (empty/absent = liveness only). That UPDATE alone decides the response. With `runner` set, the self-report is then upserted into `runner_reports` best-effort: a malformed report is skipped and a failed upsert logged, never turning the `204` into an error (§1.12). |
+| `PUT` | `/api/v1/asr/gpu-parked` | `{"parked":bool}` (required) | `204` — `runner_gpu_parked = parked` (§1.4 "Acknowledgement"). |
+| `PUT` | `/api/v1/asr/update-state` | `{"state":"updating"\|"success"\|"failed","error":string\|null,"version"?:string\|null}` | `204` — `runner_update_state`, `runner_update_error` (NUL bytes dropped, truncated to 2000 characters), `runner_update_at = now()`. Any other state, `requested` and `idle` included (the control API's), → `400`. `version` (optional, additive) is the target the transition belongs to: when present the write applies only `WHERE desired_runner_version IS NOT DISTINCT FROM version` and is otherwise a **no-op that still answers `204`** (the target was replaced meanwhile; nothing to retry — §1.4 "Following the server version"); absent or `null` is the legacy unconditional write (older runners). A server that predates the field ignores it (unknown fields are ignored) and writes unconditionally. |
+| `POST` | `/api/v1/asr/claim` | `{"runner"}` | `200 {"job":{"id","filePath","checksum","biasTerms":[string]\|null}\|null,"reason":"claimed"\|"paused"\|"run_limit"\|"empty","resumed":bool}` — the gated claim of §1.4 in **one transaction**: `runner_control` row `FOR UPDATE` (missing → not paused, unlimited); paused → `paused`; a job still `claimed` by this runner is recovered (§1.3 "Claim recovery": under 3 attempts it is returned with `attempts + 1` and `resumed:true`, `run_limit` untouched; at 3 it is failed and the claim continues); `run_limit ≤ 0` → `run_limit`; else the §1.3 claim (`FOR UPDATE SKIP LOCKED`, `attempts < 3`, oldest first) and, only when a row was claimed and the run is bounded, `run_limit - 1`. `biasTerms` is `book_metadata.bias_terms` for the track's directory, as stored (the runner strips/filters), read after the commit, best-effort (error → logged, null). |
+| `GET` | `/api/v1/asr/jobs/{id}` | — | `200 {"id","status"}`; `404` unknown job. |
+| `POST` | `/api/v1/asr/jobs/{id}/heartbeat` | `{"runner"}` | `204` stamped (`updated_at = now()` guarded on `status='claimed' AND claimed_by`); **`409 {"error":"claim lost"}`** when nothing matched. |
+| `POST` | `/api/v1/asr/jobs/{id}/complete` | see below | `200 {"status":"done","alreadyDone":bool,"metricsWritten":bool}`; **`409`** claim lost. |
+| `POST` | `/api/v1/asr/jobs/{id}/release` | `{"runner"}` | `200 {"released":bool}` — back to `pending`, attempt refunded (`GREATEST(attempts-1,0)`), guarded on the claim; `false` = not this runner's claim, nothing changed. |
+| `POST` | `/api/v1/asr/jobs/{id}/release-transient` | `{"runner","error"}` | `200 {"status":"pending"\|"failed"\|null}` — §1.3 "Transient vs permanent failures" (attempt kept; `failed` with `max attempts reached; last transient error: …` at 3 attempts; error NUL-stripped and truncated to 2000); `null` = not this runner's claim. |
+| `POST` | `/api/v1/asr/jobs/{id}/fail` | `{"runner","error"}` | `200 {"failed":bool}` — §1.3 "Mark failed" (error NUL-stripped and truncated to 2000 — a NUL, which Postgres text rejects, must not turn a fail into a `422` that leaves the job claimed), guarded on the claim. |
+| `POST` | `/api/v1/asr/arbiter/resume` | `{}` (optional `{"actor":string}`, ignored for now; empty body allowed) | `200 {"rowMissing":bool,"yieldCleared":bool,"legacyReleased":bool}` — see "gpu-arbiter resume" below; **`503 {"error":"runner_control busy"}`** when the row stays locked (the arbiter retries). |
+
+**complete.** Body `{"runner", "language" (required, non-empty), "modelName" (required,
+non-empty), "durationSeconds" (required),
+"speakerCount"|null, "segments" (required, a JSON array stored verbatim as
+jsonb), "rawText", "embeddedAsin"|null, "asrModelSha256"|null,
+"asrRunnerVersion"|null, "asrParams" (object|null), "metrics" (object|null)}`.
+**U+0000 is dropped** before the write, from every text field (`rawText`,
+`language`, `modelName`, the provenance and metrics strings) and from every
+string — values and object keys — inside `segments`, `asrParams` and the
+metrics' JSON values: Postgres text (SQLSTATE `22021`) and jsonb (`22P05`)
+cannot store it, and rejecting the complete would cost a finished transcript
+for a byte the index never needs. A JSON value is only decoded and re-encoded
+when its bytes contain a `\u0000` escape (numbers keep their exact text);
+otherwise it is stored byte for byte. `runner` is a key and is not altered.
+`metrics` carries exactly the runner-owned `run_metrics` columns of §1.5, every
+key optional/nullable: `audioBytes, audioChannels, audioSampleRate, audioCodec,
+audioFormat, transcribeStartedAt, transcribeFinishedAt` (RFC 3339), `asrModel,
+computeType, runnerHost, chunked, nWindows, charCount, wordCount, segmentCount,
+asrFamily, asrRuntime, capsApplied, capsRequested, capsSkippedReason` (any JSON →
+jsonb; null → NULL), `meanWordConfidence`. `file_path` and `checksum` come from
+the job row, never from the body. One server transaction:
+
+1. `SELECT file_path, checksum FROM transcription_jobs WHERE id=$1 AND status='claimed' AND claimed_by=$2 FOR UPDATE`;
+   no row → in the same transaction,
+   `SELECT 1 … WHERE id=$1 AND status='done' AND claimed_by=$2 FOR UPDATE`: a
+   job already `done` **with `claimed_by` = this runner** is
+   `200 alreadyDone:true` (a replay whose earlier commit landed — `done` keeps
+   `claimed_by`; the metrics upsert, being idempotent, is still attempted
+   best-effort, under the step-4 savepoint, while the row lock is held, so a
+   concurrent requeue — which resets the job, then deletes its `run_metrics` —
+   runs wholly before the replay (→ `409`) or wholly after it, and never leaves
+   the replay's metrics on a requeued job), anything else — a job **another
+   runner** finished included, whose metrics are left alone — (or no such job)
+   is `409` — **nothing is written**;
+2. `INSERT INTO transcripts (…, asr_params) … ON CONFLICT (job_id) DO NOTHING`;
+3. `UPDATE transcription_jobs SET status='done', error=NULL` (same guard);
+4. `SAVEPOINT`, the §1.5 `run_metrics` upsert (`ON CONFLICT (job_id) DO UPDATE …,
+   updated_at = now()`); a failure → `ROLLBACK TO SAVEPOINT`, logged,
+   `metricsWritten:false` — **it never undoes the transcript**;
+5. `COMMIT`.
+
+The metrics object is decoded leniently: a value of the wrong type drops the
+metrics (`metricsWritten:false`), not the transcript. Locking the row first
+changes no outcome — the only triggers involved are `transcription_jobs`'
+`BEFORE UPDATE` stamps (`updated_at`, `completed_at`).
+
+**gpu-arbiter resume.** The port of the gate's `resume` (homelab-ansible
+`gpu_gate.py.j2`, §1.4 "gpu-arbiter yield"): one transaction with
+`SET LOCAL lock_timeout = 2000ms`, `statement_timeout = 2500ms` (750 ms for the
+statements after the lock), around
+`SELECT arbiter_yield, phase, updated_by FROM runner_control WHERE id = 1 FOR UPDATE`.
+Row missing → no-op success (`rowMissing:true`). `arbiter_yield` true →
+`arbiter_yield = false, arbiter_yield_at = now()`. Legacy hold — phase (NULL/''
+→ `idle`) is `analyze` AND `updated_by` starts `gpu-arbiter:yield:` — restores
+the suffix if it is `transcribe`, else NULL, with `updated_at = now(),
+updated_by = 'gpu-arbiter:resume'`. `updated_by` is written on that path only.
+A lock or statement timeout — or the handler's 8 s deadline expiring
+mid-statement or while waiting for a pooled connection — → `503 runner_control
+busy` (the arbiter kills a hook after 10 s). The gate's `busy` reads
+`gpuParked` from `GET /api/v1/asr/control` (definitely `true` → released,
+anything else → busy) and `heartbeat-age` reads `heartbeatAgeSeconds`.
+
+**Extensibility (binding on both sides).** Every `/api/v1/asr/*` response
+object is **additive-only within `apiVersion` 1**: clients MUST ignore unknown
+fields; the server MAY add fields, routes and `features` entries. A breaking
+change (a removed or renamed field, changed semantics, a changed status code)
+needs a new `apiVersion` **and** a new path prefix. Planned scope — runner
+configuration served by the server — arrives as new fields, features and routes,
+never as changes to these. The runner following the server's version arrived that
+way: it needed no new route (the server writes the desired version the runner already
+reads) and only added `desiredRunnerVersionSource` to `GET /api/v1/asr/control`. Clients
+identify themselves: the runner sends `User-Agent: earmark-asr-runner/<version>`,
+the gate `earmark-gpu-gate/<role>`.
+
+**Observability.** `earmark_asr_api_requests_total{route,code}` (§2.16) counts
+every request, auth failures included; `route` is the registered pattern. The
+server logs claim, complete, fail and both releases at Info.
+
+**Timeouts.** The MCP `http.Server` sets only `ReadHeaderTimeout` (30 s), no
+`ReadTimeout`/`WriteTimeout`; each runner route instead sets a read deadline
+for its own body (10 s; complete 2 min → `408`, above), cleared once the body
+is read, so a slow client cannot hold a request open while a long complete
+transaction is never cut by it. Each handler bounds its own database work
+(30 s; complete 2 min; resume 8 s). Memory: one
+complete request peaks at roughly **3–4× its body size** (the body is decoded
+whole, `segments` held verbatim, then bound as a query parameter) — ~40 MB for
+the largest measured transcript, ~250 MB at the 64 MiB cap; size the MCP pod's
+memory limit for the concurrent completes it may see. No migration for the
+API itself; the heartbeat self-report is migration 22 (§1.12).
+The runner's direct database route stays until a separate deployment change
+removes it after cutover.
 
 ### 2.13 ASR Backend Capability Vocabulary
 
@@ -4892,6 +5328,7 @@ histogram are incremented at the Go-emitted pipeline event sites.
 | `earmark_jobs_completed_total` | counter | — | Go-observable embed-stage completions (best-effort — the **runner** owns the job `done` transition, so this counts the worker's embed finishes, not the runner's mark-done). |
 | `earmark_jobs_failed_total` | counter | — | Go-observable job failures (the stale-claim attempt-cap path). Best-effort — runner-side failures are not counted here; `earmark_jobs{status="failed"}` is the authoritative current failed count. |
 | `earmark_eta_work_seconds` | gauge | — | Empirical busy-time ETA for the remaining chunks (§4). Omitted when there is no remaining work / no rate history. |
+| `earmark_asr_api_requests_total` | counter | `route`, `code` | ASR runner API requests (§2.12.3) by registered route pattern (e.g. `/api/v1/asr/jobs/{id}/complete`, never the raw path) and HTTP status code, auth failures (`401`/`503`) included. A rising `code="409"` on `…/complete` or `…/heartbeat` is a runner losing claims; `code="503"` on `…/arbiter/resume` is a busy control row. |
 | `earmark_eta_calendar_seconds` | gauge | — | Empirical calendar ETA (work ÷ runner-availability fraction, §4). Omitted when availability history is absent. |
 
 Standard `go_*` and `process_*` collectors are also registered for baseline
@@ -4952,7 +5389,7 @@ judge's bounded drop `reason` and the three-value quality scope (`library` · `a
 | `earmark_stale_items` | gauge | `step` | Rows of the `stale_work` view per step that has a current recipe (0 included). Ingest pod; refreshed every 5 min (one aggregate per step, ~15 ms at 39k chunks + 34k findings). |
 | `earmark_decisions` | gauge | `outcome` (`apply` · `hold` · `reject` · `duplicate`), `issue_type`, `evidence` (`asin_verbatim` · `exact_repeat` · `none`), `recipe` (full decide recipe id) | Findings counted by their **latest unrevoked** decide-recipe `decision` event (§2.17 "Version history", §2.19); findings a requeue superseded excluded. Ingest pod; one aggregate over `finding_events`, refreshed every 5 min. No series until a decision is written. |
 | `earmark_quality_index` | gauge | `scope` (`library` · `asin_matched` · `unmatched`), `recipe` | Mean chunk-scan quality per scan recipe, normalized to 0..1, boilerplate (`p_boilerplate > 0.5`) excluded, over chunks whose current text was scanned (§1.9 "Chunk scan"). Ingest pod; refreshed every 5 min. No series until a scan has written rows. |
-| `earmark_step_run_active` | gauge | `step` (`decide` · `decide_revert` · `scan` · `eval_sample` · `eval_book` · `eval_backfill` · `eval_rejudge` · `asr_vote`), `mode` (`dry_run` · `write`) | Step runs (§1.10) open with a live heartbeat (≤ 2 min old); a stale run is not counted. Ingest pod; read from `step_runs` every 15 s. No series while nothing runs. |
+| `earmark_step_run_active` | gauge | `step` (`decide` · `decide_revert` · `scan` · `eval_sample` · `eval_book` · `eval_backfill` · `eval_rejudge`), `mode` (`dry_run` · `write`) | Step runs (§1.10) open with a live heartbeat (≤ 2 min old); a stale run is not counted. Ingest pod; read from `step_runs` every 15 s. No series while nothing runs. |
 | `earmark_step_run_progress_ratio` | gauge | `step` | `done / total` (0..1) of the step's newest live run that knows its total. No series without one. Ingest pod, every 15 s. |
 | `earmark_step_run_items_total` | counter | `step`, `outcome` (the run counters of §1.10: `apply`, `hold`, `reject`, `reanchor`, `cached`, `errors`, `scanned`, `written`, `evaluated`, `latched`, …) | Every counter summed over every recorded run in `step_runs` (an observable counter read from the table, so it survives pod restarts). Ingest pod, every 15 s. **No run id is ever a label.** The `outcome` values are not one unit: for `step="decide"`, `outcome="duplicate"` counts findings of the run's own work list classified duplicate (part of `done`) and `outcome="duplicates"` the rows `--yes` wrote as duplicates, group members outside the page included (not part of `done`) — summing them double-counts, as does adding `cached`, `errors` or `conflict_asks` to the decision outcomes (§1.10). |
 | `earmark_judge_dropped_findings_total` | counter | `reason` (`empty_span` · `empty_correction` · `cosmetic_only` · `unsupported_issue_type` · `anchor_missing` · `not_word_bounded` · `not_substitution` · `window_too_long` · `bad_insertion` · `not_a_removal` · `below_min_confidence` · `over_cap`) | Findings the judge returned that were dropped before recording (§2.15 "Noise filters"). A rise in one reason after a prompt or model change is the regression signal. |
@@ -5763,7 +6200,7 @@ audio_vote:                      # optional — `earmark decide --audio-vote` (�
 | Key | Meaning |
 |---|---|
 | `steps.<step>` | one of `asr`, `propose`, `decide`, `propagate`, `scan`, `format`, `embed` |
-| `audio_vote` | optional, top level: the audio-vote rung's `rule` (a non-empty token) and `models`, each a `model_id` (`pilot_transcripts.model_id`, no whitespace or `@`) and a `revision` (`pilot_transcripts.model_revision`, non-empty). At least two models, no `model_id` twice (two revisions of one model are one opinion). Decoded strictly (an unknown field is a startup error) and validated at startup; it is part of the rung's recipe, so any change is a new recipe. `earmark decide --audio-rule R --audio-model <id>@<rev> …` replaces it for one run (both flags or neither). Absent → `--audio-vote` refuses to run without those flags |
+| `audio_vote` | optional, top level: the audio-vote rung's `rule` (a non-empty token) and `models`, each a `model_id` (`finding_asr_votes.model_id`, no whitespace or `@`) and a `revision` (`finding_asr_votes.model_revision`, non-empty). At least two models, no `model_id` twice (two revisions of one model are one opinion). Decoded strictly (an unknown field is a startup error) and validated at startup; it is part of the rung's recipe, so any change is a new recipe. `earmark decide --audio-rule R --audio-model <id>@<rev> …` replaces it for one run (both flags or neither). Absent → `--audio-vote` refuses to run without those flags |
 | `alias` | optional; must equal the configured endpoint's `model` for the step's role (`propose`→`eval`, `embed`→`embeddings`, `decide`→`decide`, `scan`→`scan`) |
 | `expected_model` | the model the endpoint should report serving; the current recipe's `model_resolved`. Unset → the requested model |
 | `revision` | HF commit / `.nemo` sha256 / Ollama digest / provider snapshot |
@@ -6450,7 +6887,7 @@ extraction, no word-type classification, no ebook, no web search.
      findings that disagree: no strong spelling, and the pilots are not
      consulted);
   2. else `pilots` — the spelling that at least two pilot models'
-     transcripts of the book (`pilot_transcripts`, scope `full`, the newest
+     transcripts of the book (`pilot_texts`, scope `full`, the newest
      row per track and model) each contain at least `spelling_min_pilot` = 3
      times, while **no other spelling of the group occurs in any pilot**.
   Production counts (`COALESCE(source_text, text)` of the book's chunks) are
@@ -6569,13 +7006,13 @@ model. `earmark decide --audio-vote [--yes] [--limit N] [--max-accepts N]
   one **counted** vote. `--book`, `--issue-type` and `--shard` narrow it as
   for `--yes`.
 - **Counted vote** (`db.CurrentASRVotes`): `detail->>'rule'` = the configured
-  rule, by a configured `(model_id, model_revision)` (via
-  `pilot_transcripts`), and `chunk_text_sha256` = the finding's. Among those,
+  rule, by a configured `(model_id, model_revision)` (the vote row's own
+  columns, §1.11), and `chunk_text_sha256` = the finding's. Among those,
   the current vote per model and revision is the most recently written
   (`updated_at`, then `id`). A vote under another rule, by another revision,
   or against another chunk revision does not exist for the rung. The latest
   vote is picked **among the counted votes only**, so the rung's tallies can
-  differ from `earmark asr-pilot report` (§1.11), which takes each model's
+  differ from those of the retired `earmark asr-pilot report`, which took each model's
   latest vote unfiltered (a newer vote under an older rule, or on a stale
   chunk revision, wins there and is ignored here).
 - **Evaluation** (`AudioVoteRung.Evaluate`, pure; first match wins):
@@ -6759,8 +7196,8 @@ any `--yes`:
    -f recipe_id=<id> -f kind=decision --json`. The run's report also counts
    them per reason.
 
-**Runbook: the audio-vote rung**, once the pilot votes are in
-(`earmark asr-pilot vote --yes`, §1.11):
+**Runbook: the audio-vote rung**, over the recorded pilot votes (§1.11; no
+new votes are cast):
 
 1. **Dry run.** `earmark decide --audio-vote` (optionally `--book X`) — check
    the outcome and reason mix, the vote patterns and the listed sample. Nothing

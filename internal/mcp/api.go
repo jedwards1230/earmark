@@ -29,6 +29,8 @@ var errInvalidJSON = errors.New("invalid JSON body")
 //   - Mutations (PUT/POST/DELETE) require a bearer token (requireToken) and fail
 //     closed (503) when no token is configured, so the pipeline can never be
 //     paused or driven by an unauthenticated caller.
+//   - The ASR runner API (/api/v1/asr/*, asrapi.go) is a separate surface with
+//     its own token, RUNNER_API_TOKEN, on every route.
 //
 // Pause and the bounded-run counter are orthogonal axes of runner_control:
 //
@@ -92,6 +94,10 @@ type apiStatus struct {
 	// agent can read one self-describing object rather than piecing it together
 	// from Pending/Claimed/EmbedBacklog/Paused.
 	Pipeline *pipelineLifecycle `json:"pipeline"`
+	// RunnerReports is the ASR runners' self-report summaries (CONTRACT §1.12),
+	// newest first: [] when none, null when this server keeps no reports or the
+	// read failed. Additive: no other key depends on it.
+	RunnerReports []apiRunnerReport `json:"runnerReports"`
 }
 
 // apiEndpoint is the JSON shape of one AI endpoint in GET /api/v1/status.
@@ -347,8 +353,13 @@ type pauseState struct {
 // DesiredVersion is what the operator asked for; State is the update state
 // machine token; UpdateAvailable is true when a different version is desired.
 type apiRunnerUpdate struct {
-	RunningVersion  string  `json:"runningVersion,omitempty"`
-	DesiredVersion  string  `json:"desiredVersion,omitempty"`
+	RunningVersion string `json:"runningVersion,omitempty"`
+	DesiredVersion string `json:"desiredVersion,omitempty"`
+	// DesiredSource says who set DesiredVersion (migration 00021): "operator"
+	// (POST /api/v1/runner/update, the dashboard) or "follow" (the server's
+	// own release, RUNNER_FOLLOW_SERVER_VERSION). Omitted when none is set or
+	// it was set by a server predating the column.
+	DesiredSource   string  `json:"desiredSource,omitempty"`
 	State           string  `json:"state,omitempty"`
 	Error           string  `json:"error,omitempty"`
 	UpdateAvailable bool    `json:"updateAvailable"`
@@ -381,6 +392,17 @@ func runnerUpdateFromStats(running, desired, state, errMsg *string, at *time.Tim
 	return ru
 }
 
+// runnerUpdateOf is runnerUpdateFromStats over a status read, plus who set
+// the desired version.
+func runnerUpdateOf(stats *db.QueueStats) *apiRunnerUpdate {
+	ru := runnerUpdateFromStats(stats.RunnerVersion, stats.DesiredRunnerVersion,
+		stats.RunnerUpdateState, stats.RunnerUpdateError, stats.RunnerUpdateAt)
+	if ru != nil && ru.DesiredVersion != "" {
+		ru.DesiredSource = derefStr(stats.DesiredRunnerVersionSource)
+	}
+	return ru
+}
+
 func derefStr(p *string) string {
 	if p == nil {
 		return ""
@@ -390,19 +412,23 @@ func derefStr(p *string) string {
 
 // ─── Auth middleware ─────────────────────────────────────────────────────────
 
-// requireToken guards mutating control endpoints with a bearer token. It fails
-// closed: when no token is configured the endpoint returns 503 rather than
-// silently allowing unauthenticated mutations. The compare is constant-time over
-// SHA-256 digests so neither the token value nor its length leaks via timing.
-func (s *MCPServer) requireToken(next http.HandlerFunc) http.HandlerFunc {
+// requireToken guards a route with a bearer token: want is the token the route
+// demands (CONTROL_API_TOKEN or RUNNER_API_TOKEN, see apiAuth). It fails
+// closed: when want is empty the route returns 503 with unsetMsg rather than
+// silently allowing unauthenticated calls. A missing or wrong token is 401 with
+// "WWW-Authenticate: Bearer". The compare is constant-time over SHA-256 digests
+// so neither the token value nor its length leaks via timing. Because each
+// route is bound to exactly one expected token, the control and runner tokens
+// cannot stand in for each other.
+func requireToken(want, unsetMsg string, next http.HandlerFunc) http.HandlerFunc {
+	wantSum := sha256.Sum256([]byte(want))
 	return func(w http.ResponseWriter, r *http.Request) {
-		if s.controlToken == "" {
-			writeJSONError(w, http.StatusServiceUnavailable, "control API token not configured")
+		if want == "" {
+			writeJSONError(w, http.StatusServiceUnavailable, unsetMsg)
 			return
 		}
 		got := bearerToken(r.Header.Get("Authorization"))
 		gotSum := sha256.Sum256([]byte(got))
-		wantSum := sha256.Sum256([]byte(s.controlToken))
 		if got == "" || subtle.ConstantTimeCompare(gotSum[:], wantSum[:]) != 1 {
 			w.Header().Set("WWW-Authenticate", "Bearer")
 			writeJSONError(w, http.StatusUnauthorized, "unauthorized")
@@ -454,10 +480,7 @@ func (s *MCPServer) handleAPIStatus(w http.ResponseWriter, r *http.Request) {
 		hb := stats.LastHeartbeat.UTC().Format("2006-01-02T15:04:05Z07:00")
 		out.LastHeartbeat = &hb
 	}
-	out.RunnerUpdate = runnerUpdateFromStats(
-		stats.RunnerVersion, stats.DesiredRunnerVersion,
-		stats.RunnerUpdateState, stats.RunnerUpdateError, stats.RunnerUpdateAt,
-	)
+	out.RunnerUpdate = runnerUpdateOf(stats)
 
 	// Empirical ETA (CONTRACT §4). Best-effort: a predict-inputs read error logs
 	// and leaves eta null rather than failing the status response.
@@ -580,6 +603,9 @@ func (s *MCPServer) handleAPIStatus(w http.ResponseWriter, r *http.Request) {
 		runs := apiRunsFrom(l)
 		out.Runs = &runs
 	}
+
+	// Runner self-reports (CONTRACT §1.12): best-effort, under their own deadline.
+	out.RunnerReports = s.statusRunnerReports(r.Context())
 
 	writeJSON(w, http.StatusOK, out)
 }
@@ -714,8 +740,7 @@ func (s *MCPServer) handleAPIRunnerUpdate(w http.ResponseWriter, r *http.Request
 		writeJSONError(w, http.StatusInternalServerError, "internal error")
 		return
 	}
-	ru := runnerUpdateFromStats(stats.RunnerVersion, stats.DesiredRunnerVersion,
-		stats.RunnerUpdateState, stats.RunnerUpdateError, stats.RunnerUpdateAt)
+	ru := runnerUpdateOf(stats)
 	if ru == nil {
 		ru = &apiRunnerUpdate{}
 	}

@@ -30,6 +30,21 @@ info:
     `Authorization: Bearer <CONTROL_API_TOKEN>` (compared in constant time) and
     **fail closed with 503 when the server has no token configured** — see the
     per-operation responses. This is layered on a LAN-only ingress.
+
+
+    **ASR runner API.** The `/api/v1/asr/*` operations (tag `asr`) are a
+    separate surface for the ASR runner and the gpu-arbiter gate: every one of
+    them, reads included, requires `Authorization: Bearer <RUNNER_API_TOKEN>`
+    (`runnerBearer`) and fails closed with 503 when that token is unset. The two
+    tokens are not interchangeable — the control token is a 401 on these routes
+    and the runner token a 401 on the control mutations — and the server
+    refuses to start when both are set to the same value. Their request bodies
+    are decoded with unknown fields **ignored** (not rejected), a body is one
+    JSON value (trailing content is a 400), bodies are capped at 64 KiB
+    (64 MiB for complete; 413 past the cap) and must arrive within 10 s
+    (2 min for complete; 408 past the deadline), and every
+    response object is additive-only within `apiVersion` 1: clients ignore
+    unknown fields; the server may add fields, routes and `features`.
 servers:
   - url: /
     description: >
@@ -45,6 +60,10 @@ tags:
     description: Pause/resume and bounded-run control of the transcription pipeline.
   - name: runner
     description: Runner version-skew and self-update requests.
+  - name: asr
+    description: >
+      The ASR runner API (`/api/v1/asr/*`) — the runner's job protocol and
+      gpu-arbiter's resume, authenticated with `RUNNER_API_TOKEN`.
   - name: meta
     description: The API's own machine-readable contract.
 
@@ -58,8 +77,9 @@ paths:
         Full pipeline snapshot: queue counts, pause/run-limit state, runner
         heartbeat and update state, the empirical ETA, the configured-vs-observed
         transcription servers, the AI endpoint registry with health probes, and
-        the derived 3-stage `pipeline` lifecycle view. Unauthenticated — the
-        snapshot is non-sensitive.
+        the derived 3-stage `pipeline` lifecycle view, and the ASR runners'
+        self-report summaries (`runnerReports`, CONTRACT §1.12). Unauthenticated
+        — the snapshot is non-sensitive.
 
 
         Supplementary sections degrade rather than fail the response: a
@@ -425,6 +445,46 @@ paths:
         "500": { $ref: "#/components/responses/InternalError" }
         "503": { $ref: "#/components/responses/TokenNotConfigured" }
 
+  /api/v1/runner/report:
+    get:
+      tags: [runner]
+      operationId: getRunnerReport
+      summary: The ASR runner's latest self-report, log tail included
+      description: >
+        The latest report a runner in HTTP mode carried on its liveness
+        heartbeat (CONTRACT §1.12): host, pid, start time, the GPU it sees,
+        its latest failure and its last (≤ 50) WARNING-and-above log records,
+        oldest first. With `runner` the named runner's report, else the most
+        recently reported runner's. Unauthenticated like the other reads: the
+        runner redacts secrets (its token, bearer values, URL passwords,
+        password=/token= pairs) and caps every message at 1000 characters
+        before sending, and the server re-caps what it stores.
+      security: []
+      parameters:
+        - name: runner
+          in: query
+          required: false
+          description: The runner identity (RUNNER_IDENTITY), 1..200 characters.
+          schema: { type: string, minLength: 1, maxLength: 200 }
+      responses:
+        "200":
+          description: The report.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/RunnerReportDetail" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "404":
+          description: No report (for that runner).
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "500": { $ref: "#/components/responses/InternalError" }
+        "503":
+          description: This server keeps no runner reports (the demo).
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+
   /api/v1/runner/update:
     post:
       tags: [runner]
@@ -438,8 +498,18 @@ paths:
 
 
         An empty or omitted `version` **clears** the request (resets the update
-        state). The body is decoded with unknown fields rejected; malformed JSON
+        state to `idle` — unless the runner is mid-attempt, whose `updating`
+        state is kept so the server does not request a new target under the
+        swap; CONTRACT §1.4 "Following the server version"). The body is decoded with unknown fields rejected; malformed JSON
         is a 400.
+
+
+        The request is the operator's (`desiredSource: operator`). When the
+        server runs with `RUNNER_FOLLOW_SERVER_VERSION`, it wins over the
+        server's own release tag until it is cleared; after a clear the server
+        requests its release tag again within a minute (CONTRACT §1.4
+        "Following the server version"). `version` may be a release tag or a
+        full 40-character commit SHA (to try a branch's runner).
       security:
         - bearerAuth: []
       requestBody:
@@ -461,6 +531,447 @@ paths:
         "401": { $ref: "#/components/responses/Unauthorized" }
         "500": { $ref: "#/components/responses/InternalError" }
         "503": { $ref: "#/components/responses/TokenNotConfigured" }
+
+  /api/v1/asr/info:
+    get:
+      tags: [asr]
+      operationId: asrInfo
+      summary: Runner API discovery
+      description: >
+        The runner API's version, the earmark build serving it, the database's
+        schema (goose) version and the supported route groups. The extension
+        point of the API: new capabilities appear here as new `features` (and
+        new fields and routes), never as changes to existing ones. Replaces a
+        client's direct schema check — a server with this route is far past
+        migration 00018.
+      security:
+        - runnerBearer: []
+      responses:
+        "200":
+          description: Discovery document.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ASRInfo" }
+              example: { apiVersion: 1, serverVersion: "v0.60.0", schemaVersion: 19, features: [control, heartbeat, gpu-parked, update-state, claim, jobs, arbiter-resume] }
+        "401": { $ref: "#/components/responses/RunnerUnauthorized" }
+        "500": { $ref: "#/components/responses/InternalError" }
+        "503": { $ref: "#/components/responses/RunnerTokenNotConfigured" }
+
+  /api/v1/asr/control:
+    get:
+      tags: [asr]
+      operationId: asrControl
+      summary: Runner control state
+      description: >
+        One unlocked (advisory) read of the `runner_control` row plus whether a
+        claimable job exists (`pending`, `attempts < 3`). A missing row reads as
+        the runner's defaults: not paused, `runLimit` null, `phase` "idle", no
+        arbiter yield, versions null. The authoritative gate is the claim, not
+        this read.
+      security:
+        - runnerBearer: []
+      responses:
+        "200":
+          description: Control state.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ASRControl" }
+        "401": { $ref: "#/components/responses/RunnerUnauthorized" }
+        "500": { $ref: "#/components/responses/InternalError" }
+        "503": { $ref: "#/components/responses/RunnerTokenNotConfigured" }
+
+  /api/v1/asr/heartbeat:
+    post:
+      tags: [asr]
+      operationId: asrRunnerHeartbeat
+      summary: Runner liveness heartbeat
+      description: >
+        Stamps `runner_heartbeat_at = now()` and, when `version` is non-empty,
+        `runner_version` (an empty version is the liveness-only stamp). Sent
+        every poll cycle, working or idle. That stamp alone decides the
+        response. Every other field is the runner's optional self-report
+        (CONTRACT §1.12): with `runner` set it is upserted into
+        `runner_reports` after the stamp, best-effort — a report that does
+        not decode or validate is skipped and a failed upsert logged, never
+        turning the 204 into an error.
+      security:
+        - runnerBearer: []
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ASRHeartbeatRequest" }
+            example:
+              version: "v0.60.0"
+              runner: "desktop-2"
+              host: "desktop-2"
+              pid: 4242
+              startedAt: "2026-12-01T09:00:00+00:00"
+              gpu: { name: "NVIDIA GeForce RTX 5090", vramUsedMb: 5120, vramTotalMb: 32607, utilPercent: 87 }
+              lastError: null
+              logTail:
+                - { at: "2026-12-01T09:05:00+00:00", level: "WARNING", logger: "asr-runner", message: "Heartbeat failed for job …" }
+      responses:
+        "204": { description: Stamped. }
+        "400": { $ref: "#/components/responses/ASRBadRequest" }
+        "401": { $ref: "#/components/responses/RunnerUnauthorized" }
+        "408": { $ref: "#/components/responses/RequestTimeout" }
+        "413": { $ref: "#/components/responses/PayloadTooLarge" }
+        "422": { $ref: "#/components/responses/ASRUnprocessable" }
+        "500": { $ref: "#/components/responses/InternalError" }
+        "503": { $ref: "#/components/responses/RunnerTokenNotConfigured" }
+
+  /api/v1/asr/gpu-parked:
+    put:
+      tags: [asr]
+      operationId: asrSetGPUParked
+      summary: Publish whether the model is off the GPU
+      description: >
+        Writes `runner_gpu_parked` (CONTRACT §1.4 "Acknowledgement"), after the
+        park/unpark and reflecting its real outcome: `true` only after a park
+        that succeeded.
+      security:
+        - runnerBearer: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ASRGPUParkedRequest" }
+            example: { parked: true }
+      responses:
+        "204": { description: Stamped. }
+        "400": { $ref: "#/components/responses/ASRBadRequest" }
+        "401": { $ref: "#/components/responses/RunnerUnauthorized" }
+        "408": { $ref: "#/components/responses/RequestTimeout" }
+        "413": { $ref: "#/components/responses/PayloadTooLarge" }
+        "422": { $ref: "#/components/responses/ASRUnprocessable" }
+        "500": { $ref: "#/components/responses/InternalError" }
+        "503": { $ref: "#/components/responses/RunnerTokenNotConfigured" }
+
+  /api/v1/asr/update-state:
+    put:
+      tags: [asr]
+      operationId: asrSetUpdateState
+      summary: Report a self-update transition
+      description: >
+        Writes `runner_update_state`, `runner_update_error` (NUL bytes dropped,
+        truncated to 2000 characters; null clears it) and `runner_update_at = now()`. Only the
+        runner's own states are accepted — `requested` and `idle` are written by
+        the control API (`POST /api/v1/runner/update`), so they are a 400 here.
+        With `version` the write is target-scoped: it applies only while that
+        version is still `desired_runner_version`, and is otherwise a no-op that
+        still answers 204 (the target was replaced; nothing to retry). Without
+        it the write is unconditional (older runners).
+      security:
+        - runnerBearer: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ASRUpdateStateRequest" }
+            example: { state: failed, error: "self-check failed", version: v0.51.0 }
+      responses:
+        "204": { description: Recorded, or dropped because `version` is no longer the desired version. }
+        "400": { $ref: "#/components/responses/ASRBadRequest" }
+        "401": { $ref: "#/components/responses/RunnerUnauthorized" }
+        "408": { $ref: "#/components/responses/RequestTimeout" }
+        "413": { $ref: "#/components/responses/PayloadTooLarge" }
+        "422": { $ref: "#/components/responses/ASRUnprocessable" }
+        "500": { $ref: "#/components/responses/InternalError" }
+        "503": { $ref: "#/components/responses/RunnerTokenNotConfigured" }
+
+  /api/v1/asr/claim:
+    post:
+      tags: [asr]
+      operationId: asrClaim
+      summary: Claim one job, honouring the gate
+      description: >
+        The gated claim (CONTRACT §1.3, §1.4 "Gate") in one transaction: lock
+        `runner_control` FOR UPDATE; paused → `reason: paused`; a job still
+        `claimed` by this `runner` (its claim response was lost, or it
+        restarted under the same identity) is handed back — attempts + 1,
+        `run_limit` not spent again, `resumed: true` — or, already at 3
+        attempts, marked failed (CONTRACT §1.3 "Claim recovery");
+        `run_limit ≤ 0` → `reason: run_limit`; else claim the oldest `pending` job with
+        `attempts < 3` (FOR UPDATE SKIP LOCKED — concurrent claimers get
+        different jobs) for `runner`, incrementing its attempts, and decrement
+        a bounded `run_limit` only when a job was claimed. No job →
+        `reason: empty`. `biasTerms` is the book's `book_metadata.bias_terms`
+        as stored, read after the commit; null when absent or unreadable.
+      security:
+        - runnerBearer: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ASRRunnerRequest" }
+            example: { runner: "desktop-2" }
+      responses:
+        "200":
+          description: The claim outcome.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ASRClaimResponse" }
+              example:
+                job: { id: "3f1c9a52-6a0e-4a43-9a43-0d2a4f7d9b10", filePath: "/books/Author/Title/01.m4b", checksum: "9f86d0…", biasTerms: ["Muad'Dib"] }
+                reason: claimed
+                resumed: false
+        "400": { $ref: "#/components/responses/ASRBadRequest" }
+        "401": { $ref: "#/components/responses/RunnerUnauthorized" }
+        "408": { $ref: "#/components/responses/RequestTimeout" }
+        "413": { $ref: "#/components/responses/PayloadTooLarge" }
+        "422": { $ref: "#/components/responses/ASRUnprocessable" }
+        "500": { $ref: "#/components/responses/InternalError" }
+        "503": { $ref: "#/components/responses/RunnerTokenNotConfigured" }
+
+  /api/v1/asr/jobs/{id}:
+    get:
+      parameters:
+        - $ref: "#/components/parameters/JobID"
+      tags: [asr]
+      operationId: asrJobStatus
+      summary: A job's current status
+      security:
+        - runnerBearer: []
+      responses:
+        "200":
+          description: The job's status.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ASRJobStatus" }
+        "400": { $ref: "#/components/responses/ASRBadRequest" }
+        "401": { $ref: "#/components/responses/RunnerUnauthorized" }
+        "404":
+          description: No job has this id.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+              example: { error: "job not found" }
+        "500": { $ref: "#/components/responses/InternalError" }
+        "503": { $ref: "#/components/responses/RunnerTokenNotConfigured" }
+
+  /api/v1/asr/jobs/{id}/heartbeat:
+    post:
+      parameters:
+        - $ref: "#/components/parameters/JobID"
+      tags: [asr]
+      operationId: asrJobHeartbeat
+      summary: Keep a claimed job fresh
+      description: >
+        Stamps the job's `updated_at`, guarded on `status = 'claimed' AND
+        claimed_by = runner`, so the stale sweep does not re-pend a job still
+        running. 409 when the guard matches nothing: the claim is lost and the
+        runner must stop working on the job.
+      security:
+        - runnerBearer: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ASRRunnerRequest" }
+      responses:
+        "204": { description: Stamped. }
+        "400": { $ref: "#/components/responses/ASRBadRequest" }
+        "401": { $ref: "#/components/responses/RunnerUnauthorized" }
+        "409": { $ref: "#/components/responses/ClaimLost" }
+        "408": { $ref: "#/components/responses/RequestTimeout" }
+        "413": { $ref: "#/components/responses/PayloadTooLarge" }
+        "422": { $ref: "#/components/responses/ASRUnprocessable" }
+        "500": { $ref: "#/components/responses/InternalError" }
+        "503": { $ref: "#/components/responses/RunnerTokenNotConfigured" }
+
+  /api/v1/asr/jobs/{id}/complete:
+    post:
+      parameters:
+        - $ref: "#/components/parameters/JobID"
+      tags: [asr]
+      operationId: asrComplete
+      summary: Store the transcript and mark the job done
+      description: >
+        One transaction (CONTRACT §1.3 "Mark done", §1.5): lock the job row
+        guarded on the caller's claim; insert the transcript (`file_path` and
+        `checksum` from the job row; ON CONFLICT (job_id) DO NOTHING); set
+        `status = 'done'`; upsert `run_metrics` under a savepoint — a metrics
+        failure rolls back to it, never undoes the transcript, and answers
+        `metricsWritten: false`; commit. No claim: nothing is written; a job
+        already `done` under this runner's claim (`claimed_by = runner` — a
+        replay after a lost response) is 200 `alreadyDone: true` (metrics still
+        upserted, best-effort), anything else — a job another runner finished
+        included — is 409. `language` and `modelName` are required (non-empty).
+        The body may be up to 64 MiB; `segments` is stored verbatim, except
+        that U+0000 is dropped from every text field and from every string
+        (keys included) in `segments`, `asrParams` and the metrics' JSON —
+        Postgres text and jsonb cannot store it, and rejecting the request
+        would lose the transcript. One request peaks at roughly 3–4× its body
+        size in server memory.
+      security:
+        - runnerBearer: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ASRCompleteRequest" }
+      responses:
+        "200":
+          description: The job is done.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ASRCompleteResponse" }
+              example: { status: done, alreadyDone: false, metricsWritten: true }
+        "400": { $ref: "#/components/responses/ASRBadRequest" }
+        "401": { $ref: "#/components/responses/RunnerUnauthorized" }
+        "409": { $ref: "#/components/responses/ClaimLost" }
+        "408": { $ref: "#/components/responses/RequestTimeout" }
+        "413": { $ref: "#/components/responses/PayloadTooLarge" }
+        "422": { $ref: "#/components/responses/ASRUnprocessable" }
+        "500": { $ref: "#/components/responses/InternalError" }
+        "503": { $ref: "#/components/responses/RunnerTokenNotConfigured" }
+
+  /api/v1/asr/jobs/{id}/release:
+    post:
+      parameters:
+        - $ref: "#/components/parameters/JobID"
+      tags: [asr]
+      operationId: asrRelease
+      summary: Hand a claimed job back, attempt refunded
+      description: >
+        Graceful stop or mid-job GPU yield: back to `pending`, claim cleared,
+        `attempts = GREATEST(attempts - 1, 0)`, guarded on the caller's claim.
+        `released: false` when the job is no longer claimed by the caller
+        (nothing changed).
+      security:
+        - runnerBearer: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ASRRunnerRequest" }
+      responses:
+        "200":
+          description: Release outcome.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ASRReleaseResponse" }
+        "400": { $ref: "#/components/responses/ASRBadRequest" }
+        "401": { $ref: "#/components/responses/RunnerUnauthorized" }
+        "408": { $ref: "#/components/responses/RequestTimeout" }
+        "413": { $ref: "#/components/responses/PayloadTooLarge" }
+        "422": { $ref: "#/components/responses/ASRUnprocessable" }
+        "500": { $ref: "#/components/responses/InternalError" }
+        "503": { $ref: "#/components/responses/RunnerTokenNotConfigured" }
+
+  /api/v1/asr/jobs/{id}/release-transient:
+    post:
+      parameters:
+        - $ref: "#/components/parameters/JobID"
+      tags: [asr]
+      operationId: asrReleaseTransient
+      summary: Release after transient retries ran out
+      description: >
+        CONTRACT §1.3 "Transient vs permanent failures": the attempt is NOT
+        refunded. With attempts below 3 the job goes back to `pending` with the
+        error recorded; on the last attempt it is `failed` with
+        "max attempts reached; last transient error: …". `status` is the new
+        status, or null when the job is not claimed by the caller.
+      security:
+        - runnerBearer: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ASRRunnerErrorRequest" }
+      responses:
+        "200":
+          description: The job's new status.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ASRReleaseTransientResponse" }
+        "400": { $ref: "#/components/responses/ASRBadRequest" }
+        "401": { $ref: "#/components/responses/RunnerUnauthorized" }
+        "408": { $ref: "#/components/responses/RequestTimeout" }
+        "413": { $ref: "#/components/responses/PayloadTooLarge" }
+        "422": { $ref: "#/components/responses/ASRUnprocessable" }
+        "500": { $ref: "#/components/responses/InternalError" }
+        "503": { $ref: "#/components/responses/RunnerTokenNotConfigured" }
+
+  /api/v1/asr/jobs/{id}/fail:
+    post:
+      parameters:
+        - $ref: "#/components/parameters/JobID"
+      tags: [asr]
+      operationId: asrFail
+      summary: Mark a claimed job permanently failed
+      description: >
+        `status = 'failed'` with the error (NUL bytes dropped, truncated to 2000
+        characters),
+        guarded on the caller's claim. `failed: false` when the job is not
+        claimed by the caller.
+      security:
+        - runnerBearer: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ASRRunnerErrorRequest" }
+      responses:
+        "200":
+          description: Fail outcome.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ASRFailResponse" }
+        "400": { $ref: "#/components/responses/ASRBadRequest" }
+        "401": { $ref: "#/components/responses/RunnerUnauthorized" }
+        "408": { $ref: "#/components/responses/RequestTimeout" }
+        "413": { $ref: "#/components/responses/PayloadTooLarge" }
+        "422": { $ref: "#/components/responses/ASRUnprocessable" }
+        "500": { $ref: "#/components/responses/InternalError" }
+        "503": { $ref: "#/components/responses/RunnerTokenNotConfigured" }
+
+  /api/v1/asr/arbiter/resume:
+    post:
+      tags: [asr]
+      operationId: asrArbiterResume
+      summary: gpu-arbiter resume — let the runner back on the GPU
+      description: >
+        The gpu-arbiter gate's resume transition (CONTRACT §1.4 "gpu-arbiter
+        yield"), one transaction under `lock_timeout` 2 s / `statement_timeout`
+        2.5 s around `SELECT … FROM runner_control WHERE id = 1 FOR UPDATE`.
+        `arbiter_yield` true → false (stamping `arbiter_yield_at`). A legacy
+        pre-00018 hold — `phase = 'analyze'` with `updated_by` starting
+        `gpu-arbiter:yield:` — restores the displaced phase (`transcribe`,
+        anything else NULL = idle) and stamps `updated_by =
+        'gpu-arbiter:resume'`; `updated_by` is written on that path only. A
+        missing row is a no-op success (`rowMissing: true`). The body may be
+        empty; `actor` is accepted and ignored.
+      security:
+        - runnerBearer: []
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ASRArbiterResumeRequest" }
+            example: {}
+      responses:
+        "200":
+          description: What the resume changed.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ASRArbiterResumeResponse" }
+              example: { rowMissing: false, yieldCleared: true, legacyReleased: false }
+        "400": { $ref: "#/components/responses/ASRBadRequest" }
+        "401": { $ref: "#/components/responses/RunnerUnauthorized" }
+        "408": { $ref: "#/components/responses/RequestTimeout" }
+        "413": { $ref: "#/components/responses/PayloadTooLarge" }
+        "500": { $ref: "#/components/responses/InternalError" }
+        "503":
+          description: >
+            `RUNNER_API_TOKEN` is unset on the server (`runner API token not
+            configured`), or the `runner_control` row stayed locked past the
+            transition's timeouts (`runner_control busy` — retry).
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+              example: { error: "runner_control busy" }
 
   /api/v1/openapi.yaml:
     get:
@@ -491,6 +1002,24 @@ components:
         `Authorization: Bearer <CONTROL_API_TOKEN>`, compared in constant time
         against the server's configured token. Required by every mutating
         operation.
+    runnerBearer:
+      type: http
+      scheme: bearer
+      description: >
+        `Authorization: Bearer <RUNNER_API_TOKEN>`, compared in constant time
+        against the server's configured runner token. Required by every ASR
+        runner API operation (`/api/v1/asr/*`); a separate secret from
+        `CONTROL_API_TOKEN`.
+
+  parameters:
+    JobID:
+      name: id
+      in: path
+      required: true
+      description: The job's id (`transcription_jobs.id`). Anything but a UUID is a 400.
+      schema:
+        type: string
+        format: uuid
 
   responses:
     BadRequest:
@@ -533,7 +1062,660 @@ components:
           schema: { $ref: "#/components/schemas/Error" }
           example: { error: "control API token not configured" }
 
+    RunnerUnauthorized:
+      description: >
+        The bearer token is missing or does not match the server's configured
+        `RUNNER_API_TOKEN` (the control token is not accepted here).
+      headers:
+        WWW-Authenticate:
+          description: Always `Bearer`.
+          schema:
+            type: string
+            examples: ["Bearer"]
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+          example: { error: "unauthorized" }
+    RunnerTokenNotConfigured:
+      description: >
+        **`RUNNER_API_TOKEN` is unset on the server**, so every runner API
+        operation fails closed (or, on a server without a database, the runner
+        API is not available). Retrying will not help until the operator
+        configures the token.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+          example: { error: "runner API token not configured" }
+    ASRBadRequest:
+      description: >
+        `{id}` is not a UUID, `runner` is missing or longer than 200
+        characters, the body is not ONE JSON value (anything but whitespace
+        after it — a second document, trailing garbage — is a 400 too), or a
+        field fails its constraint
+        (e.g. `segments` not an array, an empty complete `language` or
+        `modelName`, an unknown update `state`). Unknown fields are ignored,
+        not rejected. Permanent: the runner does not retry a 400.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    PayloadTooLarge:
+      description: >
+        The body is over its cap — 64 KiB, or 64 MiB for complete — trailing
+        whitespace included.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+          example: { error: "request body too large" }
+    RequestTimeout:
+      description: >
+        The body did not arrive within its read deadline — 10 s, or 2 min for
+        complete. Transient: the runner retries.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+          example: { error: "request body not received in time" }
+    ASRUnprocessable:
+      description: >
+        Postgres rejected the request's own data — a data exception (SQLSTATE
+        class 22, e.g. `22021` a NUL byte in a text field, `22P02` malformed
+        JSON such as a lone `\ud800` surrogate, `22003` a number out of range) or
+        an integrity violation (class 23). Deterministic, so **permanent**: the
+        same request fails the same way every time and must not be retried
+        (unlike a 500). Nothing was written; a job keeps its claim. The body
+        names only the SQLSTATE.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+          example: { error: "request data rejected by the database (SQLSTATE 22021)" }
+    ClaimLost:
+      description: >
+        The job is no longer claimed by this runner (the stale sweep re-pended
+        it, another claim took it over, or it was requeued). Nothing was
+        written; the runner must leave the job alone.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+          example: { error: "claim lost" }
+
   schemas:
+    ASRArbiterResumeRequest:
+      description: |
+        Optional body; may be empty.
+      properties:
+        actor:
+          description: |
+            Who asked; accepted and ignored for now.
+          type:
+            - string
+            - "null"
+      type: object
+    ASRArbiterResumeResponse:
+      description: |
+        What the resume changed. All false: nothing to undo.
+      properties:
+        legacyReleased:
+          description: |
+            A pre-00018 gate's phase hold was released.
+          type: boolean
+        rowMissing:
+          description: |
+            There is no control row, so the runner never parks; nothing to resume.
+          type: boolean
+        yieldCleared:
+          description: |
+            `arbiter_yield` was true and is now false.
+          type: boolean
+      required:
+        - rowMissing
+        - yieldCleared
+        - legacyReleased
+      type: object
+    ASRClaimResponse:
+      description: |
+        The gated claim's outcome: `job` is set exactly when `reason` is `claimed`.
+      properties:
+        job:
+          oneOf:
+            - $ref: '#/components/schemas/ASRClaimedJob'
+            - type: "null"
+        reason:
+          description: |
+            Why: a job was claimed, the pipeline is paused, the bounded run is spent, or no claimable job
+            exists.
+          enum:
+            - claimed
+            - paused
+            - run_limit
+            - empty
+          type: string
+        resumed:
+          description: |
+            `job` is the caller's own claim handed back — it was still `claimed` by this runner (a lost claim
+            response, or a restart under the same RUNNER_IDENTITY): attempts + 1, `run_limit` not spent again
+            (CONTRACT §1.3 "Claim recovery"). `false` for a newly claimed job and when `job` is null.
+          type: boolean
+      required:
+        - job
+        - reason
+        - resumed
+      type: object
+    ASRClaimedJob:
+      description: |
+        A job claimed for the caller.
+      properties:
+        biasTerms:
+          description: |
+            `book_metadata.bias_terms` of the book directory, as stored (the runner strips and filters); `null`
+            when absent or unreadable.
+          items:
+            type: string
+          type:
+            - array
+            - "null"
+        checksum:
+          description: |
+            The file's SHA-256 recorded at enqueue.
+          type: string
+        filePath:
+          description: |
+            The producer-side path (POSIX, rooted at the Go service's BOOKS_DIR).
+          type: string
+        id:
+          description: |
+            The job id (UUID).
+          format: uuid
+          type: string
+      required:
+        - id
+        - filePath
+        - checksum
+        - biasTerms
+      type: object
+    ASRCompleteRequest:
+      description: |
+        A finished transcription. `file_path` and `checksum` are taken from the job row, not from the body.
+        A JSON `null` for an optional field means absent (SQL NULL).
+      required:
+        - runner
+        - language
+        - modelName
+        - durationSeconds
+        - segments
+      properties:
+        asrModelSha256:
+          description: |
+            SHA-256 of the model checkpoint (provenance, §1.9).
+          type:
+            - string
+            - "null"
+        asrParams:
+          description: |
+            The ASR parameters, a JSON object stored verbatim as jsonb (U+0000 dropped from its strings); `null`
+            or absent = NULL. Anything but an object or null is a 400.
+        asrRunnerVersion:
+          description: |
+            The runner version that produced the transcript.
+          type:
+            - string
+            - "null"
+        durationSeconds:
+          description: |
+            Audio duration in seconds.
+          type: number
+        embeddedAsin:
+          description: |
+            The ASIN tag read from the audio file (CONTRACT §1.6).
+          type:
+            - string
+            - "null"
+        language:
+          description: |
+            Detected language (`transcripts.language`). Required, non-empty.
+          type: string
+        metrics:
+          description: |
+            The run_metrics slice; absent or null writes no metrics.
+          oneOf:
+            - $ref: '#/components/schemas/ASRRunMetrics'
+            - type: "null"
+        modelName:
+          description: |
+            The ASR model id (`transcripts.model_name`). Required, non-empty.
+          type: string
+        rawText:
+          description: |
+            The full transcript text. U+0000 is dropped (Postgres text cannot store it).
+          type: string
+        runner:
+          description: |
+            The runner's identity; must hold the claim.
+          type: string
+        segments:
+          description: |
+            The transcript segments (CONTRACT §1.2.1), stored verbatim as jsonb, except that U+0000 is dropped
+            from every string and key (jsonb cannot store it). Must be a JSON array.
+          items:
+            type: object
+          type: array
+        speakerCount:
+          description: |
+            Distinct speakers, when diarized.
+          type:
+            - integer
+            - "null"
+      type: object
+    ASRCompleteResponse:
+      description: |
+        The job is done.
+      properties:
+        alreadyDone:
+          description: |
+            The job was already done — a replay of a write that landed; nothing but the metrics was written.
+          type: boolean
+        metricsWritten:
+          description: |
+            The run_metrics upsert succeeded. A failure never undoes the transcript.
+          type: boolean
+        status:
+          description: |
+            Always `done`.
+          enum:
+            - done
+          type: string
+      required:
+        - status
+        - alreadyDone
+        - metricsWritten
+      type: object
+    ASRControl:
+      description: |
+        One advisory read of `runner_control` (CONTRACT §1.4) plus whether claimable work exists. A missing
+        row reads as the defaults: not paused, `runLimit` null, `phase` "idle", no arbiter yield, versions
+        null.
+      properties:
+        arbiterYield:
+          description: |
+            gpu-arbiter asks the runner off the GPU (migration 00018).
+          type: boolean
+        arbiterYieldAt:
+          description: |
+            UTC RFC 3339 time of the last gpu-arbiter yield/resume write; `null` until one.
+          format: date-time
+          type:
+            - string
+            - "null"
+        desiredRunnerVersion:
+          description: |
+            The version the runner is asked to run (an operator's request, or the server's own release under
+            `RUNNER_FOLLOW_SERVER_VERSION`); `null` when none.
+          type:
+            - string
+            - "null"
+        desiredRunnerVersionSource:
+          description: |
+            Who set `desiredRunnerVersion` (migration 00021): `operator` (the control API / dashboard), `follow`
+            (the server's own release tag, `RUNNER_FOLLOW_SERVER_VERSION`), or `null` (none, or set by a server
+            predating the column). Informational: the runner's update rule does not depend on it.
+          enum:
+            - operator
+            - follow
+            - null
+          type:
+            - string
+            - "null"
+        gpuParked:
+          description: |
+            `runner_gpu_parked`. Only a definite `true` means the model is off the GPU; `null` (never stamped)
+            reads as NOT parked.
+          type:
+            - boolean
+            - "null"
+        heartbeatAgeSeconds:
+          description: |
+            Seconds since the runner's last liveness heartbeat; `null` when it has never stamped.
+          type:
+            - number
+            - "null"
+        paused:
+          description: |
+            Global stop: the runner claims nothing and parks.
+          type: boolean
+        pendingWork:
+          description: |
+            A job is `pending` with `attempts < 3`.
+          type: boolean
+        phase:
+          description: |
+            The batch coordinator's phase, `idle` for NULL/missing. The runner parks on anything but
+            `idle`/`transcribe`.
+          enum:
+            - idle
+            - transcribe
+            - analyze
+          type: string
+        runLimit:
+          description: |
+            Remaining claims in a bounded run; `null` = unlimited.
+          type:
+            - integer
+            - "null"
+        runnerUpdateState:
+          description: |
+            The self-update state machine (`idle`, `requested`, `updating`, `success`, `failed`); `null` when
+            never set.
+          type:
+            - string
+            - "null"
+        runnerVersion:
+          description: |
+            The version the runner last reported in its heartbeat.
+          type:
+            - string
+            - "null"
+      required:
+        - paused
+        - runLimit
+        - phase
+        - arbiterYield
+        - arbiterYieldAt
+        - pendingWork
+        - desiredRunnerVersion
+        - runnerUpdateState
+        - runnerVersion
+        - gpuParked
+        - heartbeatAgeSeconds
+        - desiredRunnerVersionSource
+      type: object
+    ASRFailResponse:
+      description: |
+        Fail outcome.
+      properties:
+        failed:
+          description: |
+            False when the job is not claimed by the caller (nothing changed).
+          type: boolean
+      required:
+        - failed
+      type: object
+    ASRGPUParkedRequest:
+      description: |
+        The runner's park acknowledgement (`runner_gpu_parked`).
+      required:
+        - parked
+      properties:
+        parked:
+          description: |
+            True only after a park that succeeded.
+          type: boolean
+      type: object
+    ASRHeartbeatRequest:
+      description: |
+        Liveness heartbeat. An absent or empty `version` stamps liveness only.
+      properties:
+        gpu:
+          oneOf:
+            - $ref: '#/components/schemas/RunnerGPU'
+            - type: "null"
+        host:
+          type:
+            - string
+            - "null"
+        lastError:
+          oneOf:
+            - $ref: '#/components/schemas/RunnerLastError'
+            - type: "null"
+        logTail:
+          items:
+            $ref: '#/components/schemas/RunnerLogEntry'
+          type:
+            - array
+            - "null"
+        pid:
+          type:
+            - integer
+            - "null"
+        runner:
+          type:
+            - string
+            - "null"
+        startedAt:
+          type:
+            - string
+            - "null"
+        version:
+          description: |
+            The earmark tag the runner runs (stamped into `runner_version`).
+          type: string
+      type: object
+    ASRInfo:
+      description: |
+        Discovery for the ASR runner API (`GET /api/v1/asr/info`). Additive-only within apiVersion 1.
+      properties:
+        apiVersion:
+          description: |
+            The runner API version; `1`. A breaking change needs a new version and a new path prefix.
+          type: integer
+        features:
+          description: |
+            The supported route groups: `control`, `heartbeat`, `gpu-parked`, `update-state`, `claim`, `jobs`,
+            `arbiter-resume`. New groups are added; none is removed or changed within apiVersion 1. Clients
+            ignore names they do not know.
+          items:
+            type: string
+          type:
+            - array
+            - "null"
+        schemaVersion:
+          description: |
+            The database's goose schema version (CONTRACT §1.8).
+          type: integer
+        serverVersion:
+          description: |
+            The earmark build serving the API (`dev` for an unreleased build).
+          type: string
+      required:
+        - apiVersion
+        - serverVersion
+        - schemaVersion
+        - features
+      type: object
+    ASRJobStatus:
+      description: |
+        A job's current status.
+      properties:
+        id:
+          description: |
+            The job id.
+          format: uuid
+          type: string
+        status:
+          description: |
+            The job's status.
+          enum:
+            - pending
+            - claimed
+            - done
+            - failed
+          type: string
+      required:
+        - id
+        - status
+      type: object
+    ASRReleaseResponse:
+      description: |
+        Release outcome.
+      properties:
+        released:
+          description: |
+            False when the job is no longer claimed by the caller (nothing changed).
+          type: boolean
+      required:
+        - released
+      type: object
+    ASRReleaseTransientResponse:
+      description: |
+        Transient-release outcome.
+      properties:
+        status:
+          description: |
+            The job's new status; `null` when it is not claimed by the caller.
+          enum:
+            - pending
+            - failed
+            - null
+          type:
+            - string
+            - "null"
+      required:
+        - status
+      type: object
+    ASRRunMetrics:
+      description: |
+        The runner-owned `run_metrics` columns (CONTRACT §1.5), every key optional (absent or null = NULL).
+        Decoded leniently: if this object does not decode (a value of the wrong type), the transcript is
+        still written and the response says `metricsWritten: false`.
+      properties:
+        asrFamily:
+          type:
+            - string
+            - "null"
+        asrModel:
+          type:
+            - string
+            - "null"
+        asrRuntime:
+          type:
+            - string
+            - "null"
+        audioBytes:
+          type:
+            - integer
+            - "null"
+        audioChannels:
+          type:
+            - integer
+            - "null"
+        audioCodec:
+          type:
+            - string
+            - "null"
+        audioFormat:
+          type:
+            - string
+            - "null"
+        audioSampleRate:
+          type:
+            - integer
+            - "null"
+        capsApplied:
+          description: |
+            Applied capabilities (CONTRACT §2.13), any JSON value stored as jsonb.
+        capsRequested:
+          description: |
+            Requested capabilities (CONTRACT §2.13), any JSON value stored as jsonb.
+        capsSkippedReason:
+          description: |
+            Why a requested capability was declined (CONTRACT §2.13), any JSON value stored as jsonb.
+        charCount:
+          type:
+            - integer
+            - "null"
+        chunked:
+          type:
+            - boolean
+            - "null"
+        computeType:
+          type:
+            - string
+            - "null"
+        meanWordConfidence:
+          type:
+            - number
+            - "null"
+        nWindows:
+          type:
+            - integer
+            - "null"
+        runnerHost:
+          type:
+            - string
+            - "null"
+        segmentCount:
+          type:
+            - integer
+            - "null"
+        transcribeFinishedAt:
+          description: |
+            RFC 3339. A value the database cannot parse fails only the metrics write.
+          format: date-time
+          type:
+            - string
+            - "null"
+        transcribeStartedAt:
+          description: |
+            RFC 3339. A value the database cannot parse fails only the metrics write.
+          format: date-time
+          type:
+            - string
+            - "null"
+        wordCount:
+          type:
+            - integer
+            - "null"
+      type: object
+    ASRRunnerErrorRequest:
+      description: |
+        The calling runner and the error to record.
+      required:
+        - runner
+      properties:
+        error:
+          description: |
+            The error to record; NUL bytes are dropped and it is truncated to 2000 characters.
+          type: string
+        runner:
+          description: |
+            The runner's identity, 1–200 characters.
+          type: string
+      type: object
+    ASRRunnerRequest:
+      description: |
+        Names the calling runner. Unknown fields are ignored.
+      required:
+        - runner
+      properties:
+        runner:
+          description: |
+            The runner's identity (RUNNER_IDENTITY, written to `claimed_by`), 1–200 characters.
+          type: string
+      type: object
+    ASRUpdateStateRequest:
+      description: |
+        A self-update transition reported by the runner.
+      required:
+        - state
+      properties:
+        error:
+          description: |
+            Failure detail (NUL bytes dropped, truncated to 2000 characters); absent or null clears it.
+          type:
+            - string
+            - "null"
+        state:
+          description: |
+            The new state. `requested` and `idle` belong to the control API and are a 400 here.
+          enum:
+            - updating
+            - success
+            - failed
+          type: string
+        version:
+          description: |
+            The target this transition belongs to (the desired version the runner is attempting or has reached; CONTRACT §1.4 "Following the server version"). When present the write applies only while `desired_runner_version` IS NOT DISTINCT FROM it — a stamp for a target replaced meanwhile is dropped (still `204`). Absent or null: the legacy unconditional write (runners that predate the field).
+          type:
+            - string
+            - "null"
+      type: object
     AuditPage:
       description: |
         One page of an audit source (CONTRACT §2.12.2), rows exactly as stored.
@@ -1015,12 +2197,175 @@ components:
       required:
         - limit
       type: object
+    RunnerGPU:
+      properties:
+        name:
+          type:
+            - string
+            - "null"
+        utilPercent:
+          type:
+            - number
+            - "null"
+        vramTotalMb:
+          type:
+            - number
+            - "null"
+        vramUsedMb:
+          type:
+            - number
+            - "null"
+      required:
+        - name
+        - vramUsedMb
+        - vramTotalMb
+        - utilPercent
+      type: object
+    RunnerLastError:
+      properties:
+        at:
+          type:
+            - string
+            - "null"
+        kind:
+          type:
+            - string
+            - "null"
+        message:
+          type: string
+      required:
+        - message
+        - at
+        - kind
+      type: object
+    RunnerLogEntry:
+      properties:
+        at:
+          type: string
+        level:
+          type: string
+        logger:
+          type: string
+        message:
+          type: string
+      required:
+        - at
+        - level
+        - logger
+        - message
+      type: object
+    RunnerReport:
+      properties:
+        ageSeconds:
+          type: number
+        gpu:
+          oneOf:
+            - $ref: '#/components/schemas/RunnerGPU'
+            - type: "null"
+        host:
+          type:
+            - string
+            - "null"
+        lastError:
+          oneOf:
+            - $ref: '#/components/schemas/RunnerLastError'
+            - type: "null"
+        logTailCount:
+          type: integer
+        pid:
+          type:
+            - integer
+            - "null"
+        reportedAt:
+          type: string
+        runner:
+          type: string
+        startedAt:
+          type:
+            - string
+            - "null"
+        version:
+          type:
+            - string
+            - "null"
+      required:
+        - runner
+        - version
+        - host
+        - pid
+        - startedAt
+        - reportedAt
+        - ageSeconds
+        - gpu
+        - lastError
+        - logTailCount
+      type: object
+    RunnerReportDetail:
+      properties:
+        ageSeconds:
+          type: number
+        gpu:
+          oneOf:
+            - $ref: '#/components/schemas/RunnerGPU'
+            - type: "null"
+        host:
+          type:
+            - string
+            - "null"
+        lastError:
+          oneOf:
+            - $ref: '#/components/schemas/RunnerLastError'
+            - type: "null"
+        logTail:
+          items:
+            $ref: '#/components/schemas/RunnerLogEntry'
+          type:
+            - array
+            - "null"
+        logTailCount:
+          type: integer
+        pid:
+          type:
+            - integer
+            - "null"
+        reportedAt:
+          type: string
+        runner:
+          type: string
+        startedAt:
+          type:
+            - string
+            - "null"
+        version:
+          type:
+            - string
+            - "null"
+      required:
+        - runner
+        - version
+        - host
+        - pid
+        - startedAt
+        - reportedAt
+        - ageSeconds
+        - gpu
+        - lastError
+        - logTailCount
+        - logTail
+      type: object
     RunnerUpdate:
       description: |
         Runner version-skew and self-update state (CONTRACT §2.12). Absent from a status response entirely until the runner reports a version or an update is requested, so runners predating the feature stay invisible.
       properties:
+        desiredSource:
+          description: |
+            Who set `desiredVersion` (migration 00021): `operator` (this API / the dashboard) or `follow` (the server's own release tag, `RUNNER_FOLLOW_SERVER_VERSION`). Omitted when no version is desired, or it was set by a server predating the column.
+          enum:
+            - operator
+            - follow
+          type: string
         desiredVersion:
-          description: Version the operator asked for. Omitted when none is pending.
+          description: Version the runner is asked to run — an operator's request or, under `RUNNER_FOLLOW_SERVER_VERSION`, the server's own release tag. Omitted when none is pending.
           type: string
         error:
           description: Last update error reported by the runner. Omitted when none.
@@ -1054,7 +2399,7 @@ components:
       properties:
         version:
           description: |
-            Target earmark git tag (e.g. `v0.34.0`). Whitespace is trimmed; an empty or omitted value clears the pending update request.
+            Target earmark git ref the runner fetches `runner/runner.py` at: a release tag (e.g. `v0.34.0`) or a full 40-character commit SHA. Whitespace is trimmed; an empty or omitted value clears the pending update request.
           type: string
       type: object
     Server:
@@ -1201,6 +2546,12 @@ components:
         runnerId:
           description: Reporting runner's id. Omitted when no runner has checked in.
           type: string
+        runnerReports:
+          items:
+            $ref: '#/components/schemas/RunnerReport'
+          type:
+            - array
+            - "null"
         runnerUpdate:
           $ref: '#/components/schemas/RunnerUpdate'
         runs:
@@ -1248,6 +2599,7 @@ components:
         - runs
         - gateways
         - pipeline
+        - runnerReports
       type: object
     StepRun:
       properties:

@@ -96,6 +96,13 @@ that described it.
   CONTRACT §2.15 "Judge calls"): the paid call that produced the reply, also
   for a finding served from the `fn_calls` cache. Written by every judge path
   since the re-judge change; NULL on older findings.
+- A decide event's `finding_events.fn_call_id` is the call's own row, which
+  for a decision served from cache is a cache-hit row. `earmark
+  prune-fn-calls` may have replaced that row's `input`/`output` with the
+  marker `{"pruned": "cache_hit; body on cached_from row"}` (CONTRACT §1.9
+  "Pruning cache-hit bodies"): the prompt and reply are then on the row its
+  `cached_from` names, which is never pruned. The row itself, and its
+  metadata, stay.
 
 ### Agreement is not rejection — the `duplicate` state
 

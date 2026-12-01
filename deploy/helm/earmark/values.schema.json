@@ -30,6 +30,7 @@
       "additionalProperties": false,
       "properties": {
         "replicaCount": { "type": "integer", "minimum": 1 },
+        "runnerFollowServerVersion": { "type": "boolean" },
         "extraEnv": {
           "type": "array",
           "items": { "type": "object", "required": ["name"] }
@@ -434,6 +435,15 @@
           }
         },
         "controlApiToken": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "name":     { "type": "string", "minLength": 1 },
+            "key":      { "type": "string", "minLength": 1 },
+            "itemPath": { "type": "string" }
+          }
+        },
+        "runnerApiToken": {
           "type": "object",
           "additionalProperties": false,
           "properties": {

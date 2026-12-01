@@ -54,6 +54,7 @@ MCP_TRANSPORT=http ./earmark mcp  # HTTP transport on :8081
 ./earmark requeue --failed --yes               # retry all failed jobs (same archive semantics)
 ./earmark requeue --reembed "" --yes           # re-embed only (drop chunks, keep findings; e.g. after model/chunk change)
 ./earmark prune-chunks [--yes]                 # delete orphan chunk tails left by a re-chunk (CONTRACT §2.17); run before eval --backfill-*
+./earmark prune-fn-calls [--yes]               # drop the duplicate bodies of cache-hit fn_calls rows (CONTRACT §1.9 "Pruning cache-hit bodies"); --older-than 24h, --batch 5000, --vacuum-every 20000, --no-vacuum
 
 # After any re-chunk, re-anchor findings to the new chunks (dry-run unless --yes;
 # CONTRACT §2.17 "Re-anchoring"):
@@ -96,10 +97,8 @@ MCP_TRANSPORT=http ./earmark mcp  # HTTP transport on :8081
 # decide / scan / eval each record their run in step_runs while it runs (CONTRACT §1.10):
 # watch the "Running now" panel (Pipeline + Models pages) or GET /api/v1/runs.
 
-# Second-ASR pilot (CONTRACT §1.11; reads pilot_transcripts written by runner/pilot.py).
-# Like every command these MIGRATE on connect — never run an unmerged build against prod.
-./earmark asr-pilot vote --model ibm-granite/granite-speech-4.1-2b --asin B075VF1R27   # dry run; --yes upserts finding_asr_votes
-./earmark asr-pilot report [--asin A,B] [--format json]                     # WER vs parakeet, RTFx, VRAM, casing, votes
+# The second-ASR pilot is retired (CONTRACT §1.11, migration 23): its votes (finding_asr_votes) and
+# texts (pilot_texts) are read-only inputs to decide; `earmark asr-pilot` and runner/pilot.py are gone.
 # Audio-vote rung (CONTRACT §2.19 "Audio-vote rung"): decide HELD findings from the pilot votes, no model call.
 # Configured by MODELS_FILE audio_vote (rule + ≥2 models), or --audio-rule with --audio-model <id>@<rev> (both or neither).
 ./earmark decide --audio-vote [--book X]                                    # dry run: writes nothing, not even the recipe row
@@ -140,6 +139,16 @@ source in `internal/db/audit.go` — no prompt/reply bodies, error text, command
 paths; at most 3 reads at once, then `429` — see `docs/CONTRACT.md §2.12.2`).
 Mutations require `Authorization: Bearer $CONTROL_API_TOKEN` and fail closed
 (`503`) when the token is unset.
+The ASR runner's job protocol (claim / heartbeats / complete / fail / release,
+plus gpu-arbiter's resume) is served under `/api/v1/asr/*` with its **own**
+token, `RUNNER_API_TOKEN` (every route, fail-closed; `internal/mcp/asrapi.go` →
+`internal/db/runnerapi.go`, the runner's SQL moved server-side; CONTRACT
+§2.12.3). The two tokens are not interchangeable.
+With `RUNNER_FOLLOW_SERVER_VERSION=true` (chart `mcp.runnerFollowServerVersion`),
+`earmark mcp` requests its own release tag as the runner's desired version
+(`internal/runnerfollow`; `runner_control.desired_runner_version_source`,
+migration 00021): an operator's `POST /api/v1/runner/update` wins until cleared,
+dev builds never write (CONTRACT §1.4 "Following the server version").
 
 ## Visual Verification
 
@@ -254,6 +263,7 @@ Debug-only (both must be set):
 | `internal/worker` | Polls completed transcripts, chunks via segments, embeds, stores |
 | `internal/monitor` | Walks BOOKS_DIR, inserts pending jobs (dedup by SHA-256) |
 | `internal/mcp` | MCP server (8 tools: 6 read-only, 2 correction-review writes), status dashboard, control API, `/servers` Models page (role board). See [`internal/mcp/README.md`](internal/mcp/README.md) and [`docs/API_REFERENCE.md`](docs/API_REFERENCE.md) for full details. |
+| `internal/runnerfollow` | `RUNNER_FOLLOW_SERVER_VERSION` (CONTRACT §1.4 "Following the server version"): the mcp server's startup + 60 s tick that writes its release tag (`vX.Y.Z`; dev builds never) into `runner_control.desired_runner_version` with source `follow`. Pure `Decide` (empty request → follow; operator/NULL source wins; own target replaced only by a strictly newer release; ticks never re-request it after `failed` — an operator's clear re-arms following and is the retry; nothing written while the runner reports a fresh `updating`, bound `db.RunnerUpdateInFlightBound` 15 min) + a compare-and-set write (`db.FollowRunnerVersion`), so replicas, concurrent operator writes and an attempt starting mid-tick are safe. The runner's update-state stamps are target-scoped (`version`). Enable only after every mcp replica runs a release that has it (staged rollout). |
 | `internal/chunker` | Token-based text splitter |
 | `internal/openai` | OpenAI-compatible embeddings client; resolves its endpoint through the AI registry's `embeddings` role (CONTRACT §2.14) |
 | `internal/asr` | ASR backend capability vocabulary (CONTRACT §2.13): closed capability enum + `ParseCapabilities` (drops unknown keys), recommended `family`/`runtime` ids + `KnownFamily`/`KnownRuntime` label helpers. Pure leaf package (no DB/HTTP deps). |
@@ -264,7 +274,7 @@ Debug-only (both must be set):
 | `internal/phonetic` | Pure phonetic matching for `internal/decide`: a Double Metaphone port of Apache Commons Codec (Apache-2.0 — see `NOTICE`; tested against commons-codec's golden vectors) with unbounded code length for phrases, `NumberReadings` (each numeral's spoken readings: cardinal "two hundred forty", paired "two forty"/"nineteen eighty four", digit-by-digit; decimals as "three point five"; at most `MaxReadings` = 27 per string, later numerals pinned to cardinal; inputs over `MaxPhraseRunes` = 80 score 0), and `SoundAlike` (best similarity over readings × primary/alternate codes, 1 − Levenshtein/max len; `DefaultSoundAlikeThreshold` 0.67). |
 | `internal/labels` | Label-file parsing for `earmark labels import` (CONTRACT §2.15 "Labels and scorecards"): the canonical JSONL schema (strict), the bake-off formats (`bakeoff`: `.json` dumps and `verdict*.md` ```json appendices; `bakeoff-key`: `judge_items_key.json` + `jlabels.py`). Reads files only — resolving items against chunks/findings and the append-only insert are `db.ImportLabels`; the scorecard views (`finding_label_current`, `recipe_scorecard`, `decide_scorecard`) are read by `db.RecipeScorecard` / `db.DecideScorecard` with JIT off. |
 | `internal/batch` | `earmark batch` coordinator core (CONTRACT §1.4): drives `runner_control.phase` + `run_limit` to run the pipeline in transcribe→analyze batches so the ASR model and eval judge time-share one GPU. Reads gpu-arbiter `/status` (read-only) to yield to games — either via a built-in HTTP poll loop, or, when a gpu-arbiter binary resolves (PATH auto-detect or `--arbiter-wait-cmd`/`ARBITER_WAIT_CMD`), delegated to the gpu-arbiter CLI's `wait`/`status -q` subcommands (optional; never a hard dependency). Dependency-injected (`PhaseStore`, `Arbiter`, optional `Waiter`, optional `Locker`/`Lock` — `db.TryBatchLock`, a session `pg_try_advisory_lock` on a pinned pooled connection; held → `ErrAlreadyRunning` before any `runner_control` access; a heartbeat `Check`s ownership every poll interval and a loss cancels the run (`ErrLockLost`); the exit restore is skipped only when `Successor` confirms another session holds the lock; released after the restore; `--phase-timeout` bounds each Phase A → `ErrPhaseTimeout`) so phase transitions are unit-testable; always restores idle on exit; DB-driven/resumable. |
-| `internal/asrpilot` | Second-ASR pilot logic (CONTRACT §1.11), pure: the `asr_vote@v2` rule (`Vote`: offset-or-unique anchor against the pristine chunk → production words via the chunk's segments → `[t0,t1]` → pilot tokens of the overlapping windows, localised by a Myers diff between agreed neighbours → normalised / case-sensitive vote, a similarity vote also holding on the differing core once shared end words are dropped; heard_* capped to neither without an anchor or on interpolated times; style-only corrections recorded as `style_only`) and the report metrics (`Compare`: windowed full-track or covered-window word disagreement with number/title normalisation, `TextStats` casing/punctuation, `ModelStats` RTFx/VRAM, `Agreement`). No DB; `cmd/asrpilot` loads one track at a time. Its votes are read by decide's audio-vote rung (`internal/decide/audiovote.go`), which imports its vote vocabulary. |
+| `internal/asrpilot` | What decide's audio-vote rung still needs from the retired second-ASR pilot (CONTRACT §1.11), pure: the vote vocabulary (`VoteRule` `asr_vote@v2`, `Vote*` = `finding_asr_votes.vote`) and `Normalize`, the comparison form the votes were cast in (lowercase, dashes split words, numerals spelt out, titles folded, punctuation dropped). No DB. The vote procedure, the report and `cmd/asrpilot` were removed with migration 23. |
 | `internal/runs` | Step-run recorder (CONTRACT §1.10): `Start` → `Phase`/`Tick`/`Count`/`Progress` → `Finish`, writing one `step_runs` row per `decide`/`decide revert`/`scan`/`eval` run. Progress only touches memory; one writer goroutine writes at most every 2 s and at least every 30 s (heartbeat), each write a short statement on the pool — never inside a decide write transaction. **Recording never fails the step**: errors are logged and swallowed, a failed insert is retried, every method is a no-op on a nil `*Run`. Stale (heartbeat > 2 min) is computed at read time by `db.StepRun.Stale`; nothing reaps rows. `StartIfStore` lets a command's testable core record only when its store is the real `*db.DB`. |
 | `internal/telemetry` | OpenTelemetry SDK wiring (CONTRACT §2.16): one MeterProvider read by the Prometheus exporter (served on the existing `/metrics`) and, when `OTEL_EXPORTER_OTLP_ENDPOINT` is set, an OTLP push; OTLP traces. Standard `OTEL_*` env only — no collector address in code. Owns `earmark_build_info`, `earmark_recipe_info`, `earmark_stale_items`, `earmark_quality_index`, `earmark_decisions`, and the step-run series `earmark_step_run_active{step,mode}`, `earmark_step_run_progress_ratio{step}`, `earmark_step_run_items_total{step,outcome}` (read from `step_runs` by the ingest pod every 15 s). |
 | `internal/fn` | Pure-function wrapper (CONTRACT §1.9 `fn_calls`): canonical-JSON input hash, cache lookup/serve, recipe registration, one `fn_calls` row per call, a `systemone <model>` gen_ai span with no content, and `earmark_model_calls_total` (incl. `outcome="cached"`). Refuses unpinned models (`jev-latest`/`*-preview`). A reply from another model is stored with `error_class='model_fallback'` and never served. |

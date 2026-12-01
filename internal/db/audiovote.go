@@ -73,14 +73,15 @@ type AudioVoteFinding struct {
 	HoldRelated  string
 }
 
-// currentVoteWhere keeps a vote v (of pilot transcript p, on finding f) the
-// rung counts: under rule $R, by one of the configured (model_id, revision)
-// pairs, against the chunk revision the finding records. A vote on another
-// revision of the chunk is stale: it does not exist for the rung.
+// currentVoteWhere keeps a vote v (on finding f) the rung counts: under rule
+// $R, by one of the configured (model_id, revision) pairs — the vote's own
+// model_id and model_revision (migration 23 copied both from its pilot row) —
+// against the chunk revision the finding records. A vote on another revision
+// of the chunk is stale: it does not exist for the rung.
 func currentVoteWhere(rule, ids, revs string) string {
 	return `v.detail->>'rule' = ` + rule + `
 	   AND v.chunk_text_sha256 = f.chunk_text_sha256
-	   AND (p.model_id, p.model_revision) IN (SELECT * FROM unnest(` + ids + `::text[], ` + revs + `::text[]))`
+	   AND (v.model_id, v.model_revision) IN (SELECT * FROM unnest(` + ids + `::text[], ` + revs + `::text[]))`
 }
 
 // audioVoteWorkSQL is the rung's work list, in id order after a keyset
@@ -113,7 +114,6 @@ var audioVoteWorkSQL = `
 	   AND f.anchor_offset IS NOT NULL
 	   AND f.chunk_text_sha256 IS NOT NULL
 	   AND EXISTS (SELECT 1 FROM finding_asr_votes v
-	                 JOIN pilot_transcripts p ON p.id = v.pilot_transcript_id
 	                WHERE v.finding_id = f.id
 	                  AND ` + currentVoteWhere("$1", "$2", "$3") + `)
 	   AND ($4 = '' OR f.file_path ILIKE $4)
@@ -159,7 +159,8 @@ func audioVoteWork(ctx context.Context, q rowQuerier, s AudioVoteScope) ([]Audio
 }
 
 // ASRVote is one current vote the rung counts: the vote row's id, the pilot
-// model and revision that cast it (via its pilot transcript), and the vote.
+// model and revision that cast it, the pilot row it was cast against
+// (pilot_texts.id, which keeps the retired pilot_transcripts id), and the vote.
 // UpdatedAt is when the row was last written (votes are upserted in place).
 type ASRVote struct {
 	VoteID            int64     `json:"vote_id"`
@@ -176,14 +177,13 @@ type ASRVote struct {
 //
 //	$1 finding ids  $2 rule  $3 model ids  $4 revisions
 var currentASRVotesSQL = `
-	SELECT DISTINCT ON (v.finding_id, p.model_id, p.model_revision)
-	       v.finding_id::text, v.id, p.model_id, p.model_revision, v.pilot_transcript_id, v.vote, v.updated_at
+	SELECT DISTINCT ON (v.finding_id, v.model_id, v.model_revision)
+	       v.finding_id::text, v.id, v.model_id, v.model_revision, v.pilot_transcript_id, v.vote, v.updated_at
 	  FROM finding_asr_votes v
-	  JOIN pilot_transcripts p ON p.id = v.pilot_transcript_id
 	  JOIN transcript_findings f ON f.id = v.finding_id
 	 WHERE v.finding_id = ANY($1::uuid[])
 	   AND ` + currentVoteWhere("$2", "$3", "$4") + `
-	 ORDER BY v.finding_id, p.model_id, p.model_revision, v.updated_at DESC, v.id DESC`
+	 ORDER BY v.finding_id, v.model_id, v.model_revision, v.updated_at DESC, v.id DESC`
 
 // CurrentASRVotes returns the current counted votes of at most
 // MaxDecideWorkPage findings, by finding id; a finding with none is absent.

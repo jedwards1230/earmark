@@ -44,6 +44,11 @@ type MCPServer struct {
 	// Empty → those endpoints fail closed (503); see requireToken in api.go.
 	controlToken string
 
+	// runnerToken is the bearer token required on every ASR runner API route
+	// (/api/v1/asr/*, asrapi.go) — a separate secret from controlToken. Empty →
+	// those routes fail closed (503).
+	runnerToken string
+
 	// asrServers is the static ASR_SERVERS registry (may be empty) the Servers
 	// page merges with observed runner activity. Read-only; not used for routing.
 	asrServers []config.ASRServer
@@ -391,6 +396,7 @@ func NewMCPServer(database DBInterface, cfg *config.Config) *MCPServer {
 		embedURL:         cfg.EmbeddingsBaseURL,
 		meta:             meta,
 		controlToken:     cfg.ControlAPIToken,
+		runnerToken:      cfg.RunnerAPIToken,
 		asrServers:       cfg.ASRServers,
 		cfg:              cfg,
 		evalInPipeline:   cfg.EvalInPipeline,
@@ -507,6 +513,7 @@ func getOnly(h http.HandlerFunc) http.HandlerFunc {
 //	DELETE /api/v1/pipeline/run      — clear a bounded run (JSON, bearer token)
 //	POST /api/v1/runner/update       — request a runner self-update (JSON, bearer token)
 //	GET  /api/v1/openapi.yaml        — this API's OpenAPI 3.1 contract (YAML, no auth)
+//	*    /api/v1/asr/*               — ASR runner API (JSON, RUNNER_API_TOKEN; asrapi.go)
 //	GET  /health               — liveness probe (always 200 "ok")
 //	GET  /readyz               — readiness probe (200 if DB ping OK, 503 otherwise)
 //	POST /mcp                  — MCP streamable-HTTP handler (stateless; GET/DELETE answer 405)
@@ -653,6 +660,23 @@ func (s *MCPServer) Close() error {
 	return nil
 }
 
+// errSharedAPIToken refuses a start with RUNNER_API_TOKEN equal to
+// CONTROL_API_TOKEN (CONTRACT §2.4, §2.12.3).
+var errSharedAPIToken = errors.New("RUNNER_API_TOKEN and CONTROL_API_TOKEN are set to the same value: " +
+	"the runner API and the control API must use distinct tokens (a runner host would hold the operator's " +
+	"control token, and rotating one would rotate both); set a different RUNNER_API_TOKEN")
+
+// checkAPITokens is the startup check of the two bearer tokens: when both are
+// set they must differ. Each route accepts exactly one of them, so a shared
+// value would hand every runner host the control API's mutations. The error
+// never contains either token.
+func checkAPITokens(cfg *config.Config) error {
+	if cfg.RunnerAPIToken != "" && cfg.RunnerAPIToken == cfg.ControlAPIToken {
+		return errSharedAPIToken
+	}
+	return nil
+}
+
 // StartMCPService is a convenience function to start MCP server with configuration
 func StartMCPService(database DBInterface, cfg *config.Config) error {
 	return StartMCPServiceWithTelemetry(database, cfg, nil)
@@ -662,6 +686,9 @@ func StartMCPService(database DBInterface, cfg *config.Config) error {
 // OpenTelemetry instruments on /metrics and bridges this server's metric
 // registry into tel's OTLP push (CONTRACT §2.16). tel may be nil.
 func StartMCPServiceWithTelemetry(database DBInterface, cfg *config.Config, tel *telemetry.Telemetry) error {
+	if err := checkAPITokens(cfg); err != nil {
+		return err
+	}
 	mcpServer := NewMCPServer(database, cfg)
 	if tel != nil {
 		mcpServer.metrics.AddGatherer(tel.Gatherer())

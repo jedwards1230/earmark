@@ -1,6 +1,6 @@
 # Database Schema Reference
 
-> **See CONTRACT.md §§1.1, 1.2, 1.4, 1.5, 1.6, 1.8, 1.9, 2.15, 2.17, 2.20 and 3 for authoritative definitions.**
+> **See CONTRACT.md §§1.1, 1.2, 1.4, 1.5, 1.6, 1.8, 1.9, 1.11, 1.12, 2.15, 2.17, 2.20 and 3 for authoritative definitions.**
 > This document summarises the current schema; CONTRACT.md wins on any discrepancy.
 
 ## Migrations
@@ -27,6 +27,11 @@ version is in `goose_db_version`.
 | 13 | `00013_audit_lineage.sql` | `judge_passes` (per transcript × judge recipe; `legacy` rows backfilled) and `transcript_archive` (a requeue's replaced transcript); on `transcript_findings`: `judge_pass_id`, `fn_call_id`, `origin_transcript_id` (filled on insert, frozen), generated `correction_key`, `duplicate_of`, the `duplicate` patch state; `finding_events.anchor_offset` + the `transcript_findings_record_reanchor` trigger; transitions read `earmark.reason`; `stale_work` propose arm skips duplicates |
 | 14 | `00014_finding_labels_scorecard.sql` | `finding_labels` (append-only quality labels; generated `correction_key` via `finding_correction_key()` and `target`); views `finding_label_current`, `recipe_scorecard`, `decide_scorecard`; Down refuses while labels exist unless `earmark.allow_data_loss = 'on'` |
 | 15 | `00015_decide_duplicates.sql` | `finding_events.outcome` gains `duplicate` (CHECK: a duplicate decision names its representative); `finding_events.related_finding_id` (plain UUID, no FK) + partial index `finding_events_related_idx`. Locks `finding_events` only; the representative CHECK is `NOT VALID` so Up after an opted-in Down succeeds; Down takes the lock before its refusal check. Merges after 14 (jedwards1230/earmark#193) |
+| 17 | `00017_asr_pilot.sql` | `pilot_transcripts` (second-ASR pilot output, written by the since-removed `runner/pilot.py`) and `finding_asr_votes`; see 23 |
+| 22 | `00022_runner_reports.sql` | `runner_reports` (the latest ASR runner self-report per runner identity, written by the HTTP heartbeat) + `runner_reports_reported_at_idx`. New table only; Down drops it unguarded (the next heartbeat re-sends every row). No version 20 (goose allows gaps); merge order jedwards1230/earmark#242 → #243 (00021) → #244 (00022) → #245 (00023) |
+| 23 | `00023_pilot_texts.sql` | `pilot_texts` (the pilot rows' id, track, model, revision, scope, raw text and created_at, copied verbatim); `finding_asr_votes.model_revision` (and `model_id`) set from each vote's pilot row, its foreign key moved to `pilot_texts`; `pilot_transcripts` dropped. Down recreates it empty and refuses while either table has rows unless `earmark.allow_data_loss = 'on'`. Follows 21 and 22 (jedwards1230/earmark#243, #244) |
+
+Versions not listed here (16, 18–21) are in CONTRACT §1.8's table.
 
 New schema = a new numbered file. Never edit a shipped migration. Run the
 Postgres proofs locally with:
@@ -568,8 +573,20 @@ CREATE TABLE fn_calls (
 ```
 
 Inserts are `ON CONFLICT DO NOTHING` on the cache index; rows are never
-updated. A cached row is served only when `model_resolved` is the expected
+updated, with one exception (below). A cached row is served only when `model_resolved` is the expected
 model (case and route prefix ignored). Cache hits are logged as their own rows (`cache_hit`, `cached_from`).
+
+A cache-hit row copies both bodies from its `cached_from` row. `earmark
+prune-fn-calls` (dry-run unless `--yes`; CONTRACT §1.9 "Pruning cache-hit
+bodies") overwrites `input` and `output` of successful cache-hit rows older than
+`--older-than` (default 24h) with `{"pruned": "cache_hit; body on cached_from
+row"}`, only while the `cached_from` row is a successful non-hit row that still
+holds the same `input` and `output` (JSONB equality). It never touches a non-hit row (that would poison the cache slot), never
+changes another column and never deletes: four foreign keys point here
+(`cached_from`, `finding_events.fn_call_id`, `transcript_findings.fn_call_id`,
+`chunk_scan.fn_call_id`). A pruned row's bodies are on its `cached_from` row.
+VACUUM makes the space reusable; shrinking the file is a manual `VACUUM (FULL,
+ANALYZE) fn_calls` in a maintenance window (ACCESS EXCLUSIVE, see CONTRACT).
 
 ### 11. `finding_events` — Finding version history (CONTRACT §2.17)
 
@@ -883,6 +900,73 @@ and reason. Views:
 Read them with `SET LOCAL jit = off` (CONTRACT §2.15): JIT compilation
 otherwise costs over a second per read.
 
+### 16. `runner_reports` — ASR runner self-report (CONTRACT §1.12)
+
+The latest self-report of each ASR runner in HTTP mode, carried on its liveness
+heartbeat (`POST /api/v1/asr/heartbeat`) and upserted by the server after the
+liveness stamp, best-effort. Read by `GET /api/v1/status` (`runnerReports[]`,
+a summary without the log lines) and `GET /api/v1/runner/report` (in full).
+
+```sql
+CREATE TABLE runner_reports (
+    runner      TEXT        PRIMARY KEY
+                            CHECK (char_length(runner) BETWEEN 1 AND 200), -- RUNNER_IDENTITY
+    version     TEXT,                                   -- the tag the runner runs; ≤ 200
+    host        TEXT,                                   -- ≤ 255
+    pid         BIGINT,
+    started_at  TIMESTAMPTZ,                            -- when the runner process started
+    gpu         JSONB CHECK (gpu IS NULL OR jsonb_typeof(gpu) = 'object'),
+                -- {"name","vramUsedMb","vramTotalMb","utilPercent"}, each nullable
+    last_error  JSONB CHECK (last_error IS NULL OR jsonb_typeof(last_error) = 'object'),
+                -- {"message","at","kind"}; kind job_failed | job_transient | claim_loop
+    log_tail    JSONB NOT NULL DEFAULT '[]' CHECK (jsonb_typeof(log_tail) = 'array'),
+                -- [{"at","level","logger","message"}], oldest first, ≤ 50, WARNING and above
+    reported_at TIMESTAMPTZ NOT NULL DEFAULT now()      -- server clock at the last report
+);
+-- index runner_reports_reported_at_idx: (reported_at DESC)
+```
+
+Each report replaces its runner's row; the same transaction keeps only the 20
+most recently reported rows (trimmed by count, never by age, so the last report
+of a dead runner survives). Every message is capped at 1000 characters and
+redacted by the runner before it is sent (tokens, `Bearer`, URL passwords,
+`password=`-style pairs). No foreign keys.
+
+### 17. `pilot_texts` / `finding_asr_votes` — Retired second-ASR pilot (CONTRACT §1.11)
+
+What the decide step still reads from the finished second-ASR pilot. Nothing
+writes either table. The full `pilot_transcripts` table (segments, timings,
+VRAM) was dropped by migration 23; its last contents are in a `pg_dump` on
+nas-1 (path and sha256 in CONTRACT §1.11).
+
+```sql
+CREATE TABLE pilot_texts (
+    id                       BIGINT      PRIMARY KEY,   -- = the former pilot_transcripts id
+    file_path                TEXT        NOT NULL,
+    production_transcript_id UUID        NOT NULL REFERENCES transcripts (id) ON DELETE CASCADE,
+    model_id                 TEXT        NOT NULL,
+    model_revision           TEXT        NOT NULL,
+    scope                    TEXT        NOT NULL DEFAULT 'full',  -- full | findings
+    raw_text                 TEXT        NOT NULL,
+    created_at               TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (file_path, model_id, model_revision, scope)
+);
+-- index: pilot_texts_production_idx (production_transcript_id)
+
+-- finding_asr_votes: one second-ASR vote per (finding, pilot row)
+--   finding_id → transcript_findings (ON DELETE CASCADE)
+--   pilot_transcript_id → pilot_texts (ON DELETE CASCADE)
+--   model_id, model_revision (the pilot row's), chunk_text_sha256, span_start_sec/span_end_sec,
+--   vote (heard_replacement | heard_original | neither | unmappable | style_only),
+--   heard_text, detail JSONB (detail.rule = the vote procedure), created_at, updated_at
+--   UNIQUE (finding_id, pilot_transcript_id)
+```
+
+The spelling pass reads the newest `full` row per (track, model) of a book
+(`db.StreamPilotText`); the audio-vote rung reads the votes
+(`db.AudioVoteWork`, `db.CurrentASRVotes`). A requeue deletes a track's
+pilot texts and, through them, their votes (`earmark requeue` warns first).
+
 ## Relationships
 
 ```
@@ -900,6 +984,8 @@ transcript_archive.transcript_id ←·· transcript_findings.origin_transcript_i
         (1) ←── fn_calls (N, via nullable recipe_id)
 fn_calls (1) ←── fn_calls (N cache-hit rows, via cached_from)
 transcripts (1) ←── chunk_scan (N, ON DELETE CASCADE; addressed by chunk_index + text hash)
+transcripts (1) ←── pilot_texts (N, ON DELETE CASCADE) (1) ←── finding_asr_votes (N, ON DELETE CASCADE)
+transcript_findings (1) ←── finding_asr_votes (N, ON DELETE CASCADE)
 recipes (1) ←── chunk_scan (N);  fn_calls (1) ←── chunk_scan (N, nullable fn_call_id)
 ```
 

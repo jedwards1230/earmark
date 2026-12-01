@@ -22,6 +22,7 @@ func clearContractEnvVars(t *testing.T) {
 		"ASR_SERVERS", "AI_ENDPOINTS", "AI_ROLES",
 		"EVAL_GATES_EMBED", "EVAL_IN_PIPELINE",
 		"EVAL_CHAT_BASE_URL", "EVAL_CHAT_MODEL", "MODELS_FILE",
+		"RUNNER_FOLLOW_SERVER_VERSION",
 	}
 	for _, k := range vars {
 		t.Setenv(k, "") // t.Setenv restores on cleanup
@@ -77,6 +78,33 @@ func TestLoadConfig_EmbedBatchSize(t *testing.T) {
 		_, err := LoadConfig()
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "EMBED_BATCH_SIZE")
+	})
+}
+
+// TestLoadConfig_RunnerFollowServerVersion: off by default, ParseBool values
+// accepted, anything else fatal (CONTRACT §2.4) — it writes runner_control,
+// so a typo must not silently leave it off.
+func TestLoadConfig_RunnerFollowServerVersion(t *testing.T) {
+	for _, tc := range []struct {
+		val  string
+		want bool
+	}{{"", false}, {"true", true}, {"1", true}, {"TRUE", true}, {"false", false}, {"0", false}} {
+		t.Run("value="+tc.val, func(t *testing.T) {
+			clearContractEnvVars(t)
+			t.Setenv("DATABASE_URL", "postgres://u:p@h:5432/db")
+			t.Setenv("RUNNER_FOLLOW_SERVER_VERSION", tc.val)
+			cfg, err := LoadConfig()
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, cfg.RunnerFollowServerVersion)
+		})
+	}
+	t.Run("invalid is fatal", func(t *testing.T) {
+		clearContractEnvVars(t)
+		t.Setenv("DATABASE_URL", "postgres://u:p@h:5432/db")
+		t.Setenv("RUNNER_FOLLOW_SERVER_VERSION", "yes-please")
+		_, err := LoadConfig()
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "RUNNER_FOLLOW_SERVER_VERSION")
 	})
 }
 

@@ -108,18 +108,19 @@ Chapter mapping is filled in by a future ABS-integration PR. Until then the form
 
 ## Control API (`/api/v1`)
 
-JSON endpoints on the same `:8081` port as the MCP server. Read endpoints are always open; mutating endpoints require `Authorization: Bearer <CONTROL_API_TOKEN>` (fails closed with `503` when the token is unset).
+JSON endpoints on the same `:8081` port as the MCP server. Read endpoints are always open; mutating endpoints require `Authorization: Bearer <CONTROL_API_TOKEN>` (fails closed with `503` when the token is unset). The ASR runner API under `/api/v1/asr/*` is a separate surface with its own token — see below.
 
 | Method | Path | Auth | Body | Response |
 |--------|------|------|------|----------|
-| `GET` | `/api/v1/status` | none | — | `200` queue/runner snapshot (incl. `runs`, the same body as `/api/v1/runs`) |
+| `GET` | `/api/v1/status` | none | — | `200` queue/runner snapshot (incl. `runs`, the same body as `/api/v1/runs`, and `runnerReports[]`: one summary per self-reporting ASR runner — `runner, version, host, pid, startedAt, reportedAt, ageSeconds, gpu, lastError, logTailCount`; `null` when unreadable) |
 | `GET` | `/api/v1/runs[?recent=N]` | none | — | `200 {"active":[…],"recent":[…],"staleAfterSeconds":120}` — ad-hoc decide/scan/eval runs: progress (`done`/`total`/`progress`), `etaSeconds`, `counters`, `costUsd`, the current phase (`message`), and `status` `running`·`stale`·`done`·`failed`·`cancelled` (CONTRACT §1.10). A decide run's `counters` hold two duplicate counts in different units, so never add them: `duplicate` = findings of the run's own list classified duplicate (an outcome, part of `done`); `duplicates` = rows `--yes` wrote as duplicates, group members outside the page included (not part of `done`) |
 | `GET` | `/api/v1/audit/{source}[?after=ID \| order=desc[&before=ID]][&limit=N][&<filter>=V]` | none | — | `200 {"source":"…","rows":[…],"next":ID\|null}` — the audit trail as stored; `source` ∈ `finding_events`·`judge_passes`·`fn_calls`·`step_runs`·`pipeline_events`; rows by `id` ascending after `after` (default 0), or with `order=desc` newest first below `before` (default: from the newest row; `before` and `after` do not mix); `limit` 1–500 (default 100); `next` = last row's `id` — the lowest of a descending page, to pass back as `before` — and `null` when empty; an allowlist of slim columns per source (no prompt/reply bodies, error text, command lines or library paths) and 3–4 equality filters each (e.g. `step_runs?status=running`, `fn_calls?recipe_id=…`); `404` unknown source, `400` malformed query string, bad/unknown/repeated/empty parameter or value, `order=desc` with `after`, or `before` without `order=desc`, `429` (`Retry-After: 1`) three audit reads already running, `503` query timeout (CONTRACT §2.12.2) |
 | `GET` | `/api/v1/pipeline/pause` | none | — | `200 {"paused":bool,"runLimit":int\|null}` |
+| `GET` | `/api/v1/runner/report[?runner=<id>]` | none | — | `200` the latest full self-report of an ASR runner in HTTP mode (default: the most recently reported one) — the status summary fields plus `logTail[]` (`{at, level, logger, message}`, its last ≤ 50 WARNING+ log lines, redacted and capped by the runner); `404` none; `400` bad/unknown parameter; `503` no report store (demo). CONTRACT §1.12 |
 | `PUT` | `/api/v1/pipeline/pause` | bearer | `{"paused":bool}` | `200` current state (`paused:false` also clears any run bound) |
 | `POST` | `/api/v1/pipeline/run` | bearer | `{"limit":N}` (N≥1) | `202 {"paused":false,"runLimit":N}` |
 | `DELETE` | `/api/v1/pipeline/run` | bearer | — | `200` clears the bounded run (`run_limit→NULL`) |
-| `POST` | `/api/v1/runner/update` | bearer | `{"version":"<tag>"}` (empty clears) | `202` runner-update state — requests the runner self-update |
+| `POST` | `/api/v1/runner/update` | bearer | `{"version":"<tag or 40-char SHA>"}` (empty clears) | `202` runner-update state — requests the runner self-update; wins over `RUNNER_FOLLOW_SERVER_VERSION` until cleared (CONTRACT §1.4, §2.12) |
 | `GET` | `/api/v1/openapi.yaml` | none | — | `200` the OpenAPI 3.1 contract for this API (`application/yaml`), embedded in the binary |
 
 **Single-job smoke test**:
@@ -140,6 +141,30 @@ curl -fsS -X POST https://<host>/api/v1/pipeline/run \
 | clear run (`DELETE`) | unchanged | `NULL` |
 
 The runner claims a new job only when `NOT paused AND (run_limit IS NULL OR run_limit > 0)`. Each successful claim decrements `run_limit` by 1 (in the same transaction). When `run_limit` reaches 0 the runner stops claiming without setting `paused`.
+
+### ASR runner API (`/api/v1/asr/*`)
+
+The ASR runner's job protocol and gpu-arbiter's resume, served over HTTP so the runner host needs no route to Postgres (CONTRACT §2.12.3). Every route — reads included — requires `Authorization: Bearer <RUNNER_API_TOKEN>`, a **separate** secret from `CONTROL_API_TOKEN` (each token is a `401` on the other's routes; the server refuses to start when both are set to the same value), and fails closed with `503` when it is unset. Bodies are one JSON value with unknown fields **ignored** (trailing content → `400`), capped at 64 KiB (64 MiB for complete) → `413`, and must arrive within 10 s (2 min for complete) → `408`; `{id}` must be a UUID and `runner` (1–200 chars) is required on every job call → `400`. A write Postgres rejects for the request's own data (SQLSTATE class 22/23, e.g. a NUL byte in `rawText`) → `422`, nothing written. Clients key on status codes: `400`/`413`/`422` are permanent, every other non-2xx (`3xx` included; outside a route's documented outcomes) is transient. Responses are additive-only within `apiVersion` 1 — clients ignore unknown fields.
+
+| Method | Path | Body | Result |
+|--------|------|------|--------|
+| `GET` | `/api/v1/asr/info` | — | `200 {"apiVersion":1,"serverVersion","schemaVersion","features":[…]}` |
+| `GET` | `/api/v1/asr/control` | — | `200` `runner_control` + `pendingWork`, `gpuParked`, `heartbeatAgeSeconds`, `runnerVersion`, `arbiterYieldAt` |
+| `POST` | `/api/v1/asr/heartbeat` | `{"version"}` + optional self-report (`runner, host, pid, startedAt, gpu, lastError, logTail`) | `204` liveness (+ version) stamp; the self-report is stored best-effort and never fails the heartbeat (CONTRACT §1.12) |
+| `PUT` | `/api/v1/asr/gpu-parked` | `{"parked":bool}` | `204` |
+| `PUT` | `/api/v1/asr/update-state` | `{"state":"updating"\|"success"\|"failed","error","version"?}` | `204`; other states `400`. With `version` the write applies only while it is still the desired version (else a no-op, still `204`) |
+| `POST` | `/api/v1/asr/claim` | `{"runner"}` | `200 {"job":{…,"biasTerms"}\|null,"reason":"claimed"\|"paused"\|"run_limit"\|"empty","resumed":bool}` — the gated claim; a job still claimed by this runner (a lost response) comes back `resumed:true` without spending `run_limit` again |
+| `GET` | `/api/v1/asr/jobs/{id}` | — | `200 {"id","status"}`; `404` |
+| `POST` | `/api/v1/asr/jobs/{id}/heartbeat` | `{"runner"}` | `204`; `409` claim lost |
+| `POST` | `/api/v1/asr/jobs/{id}/complete` | transcript + `metrics` | `200 {"status":"done","alreadyDone","metricsWritten"}` (`alreadyDone` only for the runner that finished it; U+0000 dropped from text and JSON strings); `409` claim lost; `422` data rejected |
+| `POST` | `/api/v1/asr/jobs/{id}/release` | `{"runner"}` | `200 {"released":bool}` (attempt refunded) |
+| `POST` | `/api/v1/asr/jobs/{id}/release-transient` | `{"runner","error"}` | `200 {"status":"pending"\|"failed"\|null}` |
+| `POST` | `/api/v1/asr/jobs/{id}/fail` | `{"runner","error"}` | `200 {"failed":bool}` |
+| `POST` | `/api/v1/asr/arbiter/resume` | `{}` | `200 {"rowMissing","yieldCleared","legacyReleased"}`; `503` `runner_control busy` |
+
+```bash
+curl -fsS https://<host>/api/v1/asr/info -H "Authorization: Bearer $RUNNER_API_TOKEN"
+```
 
 ---
 
@@ -177,5 +202,10 @@ All API endpoints return JSON on error:
 | Code | Meaning |
 |------|---------|
 | 400 | Bad request / missing parameter |
-| 503 | `CONTROL_API_TOKEN` not set (mutating endpoints only) |
+| 401 | Missing or wrong bearer token (`WWW-Authenticate: Bearer`) |
+| 408 | ASR runner API: body not received within its read deadline (10 s; 2 min for complete) — transient, retry |
+| 409 | ASR runner API: the job is no longer claimed by this runner |
+| 413 | ASR runner API: body over its cap (64 KiB; 64 MiB for complete) |
+| 422 | ASR runner API: Postgres rejected the request's data (SQLSTATE class 22/23) — permanent, do not retry |
+| 503 | `CONTROL_API_TOKEN` not set (mutating endpoints) / `RUNNER_API_TOKEN` not set (every `/api/v1/asr/*` route) / `runner_control busy` (arbiter resume) |
 | 500 | Internal / database error |
