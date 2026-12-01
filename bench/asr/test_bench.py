@@ -1,0 +1,140 @@
+"""Unit tests for the ASR bench's CPU side (stdlib only; no GPU stack)."""
+
+from __future__ import annotations
+
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import score
+from align import INS, OK, SUB, align, char_distance, levenshtein_ops
+from run import plan_windows
+from textnorm import (
+    extract_names,
+    name_forms,
+    norm_words,
+    punct_class,
+    strip_gutenberg,
+    tokenize,
+)
+
+BOOK = (
+    "CHAPTER I. Mr. Harker went to Bistritz in 1893. Harker saw the castle on the hill. "
+    "It was to-day that Harker met the Count, and the Count said nothing at all! "
+    "Then Mina wrote a long letter to Harker; Mina waited by the window for a reply. "
+    "The old Count smiled at Mina across the dark hall. Later that night Harker slept badly, "
+    "and in the morning Mina found the door locked from the outside. Harker called out, "
+    "but no one came. By noon Mina had decided to walk to the village alone."
+)
+
+
+class TextNormTests(unittest.TestCase):
+    def test_numbers_titles_and_joined_words(self):
+        self.assertEqual(norm_words("Mr. Smith, 1893: to-day 21st 3.5 Chapter XII"),
+                         ["mister", "smith", "eighteen", "ninety", "three", "today",
+                          "twenty", "first", "three", "point", "five", "chapter", "twelve"])
+
+    def test_dashes_split_and_accents_fold(self):
+        self.assertEqual(norm_words("well—no; Carcë's half-way"),
+                         ["well", "no", "carce's", "half", "way"])
+
+    def test_continuation_tokens_carry_no_raw(self):
+        toks = tokenize("in 1893.")
+        self.assertEqual([t.raw for t in toks], ["in", "1893.", "", ""])
+
+    def test_punct_class(self):
+        self.assertEqual(punct_class('said."'), "end")
+        self.assertEqual(punct_class("Mina;"), "comma")
+        self.assertEqual(punct_class("Mina"), "")
+
+    def test_extract_names_skips_sentence_starts_and_titles(self):
+        names = extract_names(tokenize(BOOK), min_count=3)
+        self.assertIn("harker", names)
+        self.assertIn("mina", names)
+        self.assertNotIn("mister", names)     # title
+        self.assertNotIn("then", names)       # only ever sentence-initial
+        forms = name_forms(tokenize(BOOK), names)
+        self.assertIn("Harker", forms)
+
+    def test_strip_gutenberg(self):
+        body = "junk\n*** START OF THE PROJECT GUTENBERG EBOOK X ***\nbody\n*** END OF THE PROJECT GUTENBERG EBOOK X ***\nlicence"
+        self.assertEqual(strip_gutenberg(body).strip(), "body")
+
+
+class AlignTests(unittest.TestCase):
+    def test_levenshtein_counts(self):
+        ops = levenshtein_ops(["a", "b", "c", "d"], ["a", "x", "c", "d", "e"])
+        kinds = [o.kind for o in ops]
+        self.assertEqual(kinds.count(OK), 3)
+        self.assertEqual(kinds.count(SUB), 1)
+        self.assertEqual(kinds.count(INS), 1)
+
+    def test_locates_clip_inside_book_and_ignores_credits(self):
+        ref = norm_words(BOOK)
+        clip = "this is audible " + " ".join(ref[20:60]).replace("mina", "nina", 1)
+        al = align(ref, clip.split())
+        self.assertEqual(al.hyp_head, 3)            # the credits stay unaligned
+        self.assertEqual(al.ref_start, 20)
+        subs = [o for o in al.ops if o.kind == SUB]
+        self.assertEqual(len(subs), 1)
+
+    def test_chance_anchor_far_away_is_dropped(self):
+        ref = [f"w{i}" for i in range(5000)]
+        hyp = ref[10:14] + ref[3000:3200]           # 4-gram from far earlier
+        al = align(ref, hyp)
+        self.assertGreaterEqual(al.ref_start, 3000)
+
+    def test_char_distance(self):
+        self.assertEqual(char_distance("juss", "jus"), 1)
+
+
+class ScoreTests(unittest.TestCase):
+    def test_end_to_end_report(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            (d / "refs").mkdir()
+            (d / "refs" / "b.txt").write_text(BOOK, encoding="utf-8")
+            names = extract_names(tokenize(BOOK))
+            man = {"books": {"b": {"ref": "refs/b.txt", "names": sorted(names)}},
+                   "clips": [{"id": "b-01", "book": "b", "duration": 60}]}
+            (d / "manifest.json").write_text(json.dumps(man), encoding="utf-8")
+            good = " ".join(BOOK.split()[10:80])
+            lower = " ".join(norm_words(good)).replace("harker", "parker")
+            for tag, text, wall in (("cased", good, 1.0), ("lower", lower, 2.0)):
+                (d / "res" / tag).mkdir(parents=True)
+                (d / "res" / tag / "b-01.json").write_text(json.dumps(
+                    {"text": text, "audio_sec": 60, "wall_sec": wall}), encoding="utf-8")
+            self.assertEqual(score.main(["--manifest", str(d / "manifest.json"), "--results",
+                                         str(d / "res"), "--out", str(d / "out")]), 0)
+            rep = json.loads((d / "out" / "report.json").read_text(encoding="utf-8"))
+            cased, low = rep["models"]["cased"], rep["models"]["lower"]
+            self.assertEqual(cased["wer"], 0.0)
+            self.assertEqual(cased["name_recall"], 1.0)
+            self.assertGreater(cased["casing_f1"], 0.9)
+            self.assertGreater(cased["sentence_end_f1"], 0.9)
+            self.assertEqual(low["casing_f1"], 0.0)
+            self.assertLess(low["name_recall"], 1.0)
+            self.assertGreater(low["wer"], 0.0)
+            self.assertEqual(cased["rtfx"], 60.0)
+            self.assertIn("harker → parker", low["top_name_misses"][0])
+            self.assertTrue((d / "out" / "diff.html").exists())
+
+
+class WindowTests(unittest.TestCase):
+    def test_cuts_at_last_silence_before_limit(self):
+        self.assertEqual(plan_windows(100, [20, 45, 55, 80], 60),
+                         [(0.0, 55.0), (55.0, 100.0)])
+
+    def test_hard_cut_without_silence(self):
+        self.assertEqual(plan_windows(130, [], 60), [(0.0, 60.0), (60.0, 120.0), (120.0, 130.0)])
+
+    def test_short_clip_is_one_window(self):
+        self.assertEqual(plan_windows(30, [10], 60), [(0.0, 30.0)])
+
+
+if __name__ == "__main__":
+    unittest.main()
