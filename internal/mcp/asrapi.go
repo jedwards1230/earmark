@@ -136,6 +136,9 @@ type asrControl struct {
 	RunnerVersion        *string  `json:"runnerVersion"`
 	GPUParked            *bool    `json:"gpuParked"`
 	HeartbeatAgeSeconds  *float64 `json:"heartbeatAgeSeconds"`
+	// DesiredRunnerVersionSource (additive, migration 00021): "operator",
+	// "follow", or null. The runner logs it; it decides nothing on it.
+	DesiredRunnerVersionSource *string `json:"desiredRunnerVersionSource"`
 }
 
 // asrHeartbeatRequest is POST /api/v1/asr/heartbeat. An empty version stamps
@@ -579,7 +582,8 @@ func (s *MCPServer) handleASRControl(w http.ResponseWriter, r *http.Request) {
 		PendingWork:          c.PendingWork,
 		DesiredRunnerVersion: c.DesiredRunnerVersion, RunnerUpdateState: c.RunnerUpdateState,
 		RunnerVersion: c.RunnerVersion, GPUParked: c.GPUParked,
-		HeartbeatAgeSeconds: c.HeartbeatAgeSeconds,
+		HeartbeatAgeSeconds:        c.HeartbeatAgeSeconds,
+		DesiredRunnerVersionSource: c.DesiredRunnerVersionSource,
 	})
 }
 

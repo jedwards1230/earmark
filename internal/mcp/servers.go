@@ -732,7 +732,7 @@ var serversFragmentTmpl = template.Must(template.New("models").Funcs(tmplFuncs).
   <p class="lib-empty">No ASR runners configured or observed yet. Set <code>ASR_SERVERS</code> to declare your transcription servers, or wait for a runner to claim its first job.</p>
   {{end}}
   {{with .RunnerUpdate}}
-  <div class="server-sub runner-version">runner version: running <code>{{if .Running}}{{.Running}}{{else}}unknown{{end}}</code>{{if .Desired}} · requested <code>{{.Desired}}</code>{{if and .State (not .Available)}} · {{.State}}{{end}}{{end}}{{if .Available}} <span class="badge mismatch" title="a different version is requested">update {{if eq .State "updating"}}in progress{{else if eq .State "failed"}}failed{{else}}requested{{end}}</span>{{end}}</div>
+  <div class="server-sub runner-version">runner version: running <code>{{if .Running}}{{.Running}}{{else}}unknown{{end}}</code>{{if .Desired}} · requested <code>{{.Desired}}</code>{{if eq .Source "follow"}} <span title="RUNNER_FOLLOW_SERVER_VERSION: the server requested its own release tag; an explicit request overrides it until cleared">(following the server release)</span>{{end}}{{if and .State (not .Available)}} · {{.State}}{{end}}{{end}}{{if .Available}} <span class="badge mismatch" title="a different version is requested">update {{if eq .State "updating"}}in progress{{else if eq .State "failed"}}failed{{else}}requested{{end}}</span>{{end}}</div>
   {{with .Error}}<div class="server-sub err mono err-clamp" title="{{.}}">{{.}}</div>{{end}}
   {{end}}
 
@@ -934,8 +934,11 @@ func (d modelsData) EndpointCount() int {
 // serversRunnerUpdate is the dashboard view of runner_control's version-skew +
 // update state for the runner version panel.
 type serversRunnerUpdate struct {
-	Running   string
-	Desired   string
+	Running string
+	Desired string
+	// Source is who set Desired: "operator", "follow" (the server's own
+	// release, RUNNER_FOLLOW_SERVER_VERSION), or "" (none / pre-00021).
+	Source    string
 	State     string
 	Error     string
 	Available bool
@@ -1096,6 +1099,7 @@ func runnerUpdateView(stats *db.QueueStats) *serversRunnerUpdate {
 	return &serversRunnerUpdate{
 		Running:   running,
 		Desired:   desired,
+		Source:    derefStr(stats.DesiredRunnerVersionSource),
 		State:     state,
 		Error:     derefStr(stats.RunnerUpdateError),
 		Available: desired != "" && desired != running,

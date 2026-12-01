@@ -459,6 +459,14 @@ paths:
         An empty or omitted `version` **clears** the request (resets the update
         state). The body is decoded with unknown fields rejected; malformed JSON
         is a 400.
+
+
+        The request is the operator's (`desiredSource: operator`). When the
+        server runs with `RUNNER_FOLLOW_SERVER_VERSION`, it wins over the
+        server's own release tag until it is cleared; after a clear the server
+        requests its release tag again within a minute (CONTRACT §1.4
+        "Following the server version"). `version` may be a release tag or a
+        full 40-character commit SHA (to try a branch's runner).
       security:
         - bearerAuth: []
       requestBody:
@@ -1277,7 +1285,20 @@ components:
             - "null"
         desiredRunnerVersion:
           description: |
-            The version the operator asked the runner to run; `null` when none.
+            The version the runner is asked to run (an operator's request, or the server's own release under
+            `RUNNER_FOLLOW_SERVER_VERSION`); `null` when none.
+          type:
+            - string
+            - "null"
+        desiredRunnerVersionSource:
+          description: |
+            Who set `desiredRunnerVersion` (migration 00021): `operator` (the control API / dashboard), `follow`
+            (the server's own release tag, `RUNNER_FOLLOW_SERVER_VERSION`), or `null` (none, or set by a server
+            predating the column). Informational: the runner's update rule does not depend on it.
+          enum:
+            - operator
+            - follow
+            - null
           type:
             - string
             - "null"
@@ -1342,6 +1363,7 @@ components:
         - runnerVersion
         - gpuParked
         - heartbeatAgeSeconds
+        - desiredRunnerVersionSource
       type: object
     ASRFailResponse:
       description: |
@@ -2082,8 +2104,15 @@ components:
       description: |
         Runner version-skew and self-update state (CONTRACT §2.12). Absent from a status response entirely until the runner reports a version or an update is requested, so runners predating the feature stay invisible.
       properties:
+        desiredSource:
+          description: |
+            Who set `desiredVersion` (migration 00021): `operator` (this API / the dashboard) or `follow` (the server's own release tag, `RUNNER_FOLLOW_SERVER_VERSION`). Omitted when no version is desired, or it was set by a server predating the column.
+          enum:
+            - operator
+            - follow
+          type: string
         desiredVersion:
-          description: Version the operator asked for. Omitted when none is pending.
+          description: Version the runner is asked to run — an operator's request or, under `RUNNER_FOLLOW_SERVER_VERSION`, the server's own release tag. Omitted when none is pending.
           type: string
         error:
           description: Last update error reported by the runner. Omitted when none.
@@ -2117,7 +2146,7 @@ components:
       properties:
         version:
           description: |
-            Target earmark git tag (e.g. `v0.34.0`). Whitespace is trimmed; an empty or omitted value clears the pending update request.
+            Target earmark git ref the runner fetches `runner/runner.py` at: a release tag (e.g. `v0.34.0`) or a full 40-character commit SHA. Whitespace is trimmed; an empty or omitted value clears the pending update request.
           type: string
       type: object
     Server:

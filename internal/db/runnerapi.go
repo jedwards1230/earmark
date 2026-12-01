@@ -201,8 +201,10 @@ type RunnerControlState struct {
 	ArbiterYield         bool
 	ArbiterYieldAt       *time.Time
 	DesiredRunnerVersion *string
-	RunnerUpdateState    *string
-	RunnerVersion        *string
+	// DesiredRunnerVersionSource: "operator", "follow" or nil (migration 00021).
+	DesiredRunnerVersionSource *string
+	RunnerUpdateState          *string
+	RunnerVersion              *string
 	// GPUParked is runner_gpu_parked: nil = not stamped (treat as NOT parked).
 	GPUParked *bool
 	// HeartbeatAgeSeconds is now() - runner_heartbeat_at; nil = never stamped.
@@ -222,7 +224,8 @@ func (db *DB) RunnerControl(ctx context.Context) (RunnerControlState, error) {
 	err := db.pool.QueryRow(ctx, `
 		SELECT COALESCE(rc.paused, false), rc.run_limit, rc.phase,
 		       COALESCE(rc.arbiter_yield, false), rc.arbiter_yield_at,
-		       rc.desired_runner_version, rc.runner_update_state, rc.runner_version,
+		       rc.desired_runner_version, rc.desired_runner_version_source,
+		       rc.runner_update_state, rc.runner_version,
 		       rc.runner_gpu_parked,
 		       EXTRACT(EPOCH FROM (now() - rc.runner_heartbeat_at))::float8,
 		       EXISTS (SELECT 1 FROM transcription_jobs
@@ -231,7 +234,7 @@ func (db *DB) RunnerControl(ctx context.Context) (RunnerControlState, error) {
 		  LEFT JOIN runner_control rc ON rc.id = 1`, RunnerMaxAttempts).Scan(
 		&st.Paused, &st.RunLimit, &phase,
 		&st.ArbiterYield, &st.ArbiterYieldAt,
-		&st.DesiredRunnerVersion, &st.RunnerUpdateState, &st.RunnerVersion,
+		&st.DesiredRunnerVersion, &st.DesiredRunnerVersionSource, &st.RunnerUpdateState, &st.RunnerVersion,
 		&st.GPUParked, &st.HeartbeatAgeSeconds, &st.PendingWork)
 	if err != nil {
 		return RunnerControlState{}, fmt.Errorf("read runner control: %w", err)

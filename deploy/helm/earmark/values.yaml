@@ -9,6 +9,13 @@ image:
 # The ingest worker is always 1 replica (Recreate strategy).
 mcp:
   replicaCount: 1
+  # -- Make the ASR runner follow this release (RUNNER_FOLLOW_SERVER_VERSION,
+  #    CONTRACT §1.4 "Following the server version"). When true, the mcp pod
+  #    requests its own release tag (vX.Y.Z) as the runner's desired version,
+  #    so a chart/image bump updates the runner with no runner-host re-pin. An
+  #    operator's POST /api/v1/runner/update wins until cleared; a non-release
+  #    image (dev/dirty build) writes nothing. Safe with replicaCount > 1.
+  runnerFollowServerVersion: false
   # Extra env vars (core/v1 EnvVar list) appended after the shared env and the
   # pod's own env. This is where per-workload OTEL_* goes, e.g.
   #   - {name: OTEL_EXPORTER_OTLP_ENDPOINT, value: "http://collector:4318"}

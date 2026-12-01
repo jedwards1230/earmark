@@ -2025,6 +2025,43 @@ def _read_update_request(
     return row[0], row[1]
 
 
+# Who set desired_runner_version (migration 00021; CONTRACT §1.4 "Following the
+# server version"): an operator's explicit request, or the server following its
+# own release tag (RUNNER_FOLLOW_SERVER_VERSION). Informational only — the
+# update rule above does not depend on it; it goes in the self-update log line.
+UPDATE_SOURCES: tuple[str, ...] = ("operator", "follow")
+
+
+def _read_update_source(conn: psycopg2.extensions.connection) -> str | None:
+    """Best-effort read of desired_runner_version_source; None when unknown (a
+    server/schema predating it, a read error, or no request). HTTP API mode:
+    the desiredRunnerVersionSource field of GET /control."""
+    if _is_api(conn):
+        doc = _api_control(conn)
+        value = doc.get("desiredRunnerVersionSource") if doc else None
+    else:
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT desired_runner_version_source "
+                    "FROM runner_control WHERE id = 1"
+                )
+                row = cur.fetchone()
+            conn.commit()
+        except Exception as exc:  # noqa: BLE001 — informational; pre-00021 schema
+            log.debug("update-source read failed (%s) — unknown", exc)
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            return None
+        if isinstance(row, dict):
+            value = row.get("desired_runner_version_source")
+        else:
+            value = row[0] if row else None
+    return value if value in UPDATE_SOURCES else None
+
+
 def _set_update_state(
     conn: psycopg2.extensions.connection, state: str, error: str | None
 ) -> None:
@@ -2267,7 +2304,12 @@ def _maybe_self_update(conn: psycopg2.extensions.connection) -> bool:
         log.info("self-update to %s deferred: analyze phase owns the GPU", desired)
         return False
 
-    log.info("self-update requested: %s -> %s", RUNNER_VERSION, desired)
+    log.info(
+        "self-update requested: %s -> %s (requested by: %s)",
+        RUNNER_VERSION,
+        desired,
+        _read_update_source(conn) or "unrecorded",
+    )
     _set_update_state(conn, UPDATE_STATE_UPDATING, None)
     try:
         _perform_self_update(desired)  # type: ignore[arg-type]

@@ -506,10 +506,10 @@ func TestASRControlMapping(t *testing.T) {
 	f := newFakeASR()
 	limit, age, parked := 3, 12.5, true
 	at := time.Date(2026, 11, 30, 10, 0, 0, 0, time.FixedZone("x", 3600))
-	ver, state := "v1.2.3", "requested"
+	ver, state, src := "v1.2.3", "requested", db.RunnerVersionSourceFollow
 	f.control = db.RunnerControlState{
 		Paused: true, RunLimit: &limit, Phase: "analyze", ArbiterYield: true, ArbiterYieldAt: &at,
-		DesiredRunnerVersion: &ver, RunnerUpdateState: &state, RunnerVersion: &ver,
+		DesiredRunnerVersion: &ver, DesiredRunnerVersionSource: &src, RunnerUpdateState: &state, RunnerVersion: &ver,
 		GPUParked: &parked, HeartbeatAgeSeconds: &age, PendingWork: true,
 	}
 	_, h := asrServer(f)
@@ -525,7 +525,7 @@ func TestASRControlMapping(t *testing.T) {
 		"paused": true, "runLimit": 3.0, "phase": "analyze", "arbiterYield": true,
 		"arbiterYieldAt": "2026-11-30T09:00:00Z", "pendingWork": true,
 		"desiredRunnerVersion": "v1.2.3", "runnerUpdateState": "requested", "runnerVersion": "v1.2.3",
-		"gpuParked": true, "heartbeatAgeSeconds": 12.5,
+		"gpuParked": true, "heartbeatAgeSeconds": 12.5, "desiredRunnerVersionSource": "follow",
 	}
 	for k, v := range want {
 		if got[k] != v {
@@ -541,7 +541,7 @@ func TestASRControlMapping(t *testing.T) {
 	w = asrDo(t, h, "GET", "/api/v1/asr/control", testRunnerToken, "")
 	got = nil
 	_ = json.Unmarshal(w.Body.Bytes(), &got)
-	for _, k := range []string{"runLimit", "arbiterYieldAt", "gpuParked", "heartbeatAgeSeconds", "runnerVersion"} {
+	for _, k := range []string{"runLimit", "arbiterYieldAt", "gpuParked", "heartbeatAgeSeconds", "runnerVersion", "desiredRunnerVersionSource"} {
 		if v, ok := got[k]; !ok || v != nil {
 			t.Errorf("%s = %v (present %v), want null", k, v, ok)
 		}

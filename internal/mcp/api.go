@@ -349,8 +349,13 @@ type pauseState struct {
 // DesiredVersion is what the operator asked for; State is the update state
 // machine token; UpdateAvailable is true when a different version is desired.
 type apiRunnerUpdate struct {
-	RunningVersion  string  `json:"runningVersion,omitempty"`
-	DesiredVersion  string  `json:"desiredVersion,omitempty"`
+	RunningVersion string `json:"runningVersion,omitempty"`
+	DesiredVersion string `json:"desiredVersion,omitempty"`
+	// DesiredSource says who set DesiredVersion (migration 00021): "operator"
+	// (POST /api/v1/runner/update, the dashboard) or "follow" (the server's
+	// own release, RUNNER_FOLLOW_SERVER_VERSION). Omitted when none is set or
+	// it was set by a server predating the column.
+	DesiredSource   string  `json:"desiredSource,omitempty"`
 	State           string  `json:"state,omitempty"`
 	Error           string  `json:"error,omitempty"`
 	UpdateAvailable bool    `json:"updateAvailable"`
@@ -379,6 +384,17 @@ func runnerUpdateFromStats(running, desired, state, errMsg *string, at *time.Tim
 	if at != nil {
 		s := at.UTC().Format("2006-01-02T15:04:05Z07:00")
 		ru.UpdatedAt = &s
+	}
+	return ru
+}
+
+// runnerUpdateOf is runnerUpdateFromStats over a status read, plus who set
+// the desired version.
+func runnerUpdateOf(stats *db.QueueStats) *apiRunnerUpdate {
+	ru := runnerUpdateFromStats(stats.RunnerVersion, stats.DesiredRunnerVersion,
+		stats.RunnerUpdateState, stats.RunnerUpdateError, stats.RunnerUpdateAt)
+	if ru != nil && ru.DesiredVersion != "" {
+		ru.DesiredSource = derefStr(stats.DesiredRunnerVersionSource)
 	}
 	return ru
 }
@@ -460,10 +476,7 @@ func (s *MCPServer) handleAPIStatus(w http.ResponseWriter, r *http.Request) {
 		hb := stats.LastHeartbeat.UTC().Format("2006-01-02T15:04:05Z07:00")
 		out.LastHeartbeat = &hb
 	}
-	out.RunnerUpdate = runnerUpdateFromStats(
-		stats.RunnerVersion, stats.DesiredRunnerVersion,
-		stats.RunnerUpdateState, stats.RunnerUpdateError, stats.RunnerUpdateAt,
-	)
+	out.RunnerUpdate = runnerUpdateOf(stats)
 
 	// Empirical ETA (CONTRACT §4). Best-effort: a predict-inputs read error logs
 	// and leaves eta null rather than failing the status response.
@@ -720,8 +733,7 @@ func (s *MCPServer) handleAPIRunnerUpdate(w http.ResponseWriter, r *http.Request
 		writeJSONError(w, http.StatusInternalServerError, "internal error")
 		return
 	}
-	ru := runnerUpdateFromStats(stats.RunnerVersion, stats.DesiredRunnerVersion,
-		stats.RunnerUpdateState, stats.RunnerUpdateError, stats.RunnerUpdateAt)
+	ru := runnerUpdateOf(stats)
 	if ru == nil {
 		ru = &apiRunnerUpdate{}
 	}

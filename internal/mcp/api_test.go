@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/jedwards1230/earmark/internal/config"
+	"github.com/jedwards1230/earmark/internal/db"
 )
 
 const testToken = "s3cr3t-control-token"
@@ -145,6 +146,40 @@ func TestRunnerUpdateFromStats(t *testing.T) {
 	ru = runnerUpdateFromStats(sp("v1"), sp("v2"), sp("requested"), nil, nil)
 	if ru == nil || !ru.UpdateAvailable {
 		t.Errorf("running!=desired must be UpdateAvailable: %+v", ru)
+	}
+}
+
+// TestRunnerUpdateOfSource: desiredSource says who set the desired version
+// (migration 00021) and is omitted without one — a source left on a cleared
+// row is never reported.
+func TestRunnerUpdateOfSource(t *testing.T) {
+	sp := func(s string) *string { return &s }
+	for _, tc := range []struct {
+		name            string
+		desired, source *string
+		want            string
+	}{
+		{"follow", sp("v2.0.0"), sp(db.RunnerVersionSourceFollow), "follow"},
+		{"operator", sp("v1.0.0"), sp(db.RunnerVersionSourceOperator), "operator"},
+		{"legacy NULL source", sp("v1.0.0"), nil, ""},
+		{"no desired version", nil, sp(db.RunnerVersionSourceFollow), ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ru := runnerUpdateOf(&db.QueueStats{
+				RunnerVersion: sp("v1.0.0"), DesiredRunnerVersion: tc.desired,
+				DesiredRunnerVersionSource: tc.source, RunnerUpdateState: sp("requested"),
+			})
+			if ru == nil {
+				t.Fatal("nil runner update")
+			}
+			if ru.DesiredSource != tc.want {
+				t.Errorf("DesiredSource = %q, want %q", ru.DesiredSource, tc.want)
+			}
+			b, _ := json.Marshal(ru)
+			if has := strings.Contains(string(b), `"desiredSource"`); has != (tc.want != "") {
+				t.Errorf("desiredSource present = %v in %s", has, b)
+			}
+		})
 	}
 }
 

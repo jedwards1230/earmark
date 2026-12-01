@@ -371,6 +371,81 @@ class SelfUpdateTests(unittest.TestCase):
                 for s, p in conn.executed)
         )
 
+    def test_read_update_source_db_mode(self) -> None:
+        class _SrcCursor(_UpdCursor):
+            def fetchone(self) -> object:
+                return self.conn.update_row
+
+        class _SrcConn(_UpdConn):
+            def cursor(self) -> _UpdCursor:
+                return _SrcCursor(self)
+
+        for row, want in ((("follow",), "follow"), (("operator",), "operator"),
+                          ((None,), None), (None, None), (("bogus",), None),
+                          ({"desired_runner_version_source": "follow"}, "follow")):
+            with self.subTest(row=row):
+                conn = _SrcConn(update_row=row)
+                self.assertEqual(runner._read_update_source(conn), want)
+                self.assertIn("desired_runner_version_source", conn.executed[0][0])
+
+        # A schema predating 00021: the read fails, is rolled back, and is None.
+        class _BoomCursor(_UpdCursor):
+            def execute(self, sql: str, params: object = None) -> None:
+                raise RuntimeError('column "desired_runner_version_source" does not exist')
+
+        class _BoomConn(_UpdConn):
+            def cursor(self) -> _UpdCursor:
+                return _BoomCursor(self)
+
+        conn = _BoomConn(update_row=None)
+        self.assertIsNone(runner._read_update_source(conn))
+        self.assertEqual(conn.rollbacks, 1)
+
+    def test_maybe_update_logs_the_source(self) -> None:
+        runner.RUNNER_VERSION = "v1.0.0"
+        runner._perform_self_update = lambda v: None
+
+        def _boom() -> None:
+            raise _ReexecCalled()
+
+        runner._reexec = _boom
+        conn = _UpdConn(update_row=("v2.0.0", "requested"), phase="idle")
+        with mock.patch.object(runner, "_read_update_source", return_value="follow"), \
+                self.assertLogs(runner.log, level="INFO") as logs, \
+                self.assertRaises(_ReexecCalled):
+            runner._maybe_self_update(conn)
+        self.assertTrue(any("v1.0.0 -> v2.0.0 (requested by: follow)" in m for m in logs.output),
+                        logs.output)
+
+    def test_fetch_accepts_a_full_commit_sha(self) -> None:
+        # POST /api/v1/runner/update with a PR's 40-character commit SHA is the
+        # documented way to try a branch's runner: the ref whitelist passes it
+        # into the raw URL unchanged.
+        sha = "9f1c2d3e4b5a69788796a5b4c3d2e1f001122334"
+        seen: list[str] = []
+
+        class _Resp:
+            status = 200
+
+            def __enter__(self) -> "_Resp":
+                return self
+
+            def __exit__(self, *exc: object) -> None:
+                return None
+
+            def read(self) -> bytes:
+                return _GOOD_SOURCE
+
+        def _urlopen(req: object, timeout: float = 0) -> _Resp:
+            seen.append(req.full_url)  # type: ignore[attr-defined]
+            return _Resp()
+
+        with mock.patch.object(runner.urllib.request, "urlopen", _urlopen):
+            self.assertEqual(runner._fetch_runner_source(sha), _GOOD_SOURCE)
+        self.assertEqual(
+            seen, [f"https://raw.githubusercontent.com/{runner.RUNNER_SOURCE_REPO}/{sha}/runner/runner.py"]
+        )
+
     def test_maybe_update_defers_in_analyze_phase(self) -> None:
         runner.RUNNER_VERSION = "v1.0.0"
         calls: list[str] = []
@@ -5335,6 +5410,20 @@ class ApiControlTests(_APITestCase):
         self.assertTrue(runner._read_arbiter_yield(self.conn))
         self.assertTrue(runner._pending_work_exists(self.conn))
         self.assertEqual(runner._read_update_request(self.conn), ("v9.9.9", "requested"))
+
+    def test_update_source_is_read_from_control(self) -> None:
+        # desiredRunnerVersionSource (migration 00021) is informational: the
+        # two owners pass through, anything else — absent (an older server),
+        # null, an unknown token, a failed read — is None.
+        for value, want in (("follow", "follow"), ("operator", "operator"),
+                            (None, None), ("someone", None), (7, None)):
+            with self.subTest(value=value):
+                self.api.route("GET", "/control", (200, {**self.CONTROL, "desiredRunnerVersionSource": value}))
+                self.assertEqual(runner._read_update_source(self.conn), want)
+        self.api.route("GET", "/control", (200, self.CONTROL))  # field absent
+        self.assertIsNone(runner._read_update_source(self.conn))
+        self.api.route("GET", "/control", (500, {"error": "x"}))
+        self.assertIsNone(runner._read_update_source(self.conn))
 
     def test_null_phase_and_run_limit(self) -> None:
         self.api.route("GET", "/control", (200, {**self.CONTROL, "phase": None, "runLimit": None,
