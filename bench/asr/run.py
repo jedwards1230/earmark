@@ -87,6 +87,19 @@ def load_audio(path: Path) -> Any:
     return np.frombuffer(pcm, dtype="<i2").astype(np.float32) / 32768.0
 
 
+def write_wav(path: Path, audio: Any) -> None:
+    import wave
+
+    import numpy as np
+
+    pcm = (np.clip(audio, -1.0, 1.0) * 32767.0).astype("<i2").tobytes()
+    with wave.open(str(path), "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(SAMPLE_RATE)
+        w.writeframes(pcm)
+
+
 class Backend:
     name = ""
 
@@ -147,9 +160,15 @@ class NeMoBackend(Backend):
 
     def transcribe(self, audios: list[Any], terms: list[str]) -> list[str]:
         self._set_bias(terms)
-        with self.torch.inference_mode():
-            out = self.model.transcribe(audios, batch_size=self.args.batch, timestamps=True,
-                                        verbose=False)
+        # File paths, as the production runner passes them: the most-trodden NeMo path.
+        with tempfile.TemporaryDirectory(dir=os.environ.get("BENCH_TMP")) as d:
+            paths = []
+            for i, a in enumerate(audios):
+                paths.append(str(Path(d) / f"w{i}.wav"))
+                write_wav(Path(paths[-1]), a)
+            with self.torch.inference_mode():
+                out = self.model.transcribe(paths, batch_size=self.args.batch, timestamps=True,
+                                            verbose=False)
         if isinstance(out, tuple):  # RNNT/TDT can return (best, all)
             out = out[0]
         return [getattr(h, "text", h) for h in out]
