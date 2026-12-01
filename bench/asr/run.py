@@ -159,6 +159,11 @@ class NeMoBackend(Backend):
         from omegaconf import open_dict
 
         cfg = self.model.cfg.decoding
+        if terms and cfg.get("strategy") == "greedy":
+            # NeMo: "tdt with strategy `greedy` does not support ... boosting tree".
+            # Boosting needs the batched greedy decoder (same output otherwise).
+            with open_dict(cfg):
+                cfg.strategy = "greedy_batch"
         with open_dict(cfg.greedy):
             if terms:
                 from nemo.collections.asr.parts.context_biasing.boosting_graph_batched import (
@@ -304,7 +309,9 @@ class NemotronBackend(Backend):
         import urllib.request
 
         with urllib.request.urlopen(self.args.server.rstrip("/") + "/v1/models", timeout=30) as r:
-            r.read()  # fails fast when the server is not up
+            # `model` is a required request field: the id the server lists.
+            self.model_id = json.loads(r.read())["data"][0]["id"]
+        self.word_times = 0
 
         def sample() -> None:
             while not self._stop:
@@ -319,6 +326,7 @@ class NemotronBackend(Backend):
     def _one(self, audio: Any, terms: list[str]) -> str:
         import base64
         import io
+        import urllib.error
         import urllib.request
         import wave
 
@@ -331,15 +339,21 @@ class NemotronBackend(Backend):
             w.setframerate(SAMPLE_RATE)
             w.writeframes((np.clip(audio, -1.0, 1.0) * 32767.0).astype("<i2").tobytes())
         text = self.instruction + (f" Context terms: {', '.join(terms)}." if terms else "")
-        body = {"language": "en", "messages": [{"role": "user", "content": [
+        body = {"model": self.model_id, "language": "en", "timestamp_granularities": ["word"],
+                "messages": [{"role": "user", "content": [
             {"type": "text", "text": text},
             {"type": "input_audio", "input_audio": {
                 "data": base64.b64encode(buf.getvalue()).decode("ascii"), "format": "wav"}}]}]}
         req = urllib.request.Request(self.args.server.rstrip("/") + "/v1/chat/completions",
                                      data=json.dumps(body).encode(), method="POST",
                                      headers={"Content-Type": "application/json"})
-        with urllib.request.urlopen(req, timeout=3600) as r:
-            reply = json.loads(r.read())
+        try:
+            with urllib.request.urlopen(req, timeout=3600) as r:
+                reply = json.loads(r.read())
+        except urllib.error.HTTPError as e:
+            raise RuntimeError(f"nemo-speech {e.code}: {e.read()[:500]!r}") from e
+        if reply.get("transcription", {}).get("words"):
+            self.word_times += 1  # native CTC word timestamps came back
         return reply["choices"][0]["message"]["content"].strip()
 
     def transcribe(self, audios: list[Any], terms: list[str]) -> list[str]:
@@ -357,6 +371,8 @@ class NemotronBackend(Backend):
     def device_info(self) -> dict[str, Any]:
         self._stop = True
         return {"peak_card_used_mib": self._peak, "server": self.args.server,
+                "server_model_id": getattr(self, "model_id", None),
+                "windows_with_word_times": getattr(self, "word_times", 0),
                 "note": "VRAM is nvidia-smi memory.used for the whole card"}
 
 
