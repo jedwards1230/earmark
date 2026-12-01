@@ -1863,7 +1863,9 @@ whose bodies differ from its source's keeps them.
   (default 5000), one short transaction each (`SET LOCAL lock_timeout = '5s'`,
   `statement_timeout = '30s'`), and runs `VACUUM (ANALYZE) fn_calls` outside a
   transaction every `--vacuum-every` updated rows (default 20000) and at the end
-  (`--no-vacuum` skips it). `--older-than` defaults to `24h`. Ctrl-C stops
+  (`--no-vacuum` skips it). The VACUUM gets a session `lock_timeout` of 5 s
+  (reset before its connection returns to the pool), and a failed VACUUM is
+  reported without stopping the prune. `--older-than` defaults to `24h`. Ctrl-C stops
   between windows; a committed window stays committed, and a re-run skips
   pruned rows (the marker), so it is idempotent. The report gives rows updated
   and body bytes before/after (as stored, an estimate) and the table's size.

@@ -75,8 +75,9 @@ is deleted. A re-run updates nothing new.
 The walk goes over the primary key in windows of --batch ids, one short
 transaction each (lock_timeout 5s, statement_timeout 30s), up to the highest
 id that existed when it started. VACUUM (ANALYZE) fn_calls runs every
---vacuum-every updated rows and at the end (--no-vacuum skips it): that makes
-the space reusable by new rows but does not shrink the file. Shrinking needs
+--vacuum-every updated rows and at the end (--no-vacuum skips it), giving up
+after a 5s lock_timeout; a failed VACUUM is reported, not fatal. It makes the
+space reusable by new rows but does not shrink the file. Shrinking needs
 VACUUM FULL in a maintenance window — a manual step, see CONTRACT §1.9.
 Ctrl-C stops between windows; every committed window stays committed.
 
@@ -135,8 +136,8 @@ func mb(n int64) string { return fmt.Sprintf("%.1f MB", float64(n)/1e6) }
 
 // tally is what an apply run did.
 type tally struct {
-	rows, before, after int64
-	windows, vacuums    int
+	rows, before, after          int64
+	windows, vacuums, vacuumFail int
 }
 
 // run holds the testable logic: validate flags, measure, then (under --yes)
@@ -165,6 +166,10 @@ func run(ctx context.Context, out io.Writer, p Pruner, o options) error {
 	t, err := walk(ctx, out, p, scope, o)
 	pf("\nUpdated %d row(s) in %d window(s): body bytes %s → %s (estimate, as stored); %d VACUUM run(s).\n",
 		t.rows, t.windows, mb(t.before), mb(t.after), t.vacuums)
+	if t.vacuumFail > 0 {
+		pf("%d VACUUM run(s) failed: the pruned rows' space is reclaimed by autovacuum, or run VACUUM (ANALYZE) fn_calls by hand.\n",
+			t.vacuumFail)
+	}
 	if err != nil {
 		if ctx.Err() != nil {
 			pf("Interrupted: committed windows stay pruned; re-run to finish (it skips pruned rows).\n")
@@ -186,16 +191,25 @@ func walk(ctx context.Context, out io.Writer, p Pruner, scope db.FnCallPruneScop
 	pf := func(format string, a ...any) { _, _ = fmt.Fprintf(out, format, a...) }
 	var t tally
 	var sinceVacuum int64
+	// vacuum runs one VACUUM. A failure (a lock timeout behind DDL, say) does
+	// not stop the walk — the prune is the work, the VACUUM only housekeeping —
+	// it is reported and retried after the next --vacuum-every rows. Only an
+	// interrupted run returns an error.
 	vacuum := func() error {
 		if err := ctx.Err(); err != nil {
 			return err // interrupted: leave the dead rows to autovacuum
 		}
+		sinceVacuum = 0
 		start := time.Now()
 		if err := p.VacuumFnCalls(ctx); err != nil {
-			return err
+			if cerr := ctx.Err(); cerr != nil {
+				return cerr
+			}
+			t.vacuumFail++
+			pf("  VACUUM (ANALYZE) fn_calls failed, continuing: %v\n", err)
+			return nil
 		}
 		t.vacuums++
-		sinceVacuum = 0
 		pf("  VACUUM (ANALYZE) fn_calls: %s\n", time.Since(start).Round(time.Millisecond))
 		return nil
 	}

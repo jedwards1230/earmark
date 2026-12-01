@@ -23,6 +23,7 @@ type fakePruner struct {
 	calls     []string
 	failAt    int    // 1-based window that errors; 0 = never
 	failErr   error  // the error it returns (default: a lock timeout)
+	vacuumErr error  // every VacuumFnCalls returns it when set
 	cancel    func() // called after the first window when set
 }
 
@@ -51,7 +52,7 @@ func (f *fakePruner) PruneFnCallBodies(_ context.Context, cutoff time.Time, lo, 
 
 func (f *fakePruner) VacuumFnCalls(context.Context) error {
 	f.calls = append(f.calls, "vacuum")
-	return nil
+	return f.vacuumErr
 }
 
 func (f *fakePruner) FnCallsTableBytes(context.Context) (int64, error) { return 300e6, nil }
@@ -170,6 +171,27 @@ func TestRun_CancelStopsBetweenWindows(t *testing.T) {
 	for _, want := range []string{"Updated 4 row(s) in 1 window(s)", "Interrupted", "re-run"} {
 		if !strings.Contains(out.String(), want) {
 			t.Errorf("output missing %q:\n%s", want, out.String())
+		}
+	}
+}
+
+// TestRun_VacuumFailureKeepsWalking: a failed VACUUM is reported, never
+// stops the prune, and is retried at the next cadence and at the end.
+func TestRun_VacuumFailureKeepsWalking(t *testing.T) {
+	f := newFake()
+	f.vacuumErr = errors.New("canceling statement due to lock timeout")
+	var out strings.Builder
+	if err := run(context.Background(), &out, f, options{yes: true, batch: 20, vacuumEvery: 8}); err != nil {
+		t.Fatalf("run = %v, want the prune to finish", err)
+	}
+	if got := strings.Join(f.calls, ","); got != "prune,prune,vacuum,prune,prune,vacuum" {
+		t.Errorf("calls = %s, want every window plus both VACUUM attempts", got)
+	}
+	s := out.String()
+	for _, want := range []string{"VACUUM (ANALYZE) fn_calls failed, continuing: canceling statement due to lock timeout",
+		"Updated 16 row(s) in 4 window(s)", "0 VACUUM run(s)", "2 VACUUM run(s) failed"} {
+		if !strings.Contains(s, want) {
+			t.Errorf("output missing %q:\n%s", want, s)
 		}
 	}
 }

@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -222,4 +223,54 @@ func TestIntegrationPruneFnCalls(t *testing.T) {
 	if err != nil || now.Rows() != 1 || now.MinID() != hitNew {
 		t.Errorf("older-than 0 scope = %+v, %v; want only row %d", now.ByFn, err, hitNew)
 	}
+}
+
+// TestIntegrationVacuumFnCallsLockTimeout: the VACUUM gives up after its
+// lock_timeout instead of queueing behind a conflicting lock, and its
+// session-level timeout never leaks into a pooled connection.
+func TestIntegrationVacuumFnCallsLockTimeout(t *testing.T) {
+	ctx := context.Background()
+	dbURL := newTestDatabase(t)
+	d := integrationDB(t, dbURL)
+
+	assertNoLeak := func() {
+		t.Helper()
+		idle := d.pool.AcquireAllIdle(ctx)
+		defer func() {
+			for _, c := range idle {
+				c.Release()
+			}
+		}()
+		for _, c := range idle {
+			var v string
+			if err := c.QueryRow(ctx, `SHOW lock_timeout`).Scan(&v); err != nil || v != "0" {
+				t.Errorf("pooled session lock_timeout = %q, %v; want 0", v, err)
+			}
+		}
+	}
+
+	if err := d.VacuumFnCalls(ctx); err != nil {
+		t.Fatalf("VacuumFnCalls: %v", err)
+	}
+	assertNoLeak()
+
+	// Hold SHARE UPDATE EXCLUSIVE — what a concurrent VACUUM or some DDL holds.
+	holder := connect(t, dbURL)
+	tx, err := holder.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, `LOCK TABLE fn_calls IN SHARE UPDATE EXCLUSIVE MODE`); err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	err = d.VacuumFnCalls(ctx)
+	if err == nil || !strings.Contains(err.Error(), "lock timeout") {
+		t.Fatalf("VacuumFnCalls behind a lock = %v, want a lock timeout", err)
+	}
+	if took := time.Since(start); took > 15*time.Second {
+		t.Errorf("gave up after %s, want ~5s", took)
+	}
+	assertNoLeak()
 }

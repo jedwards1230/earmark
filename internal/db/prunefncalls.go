@@ -104,6 +104,12 @@ const (
 // shrink the file (that is VACUUM FULL: CONTRACT §1.9).
 const vacuumFnCallsSQL = `VACUUM (ANALYZE) fn_calls`
 
+// The VACUUM's lock_timeout is session-level (no transaction to scope it).
+const (
+	vacuumLockTimeoutSQL      = `SET lock_timeout = '5s'`
+	vacuumResetLockTimeoutSQL = `RESET lock_timeout`
+)
+
 // ErrFnCallPruneCommitUnknown marks a window whose COMMIT failed: it may have
 // landed with only the reply lost, so the window's outcome is unknown. Any
 // earlier failure (begin, SET LOCAL, the UPDATE) rolls back and commits nothing.
@@ -246,9 +252,28 @@ func pruneFnCallBodies(ctx context.Context, b txBeginner, cutoff time.Time, afte
 // VacuumFnCalls runs VACUUM (ANALYZE) on fn_calls, outside any transaction,
 // so the space of the rows a prune overwrote becomes reusable. It takes a
 // SHARE UPDATE EXCLUSIVE lock: reads and writes go on; only DDL and another
-// VACUUM wait.
+// VACUUM wait — and it gives up after the same 5 s lock_timeout as a window
+// rather than queue behind them. VACUUM cannot run in a transaction, so the
+// timeout is set on one pinned pooled session and RESET before that session
+// goes back to the pool; a session that cannot be reset is closed instead.
 func (db *DB) VacuumFnCalls(ctx context.Context) error {
-	if _, err := db.pool.Exec(ctx, vacuumFnCallsSQL); err != nil {
+	conn, err := db.pool.Acquire(ctx)
+	if err != nil {
+		return fmt.Errorf("vacuum fn_calls: acquire a connection: %w", err)
+	}
+	defer func() {
+		rctx, cancel := context.WithTimeout(context.Background(), batchCloseTimeout)
+		defer cancel()
+		if _, err := conn.Exec(rctx, vacuumResetLockTimeoutSQL); err != nil {
+			_ = closeConn(conn)
+			return
+		}
+		conn.Release()
+	}()
+	if _, err := conn.Exec(ctx, vacuumLockTimeoutSQL); err != nil {
+		return fmt.Errorf("vacuum fn_calls: %s: %w", vacuumLockTimeoutSQL, err)
+	}
+	if _, err := conn.Exec(ctx, vacuumFnCallsSQL); err != nil {
 		return fmt.Errorf("vacuum fn_calls: %w", err)
 	}
 	return nil
