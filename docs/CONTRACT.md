@@ -2547,10 +2547,13 @@ bytes. `startedAt` that is not RFC 3339 is stored as NULL.
 
 **Redaction (the runner's obligation).** Every string is redacted before it
 enters the runner's log buffer and again before the report leaves the
-process: the literal `EARMARK_RUNNER_TOKEN` value, `Bearer <x>`, URL userinfo
-passwords (`scheme://user:pass@` → `scheme://user:***@`), and
+process: the literal `EARMARK_RUNNER_TOKEN` value, `Bearer`/`Basic`/`Digest <x>`,
+URL userinfo passwords (`scheme://user:pass@` → `scheme://user:***@`), and
 `key=value`/`key: value` pairs whose key ends in `password`, `passwd`, `pwd`,
-`secret`, `token` or `api_key`/`apikey` (case-insensitive) → `key=***`. A
+`pass`, `secret`, `token`, `key` (so `api_key`, `AWS_SECRET_ACCESS_KEY`, `?key=`),
+`auth`, `sig`, `signature`, `cookie`, `credential(s)` or `session`
+(case-insensitive) → `key=***`. Deliberately broad: an over-masked log line is
+cheap, a leaked credential is not. A
 quoted value runs to its closing quote past backslash-escaped characters
 (`"ab\"cd"` is one value); one with no closing quote is masked to the end of
 the text. A huge message is cut to 4× the message cap before the patterns

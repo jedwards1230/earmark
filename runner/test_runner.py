@@ -6253,6 +6253,21 @@ class RedactTests(_SelfReportCase):
         self.assertLessEqual(len(out), runner.REPORT_MAX_MESSAGE)
         self.assertEqual(len(runner._report_text("y" * 5000)), runner.REPORT_MAX_MESSAGE)
 
+    def test_wider_secret_keys_and_basic_auth_are_masked(self) -> None:
+        cases = {
+            "AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI": "AWS_SECRET_ACCESS_KEY=***",
+            "GET https://h/x?key=AKIAEXAMPLE&v=1": "GET https://h/x?key=***&v=1",
+            "Authorization: Basic dXNlcjpwYXNz": "Authorization: Basic ***",
+            "Authorization: Digest abc123": "Authorization: Digest ***",
+            "url sig=deadbeef; cookie=sess1": "url sig=***; cookie=***",
+            "x-auth: hunter2 session=zz pass=p1": "x-auth: *** session=*** pass=***",
+        }
+        for raw, want in cases.items():
+            with self.subTest(raw=raw):
+                self.assertEqual(runner._redact(raw), want)
+        # Ordinary words that merely contain a key word are left alone.
+        self.assertEqual(runner._redact("tests passed: 3 keyed in"), "tests passed: 3 keyed in")
+
     def test_escaped_quotes_do_not_end_a_quoted_secret(self) -> None:
         # The value runs to its closing quote, not the first (escaped) one.
         for raw, kept in (

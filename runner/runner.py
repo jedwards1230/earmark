@@ -1926,8 +1926,9 @@ GPU_STATS_INTERVAL_SECONDS: float = 60.0
 NVIDIA_SMI_TIMEOUT_SECONDS: float = 5.0
 
 _REDACTED = "***"
-# "Bearer <x>" anywhere (an Authorization header echoed into an error).
-_REDACT_BEARER_RE = re.compile(r"(?i)\b(bearer)\s+[^\s'\",;]+")
+# "Bearer <x>" / "Basic <x>" / "Digest <x>" anywhere (an Authorization header
+# echoed into an error).
+_REDACT_BEARER_RE = re.compile(r"(?i)\b(bearer|basic|digest)\s+[^\s'\",;]+")
 # URL userinfo with a password: scheme://user:pass@ → scheme://user:***@ (DSNs too).
 # The scheme is bounded so a long run of letters cannot make the scan quadratic.
 _REDACT_USERINFO_RE = re.compile(r"(?i)\b([a-z][a-z0-9+.\-]{0,31}://[^/\s:@]*):[^@\s]*?@")
@@ -1935,7 +1936,9 @@ _REDACT_USERINFO_RE = re.compile(r"(?i)\b([a-z][a-z0-9+.\-]{0,31}://[^/\s:@]*):[
 # only to a message that _report_text pre-cut, where the "@" may have been cut.
 _REDACT_USERINFO_TAIL_RE = re.compile(r"(?i)\b([a-z][a-z0-9+.\-]{0,31}://[^/\s:@]*):[^@\s]*\Z")
 # key=value / key: value pairs whose key ENDS in a secret-ish word (password=…,
-# PGPASSWORD=…, token=…, EARMARK_RUNNER_TOKEN=…, "secret": "…", api_key=…). Only
+# PGPASSWORD=…, token=…, EARMARK_RUNNER_TOKEN=…, "secret": "…", api_key=…,
+# AWS_SECRET_ACCESS_KEY=…, ?key=…, auth=…, sig=…, cookie=…, session=…). Broad on
+# purpose: over-masking a log line is cheap, a leaked credential is not. Only
 # the word is matched, not the key's prefix, which keeps the scan linear. A
 # quoted value runs to its closing quote, skipping backslash-escaped characters
 # ("ab\"cd" is one value), or to the end of the text when it has none (a cut or
@@ -1943,7 +1946,8 @@ _REDACT_USERINFO_TAIL_RE = re.compile(r"(?i)\b([a-z][a-z0-9+.\-]{0,31}://[^/\s:@
 # alternative consumes greedily and cannot fail once the quote matched, so the
 # scan never backtracks.
 _REDACT_PAIR_RE = re.compile(
-    r"""(?i)((?:password|passwd|pwd|secret|token|api[_\-]?key)["']?\s*[=:]\s*)"""
+    r"""(?i)((?:password|passwd|pwd|pass|secret|token|key|auth|sig|signature|cookie"""
+    r"""|credentials?|session)["']?\s*[=:]\s*)"""
     r"""("(?:[^"\\]|\\.?)*"?|'(?:[^'\\]|\\.?)*'?|[^\s&;,"'}\]]+)""",
     re.DOTALL,
 )
