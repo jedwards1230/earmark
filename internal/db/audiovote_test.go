@@ -26,14 +26,16 @@ func TestAudioVoteSQLIsReadOnly(t *testing.T) {
 
 // A vote counts only under the configured rule, by a configured (model,
 // revision) pair, against the finding's chunk revision; the current vote is
-// the latest written. The work list is held findings only.
+// the latest written. The (model, revision) pair is the vote's own (migration
+// 23 dropped pilot_transcripts; nothing is joined for it). The work list is
+// held findings only.
 func TestAudioVoteSQLShape(t *testing.T) {
 	work, votes := norm(audioVoteWorkSQL), norm(currentASRVotesSQL)
 	for _, s := range []string{work, votes} {
 		for _, want := range []string{
 			"v.detail->>'rule' =",
 			"v.chunk_text_sha256 = f.chunk_text_sha256",
-			"(p.model_id, p.model_revision) IN (SELECT * FROM unnest(",
+			"(v.model_id, v.model_revision) IN (SELECT * FROM unnest(",
 		} {
 			if !strings.Contains(s, want) {
 				t.Errorf("SQL lacks %q:\n%s", want, s)
@@ -50,7 +52,10 @@ func TestAudioVoteSQLShape(t *testing.T) {
 			t.Errorf("work SQL lacks %q", want)
 		}
 	}
-	if !strings.Contains(votes, "DISTINCT ON (v.finding_id, p.model_id, p.model_revision)") ||
+	if strings.Contains(work+votes, "JOIN pilot_") {
+		t.Errorf("the rung's SQL must not join a pilot table:\n%s\n%s", work, votes)
+	}
+	if !strings.Contains(votes, "DISTINCT ON (v.finding_id, v.model_id, v.model_revision)") ||
 		!strings.Contains(votes, "v.updated_at DESC, v.id DESC") {
 		t.Errorf("votes SQL must pick the latest vote per model and revision:\n%s", votes)
 	}

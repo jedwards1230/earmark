@@ -138,8 +138,8 @@ type AudioVoteConfig struct {
 }
 
 // AudioVoteModel is one pilot model the audio-vote rung counts: its model id
-// (pilot_transcripts.model_id) and the revision it is pinned to
-// (pilot_transcripts.model_revision). A vote by another revision is ignored.
+// (finding_asr_votes.model_id) and the revision it is pinned to
+// (finding_asr_votes.model_revision). A vote by another revision is ignored.
 type AudioVoteModel struct {
 	ModelID  string `yaml:"model_id"`
 	Revision string `yaml:"revision"`

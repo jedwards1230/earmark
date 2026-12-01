@@ -51,12 +51,9 @@ const (
 	StepEvalBook     = "eval_book"
 	StepEvalBackfill = "eval_backfill"
 	StepEvalRejudge  = "eval_rejudge"
-	// StepASRVote is `earmark asr-pilot vote` (CONTRACT §1.11).
-	StepASRVote = "asr_vote"
-	// StepASRPilot is a runner/pilot.py run (CONTRACT §1.11). The Python
-	// runner writes its step_runs row itself, with this token; it is listed
-	// here so the step names live in one place.
-	StepASRPilot = "asr_pilot"
+	// Older rows also carry asr_vote (`earmark asr-pilot vote`) and
+	// asr_pilot (runner/pilot.py), both removed with migration 23
+	// (CONTRACT §1.11); nothing records them any more.
 )
 
 // Store is the slice of the database a Run writes (*db.DB implements it).

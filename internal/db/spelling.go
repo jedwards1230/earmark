@@ -9,7 +9,7 @@ import (
 )
 
 // Per-book reads of the decide step's spelling pass (CONTRACT §2.19 "One
-// spelling per book"). A book is a directory: the findings, pilot transcripts
+// spelling per book"). A book is a directory: the findings, pilot texts
 // and chunks whose file_path lies under it (file_path LIKE <escaped dir>/%).
 // Files in a sub-directory of dir belong to another book and are excluded.
 // Every read is bounded: the findings by a LIMIT, the texts by streaming one
@@ -27,7 +27,7 @@ var ErrSpellingCapExceeded = errors.New("spelling read cap exceeded")
 const (
 	// MaxSpellingFindings caps the live findings one book may have.
 	MaxSpellingFindings = 50000
-	// MaxSpellingPilotRows caps the pilot transcripts (tracks × models) read
+	// MaxSpellingPilotRows caps the pilot texts (tracks × models) read
 	// for one book.
 	MaxSpellingPilotRows = 5000
 	// MaxSpellingChunkRows caps the production chunks read for one book.
@@ -58,16 +58,17 @@ var spellingFindingsSQL = `
 	 ORDER BY f.id
 	 LIMIT $2`
 
-// spellingPilotSQL: the newest full-track pilot transcript of each (track,
-// model) under the book. Revisions of one model are not summed — only the
+// spellingPilotSQL: the newest full-track pilot text of each (track, model)
+// under the book (pilot_texts, migration 23: the retired pilot_transcripts'
+// ids, text and timestamps, copied verbatim). Revisions of one model are not summed — only the
 // newest row of a track counts. $1 the book's LIKE pattern, $2 the row limit, $3 the pattern of
 // its sub-directories (excluded).
 var spellingPilotSQL = `
 	SELECT p.model_id, p.raw_text
-	  FROM pilot_transcripts p
+	  FROM pilot_texts p
 	 WHERE p.id IN (
 	        SELECT DISTINCT ON (q.file_path, q.model_id) q.id
-	          FROM pilot_transcripts q
+	          FROM pilot_texts q
 	         WHERE q.file_path LIKE $1 ESCAPE '\'
 	           AND q.file_path NOT LIKE $3 ESCAPE '\'
 	           AND q.scope = 'full'
@@ -117,7 +118,7 @@ func spellingFindings(ctx context.Context, q rowQuerier, dir string, limit int) 
 	return out, nil
 }
 
-// StreamPilotText calls fn with each pilot transcript of the book in dir (the
+// StreamPilotText calls fn with each pilot text of the book in dir (the
 // newest full-track row per track and model): its model id and raw text. The
 // text is only valid during the call. More than MaxSpellingPilotRows rows is
 // an error.

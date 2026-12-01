@@ -1520,11 +1520,12 @@ there is no other schema code. The version is recorded in `goose_db_version`.
 | 12 | `00012_model_settings.sql` | `model_settings` (one row per AI step overriding its env model, §2.20) and the append-only `model_setting_events` history (an append-only trigger refuses UPDATE/DELETE). Two new tables; no ALTER, no lock on an existing table, nothing backfilled — an empty `model_settings` is exactly the env behaviour. |
 | 14 | `00014_finding_labels_scorecard.sql` | Model quality over time (§2.15 "Labels and scorecards"): the append-only `finding_labels` table (UPDATE/DELETE refused by a row trigger, TRUNCATE by a statement trigger; generated `correction_key` and `target`), the `finding_correction_key()` function (13's `correction_key` expression verbatim), and the read-only views `finding_label_current`, `recipe_scorecard` and `decide_scorecard`. One new table, three views, two functions; no ALTER, no backfill, no lock beyond the ACCESS SHARE a view takes (`lock_timeout` 5s). Down refuses while `finding_labels` has rows unless the session sets `earmark.allow_data_loss = 'on'`. |
 | 15 | `00015_decide_duplicates.sql` | The decide step records agreement and conflict (§2.17 "Version history", §2.19 "Agreeing and conflicting findings"): `finding_events.outcome` gains `duplicate` (a duplicate decision must name its representative), and `finding_events.related_finding_id` — a plain column, no foreign key on the append-only log — names a duplicate's representative or an `overlap_dup` loser's winner, with a partial index. Locks only `finding_events` (ACCESS EXCLUSIVE, `lock_timeout` 5s); no rewrite. The representative CHECK is added `NOT VALID`, so Up after an opted-in Down (which keeps the append-only log's `duplicate` decisions and drops their pointer) succeeds. Down refuses while any event names a related finding unless `earmark.allow_data_loss = 'on'`, and restores the old outcome CHECK `NOT VALID` (recorded `duplicate` decisions are kept). Its Down takes the lock before the refusal check. 14 (jedwards1230/earmark#193) must be merged first (versions are applied strictly in order). |
-| 17 | `00017_asr_pilot.sql` | The second-ASR pilot (§1.11): `pilot_transcripts` (one row per track × model × revision × scope, written by `runner/pilot.py`; `production_transcript_id` → `transcripts(id) ON DELETE CASCADE`) and `finding_asr_votes` (one asr_vote per finding × pilot transcript — `heard_replacement`, `heard_original`, `neither`, `unmappable` or `style_only` — written by `earmark asr-pilot vote --yes`; cascades from both the finding and the pilot transcript). Two new tables, no ALTER, no backfill; the two foreign keys take SHARE ROW EXCLUSIVE on `transcript_findings` then `transcripts`, locked up front (`lock_timeout` 5s) in the order that cannot deadlock against a requeue (which row-locks transcripts, writes findings, then deletes transcripts). Down refuses while `pilot_transcripts` has rows unless `earmark.allow_data_loss = 'on'`. |
+| 17 | `00017_asr_pilot.sql` | The second-ASR pilot (§1.11): `pilot_transcripts` (one row per track × model × revision × scope, written by `runner/pilot.py`; `production_transcript_id` → `transcripts(id) ON DELETE CASCADE`) and `finding_asr_votes` (one asr_vote per finding × pilot transcript — `heard_replacement`, `heard_original`, `neither`, `unmappable` or `style_only` — written by `earmark asr-pilot vote --yes`; cascades from both the finding and the pilot transcript). Two new tables, no ALTER, no backfill; the two foreign keys take SHARE ROW EXCLUSIVE on `transcript_findings` then `transcripts`, locked up front (`lock_timeout` 5s) in the order that cannot deadlock against a requeue (which row-locks transcripts, writes findings, then deletes transcripts). Down refuses while `pilot_transcripts` has rows unless `earmark.allow_data_loss = 'on'`. `pilot_transcripts` is replaced by `pilot_texts` in 23. |
 | 18 | `00018_runner_arbiter_yield.sql` | (Version 16 is unused: it was planned for this migration, which merged after 17.) gpu-arbiter's own yield request (§1.4 "gpu-arbiter yield"): `runner_control.arbiter_yield BOOLEAN NOT NULL DEFAULT false` and `arbiter_yield_at TIMESTAMPTZ`, both `ADD COLUMN IF NOT EXISTS` (Down `DROP COLUMN IF EXISTS`). A constant default rewrites nothing; ACCESS EXCLUSIVE on the one-row `runner_control` only, `lock_timeout` 5s. |
 | 19 | `00019_finding_events_detail.sql` | The audio-vote rung's audit record (§2.17 "Version history", §2.19 "Audio-vote rung"): `finding_events.detail JSONB`, nullable, with `CHECK (detail IS NULL OR jsonb_typeof(detail) = 'object')` added `NOT VALID` (every existing row is NULL, so a validating scan under the lock would prove nothing). No default, no rewrite, no backfill; neither statement is `IF NOT EXISTS`-guarded (goose applies the version once, in one transaction); ACCESS EXCLUSIVE on `finding_events` for a moment, `lock_timeout` 5s; the append-only triggers are row triggers and do not fire for DDL. Ends 17's "nothing reads it in decide": the rung reads `finding_asr_votes`. Down refuses while any row carries a detail unless `earmark.allow_data_loss = 'on'`. |
 | 21 | `00021_runner_desired_version_source.sql` | (There is no version 20; goose allows gaps, as with 16. Versions are applied in order, so merge order is jedwards1230/earmark#242 → #243 (this, 21) → #244 (22) → #245 (23).) Who set the runner's desired version (§1.4 "Following the server version"): `runner_control.desired_runner_version_source TEXT`, nullable, `CHECK (… IS NULL OR … IN ('operator','follow'))`, `ADD COLUMN IF NOT EXISTS` (Down `DROP COLUMN IF EXISTS`). No default, no rewrite, no backfill — `NULL` reads as an operator's (or no) request. ACCESS EXCLUSIVE on the one-row `runner_control` only, `lock_timeout` 5s. |
 | 22 | `00022_runner_reports.sql` | The runner self-report (§1.12): `runner_reports` — the latest report per runner identity (`runner` PK, `version`, `host`, `pid`, `started_at`, `gpu`/`last_error` JSONB objects, `log_tail` JSONB array, `reported_at`) plus `runner_reports_reported_at_idx`. New table only: no ALTER, no lock on an existing table, nothing backfilled (`lock_timeout` 5s by convention). Down drops it without a guard — every row is re-sent by the next heartbeat. Versions apply strictly in order and there is no version 20 (goose allows gaps), so the merge order is jedwards1230/earmark#242 → #243 (21) → #244 (this, 22) → #245 (23). |
+| 23 | `00023_pilot_texts.sql` | (Follows 21 and 22, jedwards1230/earmark#243 and #244.) Retires the second-ASR pilot's bulk (§1.11): `pilot_texts` (`id` = the `pilot_transcripts` id, `file_path`, `production_transcript_id` → `transcripts(id) ON DELETE CASCADE`, `model_id`, `model_revision`, `scope` with 17's CHECK, `raw_text`, `created_at`; 17's unique key and production index) filled from `pilot_transcripts` verbatim, so the spelling pass reads the same rows; `finding_asr_votes.model_revision TEXT NOT NULL` (and `model_id`) set from each vote's pilot row; the votes' foreign key moves from `pilot_transcripts` to `pilot_texts` (same ids, `ON DELETE CASCADE`); `DROP TABLE pilot_transcripts` (547 MB, 415 MB of it segments; the files are returned at once). Locks `transcripts`, `pilot_transcripts`, `finding_asr_votes` ACCESS EXCLUSIVE up front, in that order (dropping a table with a foreign key locks the referenced table's RI triggers; a requeue locks `transcripts` first), `lock_timeout` 5s; readers of `transcripts` wait for the ~100 MB copy (about 2 s on a local disk). Down recreates `pilot_transcripts` empty with 17's schema and foreign key, and refuses while `pilot_texts` or `finding_asr_votes` has rows unless `earmark.allow_data_loss = 'on'` (then the votes are deleted); the data is in the nas-1 dump named in the file. |
 
 **Rules.** Schema changes are new numbered files; a migration that has shipped
 is never edited. **Migrations are merged and deployed strictly in version
@@ -2190,11 +2191,12 @@ CREATE INDEX step_runs_started_at_idx ON step_runs (started_at DESC, id DESC);
 | `eval_sample` / `eval_book` | `write` with `--write` | `--sample N` / NULL | `evaluated`, `errors`, `findings` | `asking <model>` |
 | `eval_backfill` | `write` with `--write` | NULL (`--limit` counts latched transcripts, not visited ones) | one per visited transcript: `latched`, `failed`, `not_embedded`, `skipped`; plus `chunks`, `chunk_errors`, `findings` | `judging <file> · asking <model>` |
 | `eval_rejudge` | `write` with `--write` | NULL | one per judge call (chunk): `judged`, `cached`, `failed`, each tick adding the call's reported cost; per transcript `transcripts_complete` / `transcripts_partial` / `transcripts_failed` / `transcripts_skipped`, plus `findings` (rows inserted) | `asking <model>` |
-| `asr_vote` | `write` with `--yes`, else `dry_run` | NULL | one per held finding voted: `heard_replacement`, `heard_original`, `neither`, `unmappable`; plus `written` (rows upserted, `--yes`) and `tracks_skipped` (no production or pilot segments) | `track i/n` |
-| `asr_pilot` | `write` (written by `runner/pilot.py` itself; `--dry-run`, `--bench` and `--self-check` record nothing) | the tracks to do | `tracks_written`, `tracks_failed`, `tracks_skipped`, `windows`, `degenerate`, `audio_sec`, `rtfx` (rounded; wall clock incl. decode), `eta_sec` (full scope only) | `loading model`, then `track i/n · W windows · D degenerate · rtfx R · eta T`. Closed `done`, `failed` (a track failed, or an error), or `cancelled` (gaming via gpu-arbiter, or `PILOT_STOP_FILE`) |
 
 `done` counts finished items; `cost_usd` sums the calls' reported cost
-(cached calls are free).
+(cached calls are free). Older rows also carry the steps `asr_vote`
+(`earmark asr-pilot vote`) and `asr_pilot` (`runner/pilot.py`), both retired
+with migration 23 (§1.11); their counters are documented in this section as
+of v0.51.0.
 
 **`duplicate` and `duplicates` are two different counters of a decide run**
 (`internal/decide/run.go` `tickOutcome`, `apply.go` `Apply`):
@@ -2249,237 +2251,94 @@ Prometheus series `earmark_step_run_items_total{outcome="duplicate"}` and
 - **Reads** are two index-backed `LIMIT` queries (`db.StepRuns`): the open
   runs newest first (partial index), and the newest other runs.
 - `DEBUG_DB_RESET` drops the table with the rest (§1.8).
-### 1.11 Second-ASR pilot — `pilot_transcripts`, `finding_asr_votes`
+### 1.11 Second-ASR pilot (retired) — `pilot_texts`, `finding_asr_votes`
 
-A pilot runs a second ASR model over tracks that already have a production
-transcript: IBM Granite Speech 4.1 2B (base, `ibm-granite/granite-speech-4.1-2b`,
-plain ASR, 90 s windows, at most 120 s — longer windows re-read and drop speech) and NVIDIA Canary-Qwen 2.5B (≤ 40 s
-windows). The pilot measures each against production (`parakeet-tdt-1.1b`) and
-records, for each held finding, which reading the second model heard. **Pilot
-output never touches production**: no `transcripts` row, no job, no chunk, no
-embedding. The `should_apply` decide recipe reads neither table; its apply
-policy and evidence kinds are unchanged (§2.19). The votes are read by the
-**audio-vote rung** (`earmark decide --audio-vote`, §2.19 "Audio-vote rung"):
-a separately registered decide recipe that decides held findings on which
-every configured pilot model agrees. It counts a vote only under its
-configured rule (`detail.rule`), by a configured `(model_id, model_revision)`
-(the revision is `pilot_transcripts.model_revision`), and against the
-finding's current `chunk_text_sha256`.
+The second-ASR pilot ran two more ASR models over tracks that already had a
+production transcript — IBM Granite Speech 4.1 2B (`ibm-granite/granite-speech-4.1-2b`)
+and NVIDIA Canary-Qwen 2.5B (`nvidia/canary-qwen-2.5b`) — and recorded, for
+each held finding, which reading each model heard. It is **finished**. Its
+writer (`runner/pilot.py`) and its tooling (`earmark asr-pilot vote` /
+`report`) were removed with migration 23, which replaced the 547 MB
+`pilot_transcripts` table with `pilot_texts`: only what the decide step still
+reads. Nothing writes either table any more. Pilot output never touched
+production: no `transcripts` row, no job, no chunk, no embedding.
+
+Two decide readers remain:
+
+- the **spelling pass** (§2.19 "One spelling per book") reads `pilot_texts`
+  through `db.StreamPilotText`: the newest `full`-scope row per (track,
+  model), by `created_at` then `id`, in `id` order;
+- the **audio-vote rung** (§2.19 "Audio-vote rung") reads
+  `finding_asr_votes` through `db.AudioVoteWork` / `db.CurrentASRVotes`. It
+  counts a vote only under its configured rule (`detail.rule`), by a
+  configured `(model_id, model_revision)` — the vote row's own columns — and
+  against the finding's current `chunk_text_sha256`.
 
 ```sql
-CREATE TABLE pilot_transcripts (
-    id                       BIGSERIAL   PRIMARY KEY,
-    file_path                TEXT        NOT NULL,   -- = transcription_jobs.file_path
+CREATE TABLE pilot_texts (                       -- migration 23; one row per former pilot_transcripts row
+    id                       BIGINT      PRIMARY KEY,  -- = the pilot_transcripts id (no sequence: nothing inserts)
+    file_path                TEXT        NOT NULL,     -- = transcription_jobs.file_path
     production_transcript_id UUID        NOT NULL REFERENCES transcripts (id) ON DELETE CASCADE,
-    backend                  TEXT        NOT NULL,   -- granite | canary
-    model_id                 TEXT        NOT NULL,   -- HF model id
-    model_revision           TEXT        NOT NULL,   -- HF commit sha
+    model_id                 TEXT        NOT NULL,     -- HF model id
+    model_revision           TEXT        NOT NULL,     -- HF commit sha
     scope                    TEXT        NOT NULL DEFAULT 'full' CHECK (scope IN ('full', 'findings')),
-    window_sec               DOUBLE PRECISION,
-    has_word_times           BOOLEAN     NOT NULL,
-    segments                 JSONB       NOT NULL CHECK (jsonb_typeof(segments) = 'array'),  -- §1.2.1 shape
     raw_text                 TEXT        NOT NULL,
-    audio_sec DOUBLE PRECISION, wall_sec DOUBLE PRECISION, rtfx DOUBLE PRECISION,  -- rtfx = audio_sec / wall_sec
-    peak_vram_mib INTEGER, peak_reserved_mib INTEGER, -- torch max allocated / reserved, per track
     created_at               TIMESTAMPTZ NOT NULL DEFAULT now(),
     UNIQUE (file_path, model_id, model_revision, scope)
 );
 CREATE TABLE finding_asr_votes (
     id                  BIGSERIAL   PRIMARY KEY,
     finding_id          UUID        NOT NULL REFERENCES transcript_findings (id) ON DELETE CASCADE,
-    pilot_transcript_id BIGINT      NOT NULL REFERENCES pilot_transcripts (id) ON DELETE CASCADE,
-    model_id            TEXT        NOT NULL,
+    pilot_transcript_id BIGINT      NOT NULL REFERENCES pilot_texts (id) ON DELETE CASCADE,  -- the pilot row voted against
+    model_id            TEXT        NOT NULL,        -- = that pilot row's model_id
     chunk_text_sha256   TEXT,                        -- the chunk revision voted against
-    span_start_sec DOUBLE PRECISION, span_end_sec DOUBLE PRECISION,  -- the span's production word times (float8: float4 is ~4 ms coarse 10 h in)
+    span_start_sec DOUBLE PRECISION, span_end_sec DOUBLE PRECISION,  -- the span's production word times
     vote                TEXT        NOT NULL CHECK (vote IN ('heard_replacement', 'heard_original', 'neither', 'unmappable', 'style_only')),
     heard_text          TEXT,                        -- as the pilot wrote it (case + punctuation kept)
     detail              JSONB       NOT NULL DEFAULT '{}' CHECK (jsonb_typeof(detail) = 'object'),
     created_at          TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at          TIMESTAMPTZ NOT NULL DEFAULT now(),
+    model_revision      TEXT        NOT NULL,        -- migration 23: = that pilot row's model_revision
     UNIQUE (finding_id, pilot_transcript_id)
 );
 ```
 
-- **Writer of `pilot_transcripts`**: `runner/pilot.py` only
-  (jedwards1230/earmark#213). It skips a `(file_path, model_id,
-  model_revision, scope)` that is already present. `--force` deletes that
-  row, and by cascade its votes, then inserts a new one.
-  - Scope `full` is the whole track.
-  - Scope `findings` is only the windows around held findings. Its segments
-    carry absolute track times, and `audio_sec` is the sum of the window
-    lengths.
-  - Both models emit window-level text: one segment per window,
-    `has_word_times = false`, and words with no `start`/`end` keys.
+- **`pilot_texts`** keeps the `pilot_transcripts` ids, text, scope and
+  timestamps verbatim, so the spelling pass reads exactly what it read
+  before. Scope `full` is the whole track; `findings` rows (only the windows
+  around held findings) are kept because votes point at them, and the
+  spelling pass skips them. Segments, backend, window, timing and VRAM
+  columns were dropped: the whole table as of 2026-12-01 (8,190 rows) is on
+  nas-1 at `/mnt/tank-hdd/backups/earmark/pilot_transcripts-20261201.dump`
+  (`pg_dump -Fc`, sha256
+  `4fef137b3498d247dd3831f2ba4f14cad73248f902c724d54161cb57364facb5`).
+- **`finding_asr_votes.pilot_transcript_id`** is kept as named (it is in the
+  audio-vote rung's `finding_events.detail` snapshots, §2.19) and now
+  references `pilot_texts (id)` — the same ids. `model_id` and
+  `model_revision` are the pilot row's, copied by migration 23, so the rung
+  reads them without a join.
+- **Vote vocabulary** (`internal/asrpilot`): `heard_replacement` /
+  `heard_original` — the model heard that reading at the finding's span;
+  `neither`; `unmappable` — the span could not be placed in time
+  (`detail.reason`); `style_only` — a case, punctuation or spelling-variant
+  correction, what was heard in `detail.style_vote`, never counted as
+  agreement on the word. `detail.rule` names the vote procedure
+  (`asr_vote@v2`, earlier `asr_vote@v1`); its full specification is this
+  section as of v0.51.0.
 - **Lifetime: a requeue deletes the pilot data.** A requeue (§1.4) supersedes
-  the findings and deletes the production transcript. `ON DELETE CASCADE`
-  then deletes that track's pilot transcripts **and their votes**. They are
-  not archived, because a pilot measured against text that no longer exists
-  measures nothing. **`earmark requeue` prints a warning with the number of
-  pilot transcripts and votes it will delete** (`db.PilotRowsForJobs`), in the
-  preview and before `--yes` applies, so they can be backed up first. The
-  dashboard's requeue buttons do not warn. Re-run the pilot after the new
-  transcript lands. A
-  finding's votes are deleted with the finding.
-- **Reads are bounded.**
-  - Metadata comes in pages of ≤ 100 (`db.PilotTranscripts`).
-  - Segments are read one pilot transcript at a time.
-  - Production segments go through `db.GetTranscriptSegments`, one track at a
-    time.
-
-**`earmark asr-pilot vote --model <model_id> [--revision R] (--asin A,… | --book-dir D) [--limit N] [--yes]`**
-votes on every **held** finding of the selected tracks. A finding is held
-when `patch_state = 'proposed'` and its latest unrevoked decision is a
-`hold`. A later reject or apply ends the hold; revoking that later decision
-brings the hold back.
-
-- Findings are read in pages of 100 per track.
-- One pilot transcript is used per track: scope `full` over `findings`, then
-  the newest.
-- Without `--revision`, the model must have only one revision in scope.
-- Dry-run unless `--yes`: it prints counts, reasons and a sample. `--yes`
-  upserts on `(finding_id, pilot_transcript_id)`.
-- The run is recorded in `step_runs` as `asr_vote` (§1.10).
-
-The vote rule is `asr_vote@v2` (`internal/asrpilot`), recorded in
-`detail.rule`:
-
-1. **Locate.** First check that `chunk_text_sha256` still matches the chunk's
-   pristine text `COALESCE(source_text, text)`. `anchor_offset` is the judge's
-   *self-reported* rune index and is often wrong (§2.17). It is used when
-   `original_text` is really there (`detail.anchor = offset`). Otherwise
-   `original_text` must occur exactly once in the chunk (`unique`; overlapping
-   matches count). More than one match with a missed offset is `unmappable`
-   (`anchor_ambiguous`): the judge's occurrence index is self-reported too and
-   is not trusted to pick one.
-2. **Span → words.** The chunk is whole segments joined by one space, the
-   same mapping decide uses (§2.19). Starting from the first segment that
-   begins at the chunk's `start_sec`, the joined segment texts must reproduce
-   the chunk exactly. The span's rune range then picks segment fields.
-   - Each field is timed by the word at the same position.
-   - When a segment's words do not pair one to one with its fields, the time
-     is interpolated by rune position (`detail.prod_times`).
-   - `[t0, t1]` runs from the first word's start to the last word's end and is
-     stored as `span_start_sec`/`span_end_sec`. The finding's own
-     `start_sec`/`end_sec` cover the whole chunk.
-   - A span inside a word is widened to the whole words. Those words are
-     compared as production wrote them and with the correction substituted in
-     (`detail.span_replaced`).
-3. **Pilot window.**
-   - For a pilot with word times: the pilot words overlapping
-     `[t0 − 3 s, t1 + 3 s]`.
-   - Otherwise (both current models): the pilot windows overlapping
-     `[t0 − 0.5 s, t1 + 0.5 s]`.
-
-   Those tokens are aligned with the production tokens of the same time range
-   by a **Myers O((N+M)·D) diff**. It is cheap even for 540 s windows of ~1500
-   words, with at most 5000 tokens a side (`window_too_large`) and 1500
-   differing tokens (`align_too_different`). The pilot tokens between the
-   nearest exactly agreeing words left and right of the span are what it
-   heard. A side with no agreeing word is bounded by the span's own columns,
-   widened past adjacent pilot-only columns ("bell rose" heard for
-   "belrose"). The method is
-   `segment_align` or `time_align`. A pilot with word times and no agreeing
-   neighbour falls back to its words with a midpoint in `[t0, t1]`
-   (`time_only`).
-4. **Compare**, on normalised text (as for the WER below): equal to the
-   replacement gives `heard_replacement`; equal to the original gives
-   `heard_original`.
-   - Text that is equal once spaces are ignored counts too.
-   - Otherwise the normalised similarity (1 − Levenshtein / max length) must
-     reach 0.8 and lead the other reading by 0.1; if not, the vote is
-     `neither`.
-   - When the original, the replacement and the heard text share leading or
-     trailing words, the same test is run again on the **differing core**
-     without them (`detail.core`, with its own similarities). Shared words
-     score for both readings, so left in they let a heard third word one
-     letter from one reading win ("person would voluntarily" heard for
-     "person voluntarily" → "person could voluntarily"). A `heard_*` vote
-     must pass both tests and vote the same way in each; otherwise it is
-     `neither`. The core test therefore only removes votes: scored alone,
-     its shorter texts would add some.
-   - A core empty on one side is a pure insertion or deletion. There is no
-     competing reading for a margin to beat, so anything short of an exact
-     match is `neither` (`heard_other`).
-   - `asr_vote@v1` ran only the whole-span test.
-   - A case/punctuation-only correction is compared case-sensitively when the
-     pilot writes case (≥ 1% of its words carry an uppercase letter). If it
-     does not, the vote is `unmappable` (`case_only_uncased_pilot`).
-5. **Cap.** A `heard_*` vote needs an exactly agreeing word on at least one
-   side of the span and word-timestamped production words. Without them it is
-   recorded as `neither`: `capped_no_anchor` (every `time_only` vote) or
-   `capped_interpolated_times`, with `detail.uncapped_vote`.
-6. **Style-only corrections** are counted apart. These are corrections that
-   change only case or punctuation, or a spelling variant: a listed pair such
-   as grey/gray, a British/American suffix (colour/color, realise/realize,
-   centre/center, travelled/traveled, defence/defense). There is no generic
-   short-word edit rule: pain/pan, mail/male and ned/ted are real
-   substitutions and are voted on normally. Their vote is `style_only`, what was heard goes in
-   `detail.style_vote`, and `detail.style_only`/`vote_method`
-   (`style_case_sensitive`, `style_variant`) are set. A `style_only` vote is
-   **never** counted as agreement on the word.
-7. **`unmappable`** whenever the span cannot be placed in time. The reason is
-   in `detail.reason`:
-   - chunk: `chunk_missing`, `chunk_changed`
-   - anchor: `anchor_not_found`, `anchor_ambiguous`
-   - segments: `chunk_not_in_segments`, `segments_do_not_reproduce_chunk`,
-     `span_has_no_words`, `no_timing`
-   - pilot: `pilot_no_coverage` (the pilot did not transcribe that window),
-     `window_too_large`, `align_too_different` (the window's texts differ in
-     more than 1500 tokens, too little in common to place the span)
-
-`detail` also carries the window (`window_start`/`window_end`), the
-production span text, which sides were anchored, up to 40 aligned
-`[production, pilot]` columns, the two whole-span similarities and, when shared
-end words were dropped, the compared cores and their similarities
-(`core.original`, `core.replacement`, `core.heard`, `core.sim_*`).
-
-**`earmark asr-pilot report [--asin A,… | --book-dir D] [--format text|json]`**
-is read-only. It only counts tracks where both the production transcript and
-the pilot transcript have segments; others are listed as skipped. Per model
-(`model_id@revision`) and scope it prints:
-
-- tracks and audio hours;
-- **RTFx** = Σ audio_sec / Σ wall_sec;
-- **peak VRAM** = max `peak_vram_mib` / max `peak_reserved_mib`;
-- **WER vs parakeet-tdt-1.1b**: the word-level edit distance of the pilot text
-  against the production transcript, Σ errors / Σ production words. Production
-  is a reference, not ground truth.
-  - **Normalisation** (both sides): lowercase; dashes and slashes split words;
-    numerals spelt out. Integers become cardinals, years 1100–1999 and
-    2010–2099 are read in pairs, `3.5` becomes "three point five", `1,000`
-    becomes "one thousand" and `21st` becomes "twenty first". The titles
-    mr/mister, mrs/missus, dr/doctor and st/saint are folded to one form, and
-    the remaining punctuation is dropped.
-  - Still counted as errors, and stated in the output: currency/percent signs,
-    roman numerals, "and" inside spoken numbers, other abbreviations.
-  - **Full tracks** are compared in windows of about 250 reference words, cut
-    at the first segment boundary past that, in the middle of the pause. Each
-    token goes to the window that holds its time midpoint, so a 100k-word track
-    is not O(n²).
-  - For scope `findings`, only **the covered windows** (the union of the
-    pilot's segment start/end) are compared, each window on its own. This is
-    labelled `covered windows only` / `"wer_scope": "covered_windows_only"`.
-- **casing rate** (share of words with an uppercase letter) and **punctuation
-  rate** (share with a punctuation mark), plus the same rates for production.
-
-Every pair of pilot models on the same track **in the same scope** is compared
-the same way, over the windows both cover. Full is compared with full and
-findings with findings, so a model with both scopes is not counted twice.
-
-From `finding_asr_votes`, counting only findings **still held** (the latest
-vote per finding and model):
-
-- held findings voted per model;
-- **resolved** (`heard_replacement` + `heard_original`), both **without**
-  style-only corrections and **with** them (adding the `style_only` votes
-  whose `style_vote` heard a reading);
-- the two-model agreement: equal votes among findings both mapped, and among
-  findings both resolved. `style_only` and `unmappable` are left out.
-
-**Never run a binary built from an unmerged branch against the production
-database**: like every command, both subcommands connect through `db.New`,
-which applies pending migrations on connect — even for a dry run or the
-read-only report.
+  the findings and deletes the production transcript; `ON DELETE CASCADE`
+  then deletes that track's `pilot_texts` rows **and, through them, their
+  votes**. They are not archived and can no longer be recomputed.
+  **`earmark requeue` prints a warning with the number of pilot texts and
+  votes it will delete** (`db.PilotRowsForJobs`), in the preview and before
+  `--yes` applies, so they can be backed up first. The dashboard's requeue
+  buttons do not warn. A finding's votes are deleted with the finding.
+- **Rolling back migration 23** recreates `pilot_transcripts` empty (17's
+  schema) and refuses while `pilot_texts` or `finding_asr_votes` has rows,
+  unless the session sets `earmark.allow_data_loss = 'on'`; it then deletes
+  the votes too (17's foreign key cannot hold without their pilot rows).
+  Restore the table with `pg_restore --data-only -t pilot_transcripts` from
+  the dump above.
 
 ### 1.12 Runner self-report — `runner_reports` (migration 22)
 
@@ -3572,7 +3431,8 @@ id, a UUID, a hash, a number, a timestamp, a boolean, a closed-vocabulary token
 large by what a model, a host or an upstream says.
 
 `step` is one of `decide`, `decide_revert`, `scan`, `eval_sample`, `eval_book`,
-`eval_backfill`, `eval_rejudge`, `asr_vote` (`internal/runs`).
+`eval_backfill`, `eval_rejudge` (`internal/runs`); older rows may carry the
+retired `asr_vote` and `asr_pilot` (§1.11).
 
 Embeddings (`transcript_chunks.embedding`), transcript text and segments, and
 every other table are not reachable through this endpoint.
@@ -5529,7 +5389,7 @@ judge's bounded drop `reason` and the three-value quality scope (`library` · `a
 | `earmark_stale_items` | gauge | `step` | Rows of the `stale_work` view per step that has a current recipe (0 included). Ingest pod; refreshed every 5 min (one aggregate per step, ~15 ms at 39k chunks + 34k findings). |
 | `earmark_decisions` | gauge | `outcome` (`apply` · `hold` · `reject` · `duplicate`), `issue_type`, `evidence` (`asin_verbatim` · `exact_repeat` · `none`), `recipe` (full decide recipe id) | Findings counted by their **latest unrevoked** decide-recipe `decision` event (§2.17 "Version history", §2.19); findings a requeue superseded excluded. Ingest pod; one aggregate over `finding_events`, refreshed every 5 min. No series until a decision is written. |
 | `earmark_quality_index` | gauge | `scope` (`library` · `asin_matched` · `unmatched`), `recipe` | Mean chunk-scan quality per scan recipe, normalized to 0..1, boilerplate (`p_boilerplate > 0.5`) excluded, over chunks whose current text was scanned (§1.9 "Chunk scan"). Ingest pod; refreshed every 5 min. No series until a scan has written rows. |
-| `earmark_step_run_active` | gauge | `step` (`decide` · `decide_revert` · `scan` · `eval_sample` · `eval_book` · `eval_backfill` · `eval_rejudge` · `asr_vote`), `mode` (`dry_run` · `write`) | Step runs (§1.10) open with a live heartbeat (≤ 2 min old); a stale run is not counted. Ingest pod; read from `step_runs` every 15 s. No series while nothing runs. |
+| `earmark_step_run_active` | gauge | `step` (`decide` · `decide_revert` · `scan` · `eval_sample` · `eval_book` · `eval_backfill` · `eval_rejudge`), `mode` (`dry_run` · `write`) | Step runs (§1.10) open with a live heartbeat (≤ 2 min old); a stale run is not counted. Ingest pod; read from `step_runs` every 15 s. No series while nothing runs. |
 | `earmark_step_run_progress_ratio` | gauge | `step` | `done / total` (0..1) of the step's newest live run that knows its total. No series without one. Ingest pod, every 15 s. |
 | `earmark_step_run_items_total` | counter | `step`, `outcome` (the run counters of §1.10: `apply`, `hold`, `reject`, `reanchor`, `cached`, `errors`, `scanned`, `written`, `evaluated`, `latched`, …) | Every counter summed over every recorded run in `step_runs` (an observable counter read from the table, so it survives pod restarts). Ingest pod, every 15 s. **No run id is ever a label.** The `outcome` values are not one unit: for `step="decide"`, `outcome="duplicate"` counts findings of the run's own work list classified duplicate (part of `done`) and `outcome="duplicates"` the rows `--yes` wrote as duplicates, group members outside the page included (not part of `done`) — summing them double-counts, as does adding `cached`, `errors` or `conflict_asks` to the decision outcomes (§1.10). |
 | `earmark_judge_dropped_findings_total` | counter | `reason` (`empty_span` · `empty_correction` · `cosmetic_only` · `unsupported_issue_type` · `anchor_missing` · `not_word_bounded` · `not_substitution` · `window_too_long` · `bad_insertion` · `not_a_removal` · `below_min_confidence` · `over_cap`) | Findings the judge returned that were dropped before recording (§2.15 "Noise filters"). A rise in one reason after a prompt or model change is the regression signal. |
@@ -6340,7 +6200,7 @@ audio_vote:                      # optional — `earmark decide --audio-vote` (�
 | Key | Meaning |
 |---|---|
 | `steps.<step>` | one of `asr`, `propose`, `decide`, `propagate`, `scan`, `format`, `embed` |
-| `audio_vote` | optional, top level: the audio-vote rung's `rule` (a non-empty token) and `models`, each a `model_id` (`pilot_transcripts.model_id`, no whitespace or `@`) and a `revision` (`pilot_transcripts.model_revision`, non-empty). At least two models, no `model_id` twice (two revisions of one model are one opinion). Decoded strictly (an unknown field is a startup error) and validated at startup; it is part of the rung's recipe, so any change is a new recipe. `earmark decide --audio-rule R --audio-model <id>@<rev> …` replaces it for one run (both flags or neither). Absent → `--audio-vote` refuses to run without those flags |
+| `audio_vote` | optional, top level: the audio-vote rung's `rule` (a non-empty token) and `models`, each a `model_id` (`finding_asr_votes.model_id`, no whitespace or `@`) and a `revision` (`finding_asr_votes.model_revision`, non-empty). At least two models, no `model_id` twice (two revisions of one model are one opinion). Decoded strictly (an unknown field is a startup error) and validated at startup; it is part of the rung's recipe, so any change is a new recipe. `earmark decide --audio-rule R --audio-model <id>@<rev> …` replaces it for one run (both flags or neither). Absent → `--audio-vote` refuses to run without those flags |
 | `alias` | optional; must equal the configured endpoint's `model` for the step's role (`propose`→`eval`, `embed`→`embeddings`, `decide`→`decide`, `scan`→`scan`) |
 | `expected_model` | the model the endpoint should report serving; the current recipe's `model_resolved`. Unset → the requested model |
 | `revision` | HF commit / `.nemo` sha256 / Ollama digest / provider snapshot |
@@ -7027,7 +6887,7 @@ extraction, no word-type classification, no ebook, no web search.
      findings that disagree: no strong spelling, and the pilots are not
      consulted);
   2. else `pilots` — the spelling that at least two pilot models'
-     transcripts of the book (`pilot_transcripts`, scope `full`, the newest
+     transcripts of the book (`pilot_texts`, scope `full`, the newest
      row per track and model) each contain at least `spelling_min_pilot` = 3
      times, while **no other spelling of the group occurs in any pilot**.
   Production counts (`COALESCE(source_text, text)` of the book's chunks) are
@@ -7146,13 +7006,13 @@ model. `earmark decide --audio-vote [--yes] [--limit N] [--max-accepts N]
   one **counted** vote. `--book`, `--issue-type` and `--shard` narrow it as
   for `--yes`.
 - **Counted vote** (`db.CurrentASRVotes`): `detail->>'rule'` = the configured
-  rule, by a configured `(model_id, model_revision)` (via
-  `pilot_transcripts`), and `chunk_text_sha256` = the finding's. Among those,
+  rule, by a configured `(model_id, model_revision)` (the vote row's own
+  columns, §1.11), and `chunk_text_sha256` = the finding's. Among those,
   the current vote per model and revision is the most recently written
   (`updated_at`, then `id`). A vote under another rule, by another revision,
   or against another chunk revision does not exist for the rung. The latest
   vote is picked **among the counted votes only**, so the rung's tallies can
-  differ from `earmark asr-pilot report` (§1.11), which takes each model's
+  differ from those of the retired `earmark asr-pilot report`, which took each model's
   latest vote unfiltered (a newer vote under an older rule, or on a stale
   chunk revision, wins there and is ignored here).
 - **Evaluation** (`AudioVoteRung.Evaluate`, pure; first match wins):
@@ -7336,8 +7196,8 @@ any `--yes`:
    -f recipe_id=<id> -f kind=decision --json`. The run's report also counts
    them per reason.
 
-**Runbook: the audio-vote rung**, once the pilot votes are in
-(`earmark asr-pilot vote --yes`, §1.11):
+**Runbook: the audio-vote rung**, over the recorded pilot votes (§1.11; no
+new votes are cast):
 
 1. **Dry run.** `earmark decide --audio-vote` (optionally `--book X`) — check
    the outcome and reason mix, the vote patterns and the listed sample. Nothing
