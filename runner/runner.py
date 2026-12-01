@@ -761,10 +761,11 @@ API_COMPLETE_TIMEOUT_SECONDS: float = 300.0
 API_INFO_TIMEOUT_SECONDS: float = 10.0
 _API_USER_AGENT = f"earmark-asr-runner/{RUNNER_VERSION}"
 # The only statuses that say the REQUEST itself is bad (retrying the same
-# bytes cannot help): permanent. 3xx (a misconfigured URL; never followed) is
-# permanent too. Every other non-2xx — 401/403 (a rotated or mismatched token),
-# 404/405 (a server older than this route, or mid-rollout), 409 where not
-# expected, 5xx, 408/429 — is TRANSIENT_DB: retried within RETRY_DB_ATTEMPTS,
+# bytes cannot help): permanent. Every other non-2xx — 3xx (a redirect is never
+# followed: a misconfigured URL, or an ingress briefly redirecting during a
+# change), 401/403 (a rotated or mismatched token), 404/405 (a server older
+# than this route, or mid-rollout), 409 where not expected, 5xx, 408/429 — is
+# TRANSIENT_DB: retried within RETRY_DB_ATTEMPTS,
 # then released transiently with the checkpoint kept (MAX_ATTEMPTS caps it),
 # exactly as a rotated DB password (OperationalError, no SQLSTATE) is in
 # direct-Postgres mode. A finished multi-hour job is never thrown away over
@@ -783,12 +784,11 @@ _api_hint_logged: dict[int, float] = {}
 
 class _ApiError(Exception):
     """An /api/v1/asr/* call failed. `transient` (a transport failure — refused,
-    reset, timed out — or any status but 400/413/422 and 3xx, see
-    _API_PERMANENT_STATUSES) classifies as TRANSIENT_DB in _classify_failure, so
-    today's DB retry/backoff applies; 400/413/422 (a bad request) and an
-    unexpected redirect (a misconfigured URL) are permanent. Decided by status
-    code only, never by the body: Traefik replaces 502–504 bodies with an HTML
-    error page."""
+    reset, timed out — or any status but 400/413/422, see
+    _API_PERMANENT_STATUSES; a 3xx included) classifies as TRANSIENT_DB in
+    _classify_failure, so today's DB retry/backoff applies; only 400/413/422
+    (a bad request) are permanent. Decided by status code only, never by the
+    body: Traefik replaces 502–504 bodies with an HTML error page."""
 
     def __init__(self, message: str, status: int | None, transient: bool) -> None:
         super().__init__(message)
@@ -799,7 +799,9 @@ class _ApiError(Exception):
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     """Never follow a redirect: urllib would replay the Authorization header to
     wherever it points (another host included) and turn a POST into a GET. A
-    3xx surfaces as an HTTPError — a permanent _ApiError naming the status."""
+    3xx surfaces as an HTTPError — a transient _ApiError naming the status
+    (retried, then released with the checkpoint kept, like any status but
+    400/413/422)."""
 
     def redirect_request(self, *args: Any, **kwargs: Any) -> None:
         return None
@@ -933,7 +935,7 @@ class _ApiConn:
             ) from None
 
     def _status_error(self, what: str, status: int, raw: bytes) -> _ApiError:
-        transient = not (300 <= status < 400 or status in _API_PERMANENT_STATUSES)
+        transient = status not in _API_PERMANENT_STATUSES
         detail = _api_error_text(raw)
         msg = f"{what}: HTTP {status}" + (f": {detail}" if detail else "")
         if status in (401, 403, 503):
@@ -2450,7 +2452,7 @@ def _api_mark_done(
     transcript + status + metrics in one transaction (file_path/checksum come
     from its job row). 200 is success — alreadyDone included (an earlier commit
     of this very write landed); 409 → _ClaimLost. Transport errors and every
-    status but 400/413/422/3xx (401/403/404 included) raise a transient
+    status but 400/413/422 (3xx/401/403/404 included) raise a transient
     _ApiError (TRANSIENT_DB), so _mark_done_with_retry retries them and, once
     spent, main() releases transiently and keeps the checkpoint; segments are serialized with allow_nan=False, so a NaN is a
     ValueError (permanent), as Postgres' jsonb rejection is in DB mode.
@@ -2743,7 +2745,7 @@ def _classify_failure(exc: BaseException) -> str | None:
       db       psycopg2 OperationalError / InterfaceError that is a connection
                loss (InterfaceError, no SQLSTATE, SQLSTATE 08xxx / 57P01-03);
                in HTTP API mode a transient _ApiError (transport failure, or any
-               HTTP status but 400/413/422 and 3xx — those are permanent)
+               HTTP status but 400/413/422 — those are permanent)
       oom      torch.cuda.OutOfMemoryError, or "CUDA out of memory" in the text
       timeout  an ffmpeg/ffprobe call outlived its timeout (TimeoutExpired)
       io       a network OSError (WinError 53/59/64/67/1231, ETIMEDOUT,
@@ -2756,9 +2758,9 @@ def _classify_failure(exc: BaseException) -> str | None:
     for e in chain:
         if isinstance(e, _ApiError):
             # HTTP API mode: a transport failure or any status but 400/413/422
-            # and 3xx → the control plane is unreachable or misconfigured
-            # (retry + backoff like a DB drop, checkpoint kept); those four
-            # mean the request itself is bad → permanent. Checked
+            # (a 3xx included) → the control plane is unreachable or
+            # misconfigured (retry + backoff like a DB drop, checkpoint kept);
+            # those three mean the request itself is bad → permanent. Checked
             # first so the wrapped URLError (an OSError) never reaches the
             # books-share probe below.
             return TRANSIENT_DB if e.transient else None

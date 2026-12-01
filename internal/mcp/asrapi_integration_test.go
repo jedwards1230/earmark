@@ -96,3 +96,30 @@ func TestIntegrationASRCompleteDoneByAnother(t *testing.T) {
 	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 	assert.True(t, decodeBody[asrCompleteResponse](t, w).AlreadyDone)
 }
+
+// TestIntegrationASRErrorTextNUL: an error text with a NUL byte (a \u0000
+// escape in the JSON) is stored with the NUL dropped, so fail and
+// release-transient land (200) instead of a 422 that would leave the job
+// claimed until the stale sweep.
+func TestIntegrationASRErrorTextNUL(t *testing.T) {
+	d, conn := modelsIntegrationDB(t)
+	_, h := asrServer(d)
+	r1 := "r1"
+	const body = `{"runner":"r1","error":"ffmpeg: bad\u0000frame"}`
+
+	failed := seedASRJob(t, conn, "it-fail-nul", "claimed", &r1)
+	w := asrDo(t, h, http.MethodPost, "/api/v1/asr/jobs/"+failed+"/fail", testRunnerToken, body)
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	assert.True(t, decodeBody[asrFailResponse](t, w).Failed)
+	assert.Equal(t, 1, countASR(t, conn,
+		`SELECT count(*) FROM transcription_jobs WHERE id = $1 AND status = 'failed' AND error = 'ffmpeg: badframe'`, failed))
+
+	released := seedASRJob(t, conn, "it-transient-nul", "claimed", &r1)
+	w = asrDo(t, h, http.MethodPost, "/api/v1/asr/jobs/"+released+"/release-transient", testRunnerToken, body)
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	st := decodeBody[asrReleaseTransientResponse](t, w).Status
+	require.NotNil(t, st)
+	assert.Equal(t, "pending", *st)
+	assert.Equal(t, 1, countASR(t, conn,
+		`SELECT count(*) FROM transcription_jobs WHERE id = $1 AND error = 'ffmpeg: badframe'`, released))
+}

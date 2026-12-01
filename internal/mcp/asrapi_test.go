@@ -1,11 +1,13 @@
 package mcp
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -40,6 +42,8 @@ type fakeASRStore struct {
 	schemaVer  int64
 	err        error // returned by every method when set
 	completeIn db.TranscriptResult
+	// claimHook, when set, runs inside ClaimJob with the handler's context.
+	claimHook func(ctx context.Context)
 
 	calls []string
 	args  []any
@@ -72,8 +76,11 @@ func (f *fakeASRStore) SetRunnerUpdateState(_ context.Context, s string, e *stri
 	return f.err
 }
 
-func (f *fakeASRStore) ClaimJob(_ context.Context, runner string) (db.ClaimResult, error) {
+func (f *fakeASRStore) ClaimJob(ctx context.Context, runner string) (db.ClaimResult, error) {
 	f.rec("ClaimJob", runner)
+	if f.claimHook != nil {
+		f.claimHook(ctx)
+	}
 	return f.claim, f.err
 }
 
@@ -354,6 +361,144 @@ func TestASRBodyLimits(t *testing.T) {
 	}
 	if len(f.calls) != 0 {
 		t.Errorf("an oversized complete reached the store: %v", f.calls)
+	}
+}
+
+// TestASRBodySingleValue: a body is ONE JSON value followed only by
+// whitespace, and the whole body — trailing bytes included — is under the cap.
+// A second document or trailing garbage is a 400; a valid body padded past the
+// cap is a 413, not executed.
+func TestASRBodySingleValue(t *testing.T) {
+	complete := "/api/v1/asr/jobs/" + testJobID + "/complete"
+	fail := "/api/v1/asr/jobs/" + testJobID + "/fail"
+	const okComplete = `{"runner":"r","language":"en","modelName":"m","durationSeconds":1,"segments":[]}`
+	pad := func(body string, n int64) io.Reader {
+		return io.MultiReader(strings.NewReader(body), &repeatReader{c: ' ', n: n})
+	}
+	for _, tc := range []struct {
+		name, method, path string
+		body               io.Reader
+		want               int
+	}{
+		{"claim trailing whitespace", "POST", "/api/v1/asr/claim", strings.NewReader("{\"runner\":\"r\"}\n\t "), 200},
+		{"claim second document", "POST", "/api/v1/asr/claim", strings.NewReader(`{"runner":"r"}{"runner":"r2"}`), 400},
+		{"claim second document after newline", "POST", "/api/v1/asr/claim", strings.NewReader("{\"runner\":\"r\"}\n{}"), 400},
+		{"claim trailing garbage", "POST", "/api/v1/asr/claim", strings.NewReader(`{"runner":"r"} x`), 400},
+		{"claim trailing scalar", "POST", "/api/v1/asr/claim", strings.NewReader(`{"runner":"r"} 1`), 400},
+		{"claim padded past the cap", "POST", "/api/v1/asr/claim", pad(`{"runner":"r"}`, asrBodyLimit), 413},
+		{"fail padded past the cap", "POST", fail, pad(`{"runner":"r","error":"e"}`, asrBodyLimit), 413},
+		{"fail second document", "POST", fail, strings.NewReader(`{"runner":"r","error":"e"}{}`), 400},
+		{"arbiter second document", "POST", "/api/v1/asr/arbiter/resume", strings.NewReader(`{}{}`), 400},
+		{"heartbeat trailing array", "POST", "/api/v1/asr/heartbeat", strings.NewReader(`{} []`), 400},
+		{"complete trailing bracket", "POST", complete, strings.NewReader(okComplete + `]`), 400},
+		{"complete trailing whitespace", "POST", complete, pad(okComplete, 1<<20), 200},
+		{"complete padded past the cap", "POST", complete, pad(okComplete, asrCompleteBodyLimit), 413},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFakeASR()
+			f.claim = db.ClaimResult{Reason: db.ClaimEmpty}
+			_, h := asrServer(f)
+			req := httptest.NewRequest(tc.method, tc.path, tc.body)
+			req.Header.Set("Authorization", "Bearer "+testRunnerToken)
+			w := httptest.NewRecorder()
+			h.ServeHTTP(w, req)
+			if w.Code != tc.want {
+				t.Fatalf("%d %s, want %d", w.Code, w.Body, tc.want)
+			}
+			if tc.want != 200 && len(f.calls) != 0 {
+				t.Errorf("a rejected body reached the store: %v", f.calls)
+			}
+		})
+	}
+}
+
+// withASRReadTimeouts shortens both body read deadlines for one test.
+func withASRReadTimeouts(t *testing.T, d time.Duration) {
+	t.Helper()
+	small, complete := asrSmallBody, asrCompleteBody
+	asrSmallBody.readTimeout, asrCompleteBody.readTimeout = d, d
+	t.Cleanup(func() { asrSmallBody, asrCompleteBody = small, complete })
+}
+
+// TestASRBodyReadDeadline: over a real connection, a client that stops sending
+// its body mid-way is answered 408 (transient: the runner retries) once the
+// route's read deadline passes, instead of holding the request open; the
+// store is never reached.
+func TestASRBodyReadDeadline(t *testing.T) {
+	withASRReadTimeouts(t, 200*time.Millisecond)
+	for name, path := range map[string]string{
+		"claim":    "/api/v1/asr/claim",
+		"complete": "/api/v1/asr/jobs/" + testJobID + "/complete",
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newFakeASR()
+			_, h := asrServer(f)
+			srv := httptest.NewServer(h)
+			defer srv.Close()
+
+			conn, err := net.Dial("tcp", srv.Listener.Addr().String())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = conn.Close() }()
+			// Content-Length promises 1000 bytes; only the first few arrive.
+			if _, err := fmt.Fprintf(conn, "POST %s HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer %s\r\n"+
+				"Content-Type: application/json\r\nContent-Length: 1000\r\n\r\n{\"runner\":", path, testRunnerToken); err != nil {
+				t.Fatal(err)
+			}
+			start := time.Now()
+			_ = conn.SetReadDeadline(time.Now().Add(10 * time.Second))
+			resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+			if err != nil {
+				t.Fatalf("no response to a stalled body (after %v): %v", time.Since(start), err)
+			}
+			defer func() { _ = resp.Body.Close() }()
+			if resp.StatusCode != http.StatusRequestTimeout {
+				t.Fatalf("status %d, want 408", resp.StatusCode)
+			}
+			if len(f.calls) != 0 {
+				t.Errorf("a stalled body reached the store: %v", f.calls)
+			}
+		})
+	}
+}
+
+// TestASRReadDeadlineClearedAfterBody: the body's read deadline bounds the
+// body only. Database work that outlasts it keeps a live request context and
+// answers normally — a deadline still armed on the connection would fail
+// net/http's background read of the idle connection and cancel the request
+// context mid-transaction.
+func TestASRReadDeadlineClearedAfterBody(t *testing.T) {
+	withASRReadTimeouts(t, 150*time.Millisecond)
+	f := newFakeASR()
+	f.claim = db.ClaimResult{Reason: db.ClaimEmpty}
+	ctxErr := make(chan error, 1)
+	f.claimHook = func(ctx context.Context) {
+		select {
+		case <-ctx.Done():
+		case <-time.After(600 * time.Millisecond): // 4× the read deadline
+		}
+		ctxErr <- ctx.Err()
+	}
+	_, h := asrServer(f)
+	srv := httptest.NewServer(h)
+	defer srv.Close()
+
+	req, err := http.NewRequest(http.MethodPost, srv.URL+"/api/v1/asr/claim", strings.NewReader(`{"runner":"r"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+testRunnerToken)
+	resp, err := srv.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status %d, want 200", resp.StatusCode)
+	}
+	if err := <-ctxErr; err != nil {
+		t.Fatalf("the request context was cancelled during the store call: %v", err)
 	}
 }
 

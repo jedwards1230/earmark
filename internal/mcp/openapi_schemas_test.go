@@ -327,3 +327,99 @@ func TestSchemaTypesCoverSpec(t *testing.T) {
 			got, specPath, documented)
 	}
 }
+
+// TestASRRequestNullability: the runner API's request schemas document JSON
+// null where the handlers accept it — the runner sends `speakerCount: null`,
+// `embeddedAsin: null`, `metrics: null` and null metrics keys for values it
+// does not have, and a schema-validating client must not reject them — and
+// exclude it on the required presence detectors, where null is a 400 like an
+// absent field. Checked against the committed document, which
+// TestOpenAPISchemasMatch holds equal to the Go types.
+func TestASRRequestNullability(t *testing.T) {
+	raw, err := os.ReadFile(specPath)
+	if err != nil {
+		t.Fatalf("read %s: %v", specPath, err)
+	}
+	var spec map[string]any
+	if err := yaml.Unmarshal(raw, &spec); err != nil {
+		t.Fatalf("parse %s: %v", specPath, err)
+	}
+	schemas := committedSchemas(t, spec)
+	props := func(schema string) map[string]any {
+		t.Helper()
+		s, _ := schemas[schema].(map[string]any)
+		p, ok := s["properties"].(map[string]any)
+		if !ok {
+			t.Fatalf("schema %s has no properties", schema)
+		}
+		return p
+	}
+	check := func(schema, field string, wantNull bool) {
+		t.Helper()
+		p, ok := props(schema)[field].(map[string]any)
+		if !ok {
+			t.Fatalf("%s.%s is not documented", schema, field)
+		}
+		if got := schemaAcceptsNull(p); got != wantNull {
+			t.Errorf("%s.%s accepts null = %v, want %v (%v)", schema, field, got, wantNull, p)
+		}
+	}
+
+	for schema, fields := range map[string][]string{
+		"ASRCompleteRequest": {"speakerCount", "embeddedAsin", "asrModelSha256", "asrRunnerVersion",
+			"asrParams", "metrics"},
+		"ASRUpdateStateRequest":   {"error"},
+		"ASRArbiterResumeRequest": {"actor"},
+	} {
+		for _, f := range fields {
+			check(schema, f, true)
+		}
+	}
+	metrics := props("ASRRunMetrics")
+	if len(metrics) < 21 {
+		t.Fatalf("ASRRunMetrics documents %d keys, want the 21 runner-owned columns", len(metrics))
+	}
+	for f := range metrics { // every metrics key is optional and nullable
+		check("ASRRunMetrics", f, true)
+	}
+
+	for schema, fields := range map[string][]string{
+		"ASRCompleteRequest":    {"runner", "language", "modelName", "durationSeconds", "segments"},
+		"ASRGPUParkedRequest":   {"parked"},
+		"ASRUpdateStateRequest": {"state"},
+	} {
+		for _, f := range fields {
+			check(schema, f, false)
+		}
+	}
+}
+
+// schemaAcceptsNull reports whether a property schema admits JSON null: the
+// empty schema (any value), a type list naming "null", or a oneOf with a null
+// branch.
+func schemaAcceptsNull(s map[string]any) bool {
+	typ, hasType := s["type"]
+	_, hasRef := s["$ref"]
+	oneOf, hasOneOf := s["oneOf"].([]any)
+	switch {
+	case hasOneOf:
+		for _, branch := range oneOf {
+			if b, ok := branch.(map[string]any); ok && schemaAcceptsNull(b) {
+				return true
+			}
+		}
+		return false
+	case hasType:
+		if list, ok := typ.([]any); ok {
+			for _, v := range list {
+				if v == "null" {
+					return true
+				}
+			}
+			return false
+		}
+		return typ == "null"
+	default:
+		return !hasRef
+	}
+}

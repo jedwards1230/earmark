@@ -52,8 +52,13 @@ const (
 	roleResponse payloadRole = iota
 	roleRequest
 	// roleOpenRequest is a request body decoded with unknown fields IGNORED
-	// (the ASR runner API, asrapi.go) rather than rejected: the same pointer
-	// semantics as roleRequest, but no additionalProperties: false.
+	// (the ASR runner API, asrapi.go) rather than rejected, so no
+	// additionalProperties: false. Its pointers are NULLABLE: the runner sends
+	// JSON null for an optional value it does not have (speakerCount,
+	// embeddedAsin, metrics, every metrics key…) and the handlers read null as
+	// absent. A pointer that is a required presence detector — null and absent
+	// are both a 400 — is tagged `openapi:"nonnull"` and documented without
+	// null, as in roleRequest.
 	roleOpenRequest
 )
 
@@ -167,6 +172,9 @@ func structSchema(t reflect.Type, refs map[reflect.Type]string, role payloadRole
 		if err != nil {
 			return nil, fmt.Errorf("field %s: %w", f.Name, err)
 		}
+		if role == roleOpenRequest && f.Type.Kind() == reflect.Pointer && !isNonNull(f) {
+			schema = nullable(schema)
+		}
 		props[name] = schema
 		// Required-ness is derived for responses only. What the *server* always
 		// sends is a property of the struct (no omitempty ⇒ always marshalled).
@@ -187,6 +195,10 @@ func structSchema(t reflect.Type, refs map[reflect.Type]string, role payloadRole
 	s["properties"] = props
 	return s, nil
 }
+
+// isNonNull reports a roleOpenRequest pointer field that is a required presence
+// detector (`openapi:"nonnull"`): JSON null is rejected like an absent field.
+func isNonNull(f reflect.StructField) bool { return f.Tag.Get("openapi") == "nonnull" }
 
 type jsonOpts struct{ omitempty bool }
 
@@ -227,6 +239,8 @@ func typeSchema(t reflect.Type, refs map[reflect.Type]string, role payloadRole, 
 		}
 		if role.isRequest() {
 			// Presence detector, not a nullable value — see payloadRole.
+			// roleOpenRequest's optional pointers are made nullable by
+			// structSchema, which can see the field's tag.
 			return inner, nil
 		}
 		if omitempty {

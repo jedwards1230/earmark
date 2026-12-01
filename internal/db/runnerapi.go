@@ -34,6 +34,15 @@ const RunnerMaxAttempts = 3
 // characters (runner.py MAX_ERROR_LEN).
 const RunnerMaxErrorLen = 2000
 
+// runnerErrorText is how every runner-reported error message is stored (fail,
+// transient release, self-update state): NUL bytes dropped — Postgres text
+// rejects them (SQLSTATE 22021), and an error text quoting binary output must
+// not turn a fail into a 422 that leaves the job claimed — then truncated to
+// RunnerMaxErrorLen characters.
+func runnerErrorText(s string) string {
+	return truncateRunes(strings.ReplaceAll(s, "\x00", ""), RunnerMaxErrorLen)
+}
+
 // Claim outcomes (ClaimResult.Reason).
 const (
 	ClaimClaimed  = "claimed"
@@ -162,13 +171,13 @@ func (db *DB) SetRunnerGPUParked(ctx context.Context, parked bool) error {
 var RunnerReportedUpdateStates = map[string]bool{"updating": true, "success": true, "failed": true}
 
 // SetRunnerUpdateState records a self-update transition (_set_update_state).
-// errMsg is truncated to RunnerMaxErrorLen characters; nil clears it.
+// errMsg is stored as runnerErrorText; nil clears it.
 func (db *DB) SetRunnerUpdateState(ctx context.Context, state string, errMsg *string) error {
 	if !RunnerReportedUpdateStates[state] {
 		return fmt.Errorf("invalid runner update state %q", state)
 	}
 	if errMsg != nil {
-		t := truncateRunes(*errMsg, RunnerMaxErrorLen)
+		t := runnerErrorText(*errMsg)
 		errMsg = &t
 	}
 	if _, err := db.pool.Exec(ctx, `
@@ -424,10 +433,12 @@ func upsertRunnerMetrics(ctx context.Context, ex execer, jobID string, m *Runner
 //     can never undo the transcript (MetricsWritten false);
 //  5. commit.
 //
-// No claim: the transaction is rolled back, nothing is written, and a job that
-// is already 'done' with claimed_by = the caller is success (AlreadyDone; the
-// metrics, being an idempotent upsert, are still written best-effort) while
-// anything else — a job another runner finished included — is ErrClaimLost.
+// No claim: nothing is written, and a job that is already 'done' with
+// claimed_by = the caller is success (AlreadyDone; the metrics, being an
+// idempotent upsert, are still written best-effort) while anything else — a
+// job another runner finished included — is ErrClaimLost. The replay check
+// and its metrics write share this transaction and the job row lock (see
+// completeReplay).
 //
 // Locking the row first (the runner inserted first) changes no outcome: the
 // only triggers on these tables are transcription_jobs' BEFORE UPDATE stamps
@@ -446,8 +457,7 @@ func (db *DB) CompleteJob(ctx context.Context, jobID string, r TranscriptResult)
 		 WHERE id = $1 AND status = 'claimed' AND claimed_by = $2
 		 FOR UPDATE`, jobID, r.Runner).Scan(&filePath, &checksum)
 	if errors.Is(err, pgx.ErrNoRows) {
-		_ = tx.Rollback(ctx)
-		return db.completeUnclaimed(ctx, jobID, r.Runner, r.Metrics)
+		return db.completeReplay(ctx, tx, jobID, r.Runner, r.Metrics)
 	}
 	if err != nil {
 		return CompleteResult{}, fmt.Errorf("complete: lock job: %w", err)
@@ -507,33 +517,41 @@ func (db *DB) upsertMetricsSavepoint(ctx context.Context, tx pgx.Tx, jobID strin
 	return true
 }
 
-// completeUnclaimed answers a complete whose claim check found no row: success
-// for a replay — the job is done AND was done under this runner's claim
-// (claimed_by is kept on done) — and ErrClaimLost otherwise, including a job
-// another runner finished: its metrics are not this runner's to overwrite.
-func (db *DB) completeUnclaimed(ctx context.Context, jobID, runner string, m *RunnerMetrics) (CompleteResult, error) {
-	var (
-		status    string
-		claimedBy *string
-	)
-	err := db.pool.QueryRow(ctx,
-		`SELECT status, claimed_by FROM transcription_jobs WHERE id = $1`, jobID).Scan(&status, &claimedBy)
+// completeReplay answers, inside CompleteJob's transaction tx, a complete whose
+// claim check found no row: success for a replay — the job is done AND was done
+// under this runner's claim (claimed_by is kept on done) — and ErrClaimLost
+// otherwise, including a job another runner finished: its metrics are not this
+// runner's to overwrite.
+//
+// The check locks the job row (FOR UPDATE, guarded on status = 'done' AND
+// claimed_by = runner) and holds it through the metrics upsert, which runs
+// under the same savepoint as the normal path. A concurrent requeue — which
+// resets the job row, then deletes its run_metrics, in one transaction — is
+// therefore ordered entirely before the replay (the guard no longer matches:
+// ErrClaimLost, nothing written) or entirely after it (the requeue deletes the
+// metrics the replay wrote). Separate autocommit statements would let the
+// replay recreate the metrics of a job that is pending again.
+func (db *DB) completeReplay(ctx context.Context, tx pgx.Tx, jobID, runner string, m *RunnerMetrics) (CompleteResult, error) {
+	var one int
+	err := tx.QueryRow(ctx, `
+		SELECT 1 FROM transcription_jobs
+		 WHERE id = $1 AND status = 'done' AND claimed_by = $2
+		 FOR UPDATE`, jobID, runner).Scan(&one)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return CompleteResult{}, ErrClaimLost
 	}
 	if err != nil {
-		return CompleteResult{}, fmt.Errorf("complete: job status: %w", err)
-	}
-	if status != "done" || claimedBy == nil || *claimedBy != runner {
-		return CompleteResult{}, ErrClaimLost
+		return CompleteResult{}, fmt.Errorf("complete: lock done job: %w", err)
 	}
 	res := CompleteResult{AlreadyDone: true}
 	if m != nil {
-		if err := upsertRunnerMetrics(ctx, db.pool, jobID, m); err != nil {
-			db.log.Warn("run_metrics write failed (non-fatal)", "job_id", jobID, "error", err)
-		} else {
-			res.MetricsWritten = true
-		}
+		res.MetricsWritten = db.upsertMetricsSavepoint(ctx, tx, jobID, m)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		// The job was verified done under this runner's claim; only the
+		// best-effort metrics are lost.
+		db.log.Warn("run_metrics replay commit failed (non-fatal)", "job_id", jobID, "error", err)
+		res.MetricsWritten = false
 	}
 	return res, nil
 }
@@ -573,11 +591,11 @@ var releaseTransientSQL = fmt.Sprintf(`
 
 // ReleaseJobTransient releases a job whose transient retries ran out. Returns
 // the job's new status ("pending" | "failed"), or nil when the job is not
-// claimed by runner. errMsg is truncated to RunnerMaxErrorLen characters.
+// claimed by runner. errMsg is stored as runnerErrorText.
 func (db *DB) ReleaseJobTransient(ctx context.Context, jobID, runner, errMsg string) (*string, error) {
 	var status string
 	err := db.pool.QueryRow(ctx, releaseTransientSQL,
-		truncateRunes(errMsg, RunnerMaxErrorLen), jobID, runner).Scan(&status)
+		runnerErrorText(errMsg), jobID, runner).Scan(&status)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}
@@ -588,15 +606,15 @@ func (db *DB) ReleaseJobTransient(ctx context.Context, jobID, runner, errMsg str
 }
 
 // FailJob marks a claimed job permanently failed (_mark_failed, CONTRACT §1.3
-// "Mark failed"). errMsg is truncated to RunnerMaxErrorLen characters. false =
-// not claimed by runner.
+// "Mark failed"). errMsg is stored as runnerErrorText. false = not claimed by
+// runner.
 func (db *DB) FailJob(ctx context.Context, jobID, runner, errMsg string) (bool, error) {
 	tag, err := db.pool.Exec(ctx, `
 		UPDATE transcription_jobs
 		SET    status = 'failed',
 		       error  = $1
 		WHERE  id = $2 AND status = 'claimed' AND claimed_by = $3`,
-		truncateRunes(errMsg, RunnerMaxErrorLen), jobID, runner)
+		runnerErrorText(errMsg), jobID, runner)
 	if err != nil {
 		return false, fmt.Errorf("fail job: %w", err)
 	}

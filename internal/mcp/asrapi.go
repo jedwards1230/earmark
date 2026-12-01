@@ -7,7 +7,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"os"
 	"time"
 	"unicode/utf8"
 
@@ -33,7 +35,10 @@ import (
 //   - JSON bodies, camelCase keys, unknown fields IGNORED (unlike the control
 //     API, which rejects them): within apiVersion 1 a newer runner may send
 //     fields an older server does not know. Error bodies are {"error":"…"}.
-//   - Bodies are capped (64 KiB; 64 MiB for complete) → 413 past the cap.
+//   - A body is exactly one JSON value (or empty): trailing content → 400.
+//     Bodies are capped (64 KiB; 64 MiB for complete) → 413 past the cap,
+//     trailing bytes included, and must arrive within a read deadline (10 s;
+//     2 min for complete) → 408 when the client is slower.
 //   - {id} must be a UUID and "runner" (RUNNER_IDENTITY, 1–200 characters) is
 //     required on every call that touches a job → 400 otherwise.
 //   - A database error is a logged 500; nothing about it is echoed. On the
@@ -62,6 +67,11 @@ const (
 	// complete transaction, which writes a multi-megabyte jsonb.
 	asrDBTimeout       = 30 * time.Second
 	asrCompleteTimeout = 2 * time.Minute
+	// asrBodyReadTimeout bounds reading a runner request body (the server
+	// sets only ReadHeaderTimeout); asrCompleteReadTimeout complete's, which
+	// can be tens of megabytes.
+	asrBodyReadTimeout     = 10 * time.Second
+	asrCompleteReadTimeout = 2 * time.Minute
 	// asrArbiterTimeout bounds the arbiter resume: the arbiter kills its hook
 	// after 10 s, and the transaction's own lock/statement timeouts stay
 	// inside this.
@@ -135,13 +145,17 @@ type asrHeartbeatRequest struct {
 }
 
 // asrGPUParkedRequest is PUT /api/v1/asr/gpu-parked; parked is required.
+//
+// Request pointers are nullable (JSON null = absent) unless tagged
+// `openapi:"nonnull"`: a required field whose null is a 400 (see
+// roleOpenRequest in openapi_schemas.go).
 type asrGPUParkedRequest struct {
-	Parked *bool `json:"parked"`
+	Parked *bool `json:"parked" openapi:"nonnull"`
 }
 
 // asrUpdateStateRequest is PUT /api/v1/asr/update-state; state is required.
 type asrUpdateStateRequest struct {
-	State *string `json:"state"`
+	State *string `json:"state" openapi:"nonnull"`
 	Error *string `json:"error"`
 }
 
@@ -177,7 +191,7 @@ type asrClaimResponse struct {
 type asrCompleteRequest struct {
 	Runner           string          `json:"runner"`
 	Language         string          `json:"language"`
-	DurationSeconds  *float64        `json:"durationSeconds"`
+	DurationSeconds  *float64        `json:"durationSeconds" openapi:"nonnull"`
 	SpeakerCount     *int            `json:"speakerCount"`
 	Segments         json.RawMessage `json:"segments"`
 	RawText          string          `json:"rawText"`
@@ -313,35 +327,116 @@ type asrArbiterResumeResponse struct {
 
 // ─── Plumbing ────────────────────────────────────────────────────────────────
 
-// errBodyTooLarge is a body past its cap (413).
-var errBodyTooLarge = errors.New("request body too large")
+var (
+	// errBodyTooLarge is a body past its cap (413).
+	errBodyTooLarge = errors.New("request body too large")
+	// errBodyTimeout is a body not received within its read deadline (408 —
+	// transient to the runner, which retries).
+	errBodyTimeout = errors.New("request body not received in time")
+	// errTrailingData is content after the body's JSON value (400).
+	errTrailingData = errors.New("request body must be a single JSON value")
+)
+
+// asrBody is how one route reads its request body: the size cap and the
+// deadline for receiving it. Variables, not constants, so a test can shorten
+// the deadline.
+type asrBody struct {
+	limit       int64
+	readTimeout time.Duration
+}
+
+var (
+	// asrSmallBody is every runner route's body but complete's.
+	asrSmallBody = asrBody{limit: asrBodyLimit, readTimeout: asrBodyReadTimeout}
+	// asrCompleteBody is complete's: the transcript.
+	asrCompleteBody = asrBody{limit: asrCompleteBodyLimit, readTimeout: asrCompleteReadTimeout}
+)
 
 // decodeASRBody decodes a capped JSON body into v, ignoring unknown fields. An
-// empty body decodes as {}. Past limit → errBodyTooLarge; malformed →
-// errInvalidJSON (the raw decoder error can echo request bytes).
-func decodeASRBody(w http.ResponseWriter, r *http.Request, limit int64, v any) error {
-	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, limit))
-	if err := dec.Decode(v); err != nil {
-		var tooLarge *http.MaxBytesError
-		switch {
-		case errors.As(err, &tooLarge):
-			return errBodyTooLarge
-		case errors.Is(err, io.EOF):
-			return nil
-		default:
-			return errInvalidJSON
-		}
+// empty body decodes as {}. The body must be ONE JSON value followed only by
+// whitespace, all of it within the cap: past the cap → errBodyTooLarge (413);
+// anything after the value → errTrailingData (400); malformed →
+// errInvalidJSON (400; the raw decoder error can echo request bytes).
+//
+// The connection's read deadline covers the body: the server sets only
+// ReadHeaderTimeout, so without it a client trickling a body could hold a
+// request (and up to 64 MiB of buffer) open indefinitely. A body not received
+// in time → errBodyTimeout (408).
+//
+// The deadline bounds the body only, never the handler's database work: once
+// the whole body is read it is cleared (net/http also clears it when it starts
+// watching the idle connection; clearing here does not depend on that), so a
+// transaction outlasting it keeps a live request context. On a failure it
+// stays set, because net/http drains an unread body before writing the
+// response — without the deadline a stalled client would hold that drain (and
+// the error response) open indefinitely.
+func (s *MCPServer) decodeASRBody(w http.ResponseWriter, r *http.Request, b asrBody, v any) error {
+	rc := http.NewResponseController(w)
+	s.setASRReadDeadline(rc, time.Now().Add(b.readTimeout))
+	if err := decodeSingleJSON(json.NewDecoder(http.MaxBytesReader(w, r.Body, b.limit)), v); err != nil {
+		return err
 	}
+	s.setASRReadDeadline(rc, time.Time{})
 	return nil
+}
+
+// decodeSingleJSON decodes exactly one JSON value (or an empty body) into v
+// and requires the rest of the stream to be whitespace up to EOF.
+func decodeSingleJSON(dec *json.Decoder, v any) error {
+	if err := dec.Decode(v); err != nil {
+		if errors.Is(err, io.EOF) { // empty body
+			return nil
+		}
+		return classifyBodyError(err, errInvalidJSON)
+	}
+	// Only whitespace may follow, and it counts against the cap.
+	var extra json.RawMessage
+	switch err := dec.Decode(&extra); {
+	case errors.Is(err, io.EOF):
+		return nil
+	case err == nil:
+		return errTrailingData
+	default:
+		return classifyBodyError(err, errTrailingData)
+	}
+}
+
+// classifyBodyError maps a body read/decode error: past the cap →
+// errBodyTooLarge, past the read deadline → errBodyTimeout, else fallback.
+func classifyBodyError(err, fallback error) error {
+	var (
+		tooLarge *http.MaxBytesError
+		netErr   net.Error
+	)
+	switch {
+	case errors.As(err, &tooLarge):
+		return errBodyTooLarge
+	case errors.Is(err, os.ErrDeadlineExceeded) || (errors.As(err, &netErr) && netErr.Timeout()):
+		return errBodyTimeout
+	default:
+		return fallback
+	}
+}
+
+// setASRReadDeadline sets (zero: clears) the connection's read deadline, as
+// audit.go sets its write deadline: a writer without deadline support (a test
+// recorder) is not an error.
+func (s *MCPServer) setASRReadDeadline(rc *http.ResponseController, t time.Time) {
+	if err := rc.SetReadDeadline(t); err != nil && !errors.Is(err, http.ErrNotSupported) {
+		s.logger.Debug("asr api: set read deadline", "error", err)
+	}
 }
 
 // writeDecodeError answers a decodeASRBody failure.
 func writeDecodeError(w http.ResponseWriter, err error) {
-	if errors.Is(err, errBodyTooLarge) {
+	switch {
+	case errors.Is(err, errBodyTooLarge):
 		writeJSONError(w, http.StatusRequestEntityTooLarge, err.Error())
-		return
+	case errors.Is(err, errBodyTimeout):
+		writeJSONError(w, http.StatusRequestTimeout, err.Error())
+	default:
+		writeJSONError(w, http.StatusBadRequest, err.Error())
 	}
-	writeJSONError(w, http.StatusBadRequest, err.Error())
 }
 
 // asrStore returns the runner-API store, or answers 503 when this server's
@@ -493,7 +588,7 @@ func (s *MCPServer) handleASRHeartbeat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body asrHeartbeatRequest
-	if err := decodeASRBody(w, r, asrBodyLimit, &body); err != nil {
+	if err := s.decodeASRBody(w, r, asrSmallBody, &body); err != nil {
 		writeDecodeError(w, err)
 		return
 	}
@@ -513,7 +608,7 @@ func (s *MCPServer) handleASRGPUParked(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body asrGPUParkedRequest
-	if err := decodeASRBody(w, r, asrBodyLimit, &body); err != nil {
+	if err := s.decodeASRBody(w, r, asrSmallBody, &body); err != nil {
 		writeDecodeError(w, err)
 		return
 	}
@@ -538,7 +633,7 @@ func (s *MCPServer) handleASRUpdateState(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	var body asrUpdateStateRequest
-	if err := decodeASRBody(w, r, asrBodyLimit, &body); err != nil {
+	if err := s.decodeASRBody(w, r, asrSmallBody, &body); err != nil {
 		writeDecodeError(w, err)
 		return
 	}
@@ -563,7 +658,7 @@ func (s *MCPServer) handleASRClaim(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body asrRunnerRequest
-	if err := decodeASRBody(w, r, asrBodyLimit, &body); err != nil {
+	if err := s.decodeASRBody(w, r, asrSmallBody, &body); err != nil {
 		writeDecodeError(w, err)
 		return
 	}
@@ -646,7 +741,7 @@ func (s *MCPServer) asrJobRequest(w http.ResponseWriter, r *http.Request) (asrRu
 	if !ok {
 		return nil, "", body, false
 	}
-	if err := decodeASRBody(w, r, asrBodyLimit, &body); err != nil {
+	if err := s.decodeASRBody(w, r, asrSmallBody, &body); err != nil {
 		writeDecodeError(w, err)
 		return nil, "", body, false
 	}
@@ -667,7 +762,7 @@ func (s *MCPServer) asrJobErrorRequest(w http.ResponseWriter, r *http.Request) (
 	if !ok {
 		return nil, "", body, false
 	}
-	if err := decodeASRBody(w, r, asrBodyLimit, &body); err != nil {
+	if err := s.decodeASRBody(w, r, asrSmallBody, &body); err != nil {
 		writeDecodeError(w, err)
 		return nil, "", body, false
 	}
@@ -690,7 +785,7 @@ func (s *MCPServer) handleASRComplete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body asrCompleteRequest
-	if err := decodeASRBody(w, r, asrCompleteBodyLimit, &body); err != nil {
+	if err := s.decodeASRBody(w, r, asrCompleteBody, &body); err != nil {
 		writeDecodeError(w, err)
 		return
 	}
@@ -820,7 +915,7 @@ func (s *MCPServer) handleASRArbiterResume(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	var body asrArbiterResumeRequest
-	if err := decodeASRBody(w, r, asrBodyLimit, &body); err != nil {
+	if err := s.decodeASRBody(w, r, asrSmallBody, &body); err != nil {
 		writeDecodeError(w, err)
 		return
 	}

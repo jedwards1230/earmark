@@ -75,10 +75,10 @@ HTTP mode keeps the runner's behaviour: the claim gate (`paused`, `run_limit`)
 runs server-side in one transaction, the transcript, its provenance and the
 `run_metrics` fields go in one `complete` request (so the separate metrics write
 is a no-op), and a lost claim is still a `409` → the job is left alone. Errors
-are classified by status code only: `400`, `413`, `422` (a bad request) and a
-`3xx` (a misconfigured URL) are permanent; every other status (`401`/`403`/`404`
-included) and every transport failure is `TRANSIENT_DB` — retried, then released
-with the checkpoint kept, never marked failed. A failed `/control` read at the
+are classified by status code only: `400`, `413`, `422` (a bad request) are
+permanent; every other status (a `3xx` — redirects are never followed — and
+`401`/`403`/`404` included) and every transport failure is `TRANSIENT_DB` —
+retried, then released with the checkpoint kept, never marked failed. A failed `/control` read at the
 between-jobs gate skips the cycle (no park/unpark change, no claim), like an
 unreachable DB. The client is stdlib only
 (`urllib`, default TLS verification), so there is no new dependency. The request timeout is

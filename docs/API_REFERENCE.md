@@ -143,7 +143,7 @@ The runner claims a new job only when `NOT paused AND (run_limit IS NULL OR run_
 
 ### ASR runner API (`/api/v1/asr/*`)
 
-The ASR runner's job protocol and gpu-arbiter's resume, served over HTTP so the runner host needs no route to Postgres (CONTRACT §2.12.3). Every route — reads included — requires `Authorization: Bearer <RUNNER_API_TOKEN>`, a **separate** secret from `CONTROL_API_TOKEN` (each token is a `401` on the other's routes), and fails closed with `503` when it is unset. Bodies are JSON with unknown fields **ignored**, capped at 64 KiB (64 MiB for complete) → `413`; `{id}` must be a UUID and `runner` (1–200 chars) is required on every job call → `400`. A write Postgres rejects for the request's own data (SQLSTATE class 22/23, e.g. a NUL byte in `rawText`) → `422`, nothing written. Clients key on status codes: `400`/`413`/`422` are permanent, every other non-2xx (outside a route's documented outcomes) is transient. Responses are additive-only within `apiVersion` 1 — clients ignore unknown fields.
+The ASR runner's job protocol and gpu-arbiter's resume, served over HTTP so the runner host needs no route to Postgres (CONTRACT §2.12.3). Every route — reads included — requires `Authorization: Bearer <RUNNER_API_TOKEN>`, a **separate** secret from `CONTROL_API_TOKEN` (each token is a `401` on the other's routes; the server refuses to start when both are set to the same value), and fails closed with `503` when it is unset. Bodies are one JSON value with unknown fields **ignored** (trailing content → `400`), capped at 64 KiB (64 MiB for complete) → `413`, and must arrive within 10 s (2 min for complete) → `408`; `{id}` must be a UUID and `runner` (1–200 chars) is required on every job call → `400`. A write Postgres rejects for the request's own data (SQLSTATE class 22/23, e.g. a NUL byte in `rawText`) → `422`, nothing written. Clients key on status codes: `400`/`413`/`422` are permanent, every other non-2xx (`3xx` included; outside a route's documented outcomes) is transient. Responses are additive-only within `apiVersion` 1 — clients ignore unknown fields.
 
 | Method | Path | Body | Result |
 |--------|------|------|--------|
@@ -202,6 +202,7 @@ All API endpoints return JSON on error:
 |------|---------|
 | 400 | Bad request / missing parameter |
 | 401 | Missing or wrong bearer token (`WWW-Authenticate: Bearer`) |
+| 408 | ASR runner API: body not received within its read deadline (10 s; 2 min for complete) — transient, retry |
 | 409 | ASR runner API: the job is no longer claimed by this runner |
 | 413 | ASR runner API: body over its cap (64 KiB; 64 MiB for complete) |
 | 422 | ASR runner API: Postgres rejected the request's data (SQLSTATE class 22/23) — permanent, do not retry |

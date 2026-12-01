@@ -408,9 +408,6 @@ func NewMCPServer(database DBInterface, cfg *config.Config) *MCPServer {
 		endpointProber: newHTTPEndpointProber(2*time.Second, 5*time.Second),
 		gatewayProber:  newHTTPGatewayProber(2*time.Second, gatewayProbeTTL),
 	}
-	if s.runnerToken != "" && s.runnerToken == s.controlToken {
-		logger.Warn("RUNNER_API_TOKEN equals CONTROL_API_TOKEN: the runner and control APIs are not separated; set distinct tokens")
-	}
 	s.models = newModelsCaches(database, logger.Warn)
 	s.initEval(cfg)
 	// Prometheus metrics (CONTRACT §2.16): the scrape-time collector reads the DB
@@ -663,6 +660,23 @@ func (s *MCPServer) Close() error {
 	return nil
 }
 
+// errSharedAPIToken refuses a start with RUNNER_API_TOKEN equal to
+// CONTROL_API_TOKEN (CONTRACT §2.4, §2.12.3).
+var errSharedAPIToken = errors.New("RUNNER_API_TOKEN and CONTROL_API_TOKEN are set to the same value: " +
+	"the runner API and the control API must use distinct tokens (a runner host would hold the operator's " +
+	"control token, and rotating one would rotate both); set a different RUNNER_API_TOKEN")
+
+// checkAPITokens is the startup check of the two bearer tokens: when both are
+// set they must differ. Each route accepts exactly one of them, so a shared
+// value would hand every runner host the control API's mutations. The error
+// never contains either token.
+func checkAPITokens(cfg *config.Config) error {
+	if cfg.RunnerAPIToken != "" && cfg.RunnerAPIToken == cfg.ControlAPIToken {
+		return errSharedAPIToken
+	}
+	return nil
+}
+
 // StartMCPService is a convenience function to start MCP server with configuration
 func StartMCPService(database DBInterface, cfg *config.Config) error {
 	return StartMCPServiceWithTelemetry(database, cfg, nil)
@@ -672,6 +686,9 @@ func StartMCPService(database DBInterface, cfg *config.Config) error {
 // OpenTelemetry instruments on /metrics and bridges this server's metric
 // registry into tel's OTLP push (CONTRACT §2.16). tel may be nil.
 func StartMCPServiceWithTelemetry(database DBInterface, cfg *config.Config, tel *telemetry.Telemetry) error {
+	if err := checkAPITokens(cfg); err != nil {
+		return err
+	}
 	mcpServer := NewMCPServer(database, cfg)
 	if tel != nil {
 		mcpServer.metrics.AddGatherer(tel.Gatherer())

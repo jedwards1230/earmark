@@ -37,9 +37,12 @@ info:
     them, reads included, requires `Authorization: Bearer <RUNNER_API_TOKEN>`
     (`runnerBearer`) and fails closed with 503 when that token is unset. The two
     tokens are not interchangeable — the control token is a 401 on these routes
-    and the runner token a 401 on the control mutations. Their request bodies
-    are decoded with unknown fields **ignored** (not rejected), bodies are
-    capped at 64 KiB (64 MiB for complete; 413 past the cap), and every
+    and the runner token a 401 on the control mutations — and the server
+    refuses to start when both are set to the same value. Their request bodies
+    are decoded with unknown fields **ignored** (not rejected), a body is one
+    JSON value (trailing content is a 400), bodies are capped at 64 KiB
+    (64 MiB for complete; 413 past the cap) and must arrive within 10 s
+    (2 min for complete; 408 past the deadline), and every
     response object is additive-only within `apiVersion` 1: clients ignore
     unknown fields; the server may add fields, routes and `features`.
 servers:
@@ -547,6 +550,7 @@ paths:
         "204": { description: Stamped. }
         "400": { $ref: "#/components/responses/ASRBadRequest" }
         "401": { $ref: "#/components/responses/RunnerUnauthorized" }
+        "408": { $ref: "#/components/responses/RequestTimeout" }
         "413": { $ref: "#/components/responses/PayloadTooLarge" }
         "422": { $ref: "#/components/responses/ASRUnprocessable" }
         "500": { $ref: "#/components/responses/InternalError" }
@@ -573,6 +577,7 @@ paths:
         "204": { description: Stamped. }
         "400": { $ref: "#/components/responses/ASRBadRequest" }
         "401": { $ref: "#/components/responses/RunnerUnauthorized" }
+        "408": { $ref: "#/components/responses/RequestTimeout" }
         "413": { $ref: "#/components/responses/PayloadTooLarge" }
         "422": { $ref: "#/components/responses/ASRUnprocessable" }
         "500": { $ref: "#/components/responses/InternalError" }
@@ -584,8 +589,8 @@ paths:
       operationId: asrSetUpdateState
       summary: Report a self-update transition
       description: >
-        Writes `runner_update_state`, `runner_update_error` (truncated to 2000
-        characters; null clears it) and `runner_update_at = now()`. Only the
+        Writes `runner_update_state`, `runner_update_error` (NUL bytes dropped,
+        truncated to 2000 characters; null clears it) and `runner_update_at = now()`. Only the
         runner's own states are accepted — `requested` and `idle` are written by
         the control API (`POST /api/v1/runner/update`), so they are a 400 here.
       security:
@@ -600,6 +605,7 @@ paths:
         "204": { description: Recorded. }
         "400": { $ref: "#/components/responses/ASRBadRequest" }
         "401": { $ref: "#/components/responses/RunnerUnauthorized" }
+        "408": { $ref: "#/components/responses/RequestTimeout" }
         "413": { $ref: "#/components/responses/PayloadTooLarge" }
         "422": { $ref: "#/components/responses/ASRUnprocessable" }
         "500": { $ref: "#/components/responses/InternalError" }
@@ -638,6 +644,7 @@ paths:
                 reason: claimed
         "400": { $ref: "#/components/responses/ASRBadRequest" }
         "401": { $ref: "#/components/responses/RunnerUnauthorized" }
+        "408": { $ref: "#/components/responses/RequestTimeout" }
         "413": { $ref: "#/components/responses/PayloadTooLarge" }
         "422": { $ref: "#/components/responses/ASRUnprocessable" }
         "500": { $ref: "#/components/responses/InternalError" }
@@ -693,6 +700,7 @@ paths:
         "400": { $ref: "#/components/responses/ASRBadRequest" }
         "401": { $ref: "#/components/responses/RunnerUnauthorized" }
         "409": { $ref: "#/components/responses/ClaimLost" }
+        "408": { $ref: "#/components/responses/RequestTimeout" }
         "413": { $ref: "#/components/responses/PayloadTooLarge" }
         "422": { $ref: "#/components/responses/ASRUnprocessable" }
         "500": { $ref: "#/components/responses/InternalError" }
@@ -735,6 +743,7 @@ paths:
         "400": { $ref: "#/components/responses/ASRBadRequest" }
         "401": { $ref: "#/components/responses/RunnerUnauthorized" }
         "409": { $ref: "#/components/responses/ClaimLost" }
+        "408": { $ref: "#/components/responses/RequestTimeout" }
         "413": { $ref: "#/components/responses/PayloadTooLarge" }
         "422": { $ref: "#/components/responses/ASRUnprocessable" }
         "500": { $ref: "#/components/responses/InternalError" }
@@ -767,6 +776,7 @@ paths:
               schema: { $ref: "#/components/schemas/ASRReleaseResponse" }
         "400": { $ref: "#/components/responses/ASRBadRequest" }
         "401": { $ref: "#/components/responses/RunnerUnauthorized" }
+        "408": { $ref: "#/components/responses/RequestTimeout" }
         "413": { $ref: "#/components/responses/PayloadTooLarge" }
         "422": { $ref: "#/components/responses/ASRUnprocessable" }
         "500": { $ref: "#/components/responses/InternalError" }
@@ -800,6 +810,7 @@ paths:
               schema: { $ref: "#/components/schemas/ASRReleaseTransientResponse" }
         "400": { $ref: "#/components/responses/ASRBadRequest" }
         "401": { $ref: "#/components/responses/RunnerUnauthorized" }
+        "408": { $ref: "#/components/responses/RequestTimeout" }
         "413": { $ref: "#/components/responses/PayloadTooLarge" }
         "422": { $ref: "#/components/responses/ASRUnprocessable" }
         "500": { $ref: "#/components/responses/InternalError" }
@@ -813,7 +824,8 @@ paths:
       operationId: asrFail
       summary: Mark a claimed job permanently failed
       description: >
-        `status = 'failed'` with the error (truncated to 2000 characters),
+        `status = 'failed'` with the error (NUL bytes dropped, truncated to 2000
+        characters),
         guarded on the caller's claim. `failed: false` when the job is not
         claimed by the caller.
       security:
@@ -831,6 +843,7 @@ paths:
               schema: { $ref: "#/components/schemas/ASRFailResponse" }
         "400": { $ref: "#/components/responses/ASRBadRequest" }
         "401": { $ref: "#/components/responses/RunnerUnauthorized" }
+        "408": { $ref: "#/components/responses/RequestTimeout" }
         "413": { $ref: "#/components/responses/PayloadTooLarge" }
         "422": { $ref: "#/components/responses/ASRUnprocessable" }
         "500": { $ref: "#/components/responses/InternalError" }
@@ -869,6 +882,7 @@ paths:
               example: { rowMissing: false, yieldCleared: true, legacyReleased: false }
         "400": { $ref: "#/components/responses/ASRBadRequest" }
         "401": { $ref: "#/components/responses/RunnerUnauthorized" }
+        "408": { $ref: "#/components/responses/RequestTimeout" }
         "413": { $ref: "#/components/responses/PayloadTooLarge" }
         "500": { $ref: "#/components/responses/InternalError" }
         "503":
@@ -997,7 +1011,9 @@ components:
     ASRBadRequest:
       description: >
         `{id}` is not a UUID, `runner` is missing or longer than 200
-        characters, the body is not JSON, or a field fails its constraint
+        characters, the body is not ONE JSON value (anything but whitespace
+        after it — a second document, trailing garbage — is a 400 too), or a
+        field fails its constraint
         (e.g. `segments` not an array, an empty complete `language` or
         `modelName`, an unknown update `state`). Unknown fields are ignored,
         not rejected. Permanent: the runner does not retry a 400.
@@ -1005,11 +1021,21 @@ components:
         application/json:
           schema: { $ref: "#/components/schemas/Error" }
     PayloadTooLarge:
-      description: The body is over its cap — 64 KiB, or 64 MiB for complete.
+      description: >
+        The body is over its cap — 64 KiB, or 64 MiB for complete — trailing
+        whitespace included.
       content:
         application/json:
           schema: { $ref: "#/components/schemas/Error" }
           example: { error: "request body too large" }
+    RequestTimeout:
+      description: >
+        The body did not arrive within its read deadline — 10 s, or 2 min for
+        complete. Transient: the runner retries.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+          example: { error: "request body not received in time" }
     ASRUnprocessable:
       description: >
         Postgres rejected the request's own data — a data exception (SQLSTATE
@@ -1041,7 +1067,9 @@ components:
         actor:
           description: |
             Who asked; accepted and ignored for now.
-          type: string
+          type:
+            - string
+            - "null"
       type: object
     ASRArbiterResumeResponse:
       description: |
@@ -1132,7 +1160,9 @@ components:
         asrModelSha256:
           description: |
             SHA-256 of the model checkpoint (provenance, §1.9).
-          type: string
+          type:
+            - string
+            - "null"
         asrParams:
           description: |
             The ASR parameters, a JSON object stored verbatim as jsonb; `null` or absent = NULL. Anything but an
@@ -1140,7 +1170,9 @@ components:
         asrRunnerVersion:
           description: |
             The runner version that produced the transcript.
-          type: string
+          type:
+            - string
+            - "null"
         durationSeconds:
           description: |
             Audio duration in seconds.
@@ -1148,7 +1180,9 @@ components:
         embeddedAsin:
           description: |
             The ASIN tag read from the audio file (CONTRACT §1.6).
-          type: string
+          type:
+            - string
+            - "null"
         language:
           description: |
             Detected language (`transcripts.language`). Required, non-empty.
@@ -1156,7 +1190,9 @@ components:
         metrics:
           description: |
             The run_metrics slice; absent or null writes no metrics.
-          $ref: '#/components/schemas/ASRRunMetrics'
+          oneOf:
+            - $ref: '#/components/schemas/ASRRunMetrics'
+            - type: "null"
         modelName:
           description: |
             The ASR model id (`transcripts.model_name`). Required, non-empty.
@@ -1178,7 +1214,9 @@ components:
         speakerCount:
           description: |
             Distinct speakers, when diarized.
-          type: integer
+          type:
+            - integer
+            - "null"
       type: object
     ASRCompleteResponse:
       description: |
@@ -1408,21 +1446,37 @@ components:
         still written and the response says `metricsWritten: false`.
       properties:
         asrFamily:
-          type: string
+          type:
+            - string
+            - "null"
         asrModel:
-          type: string
+          type:
+            - string
+            - "null"
         asrRuntime:
-          type: string
+          type:
+            - string
+            - "null"
         audioBytes:
-          type: integer
+          type:
+            - integer
+            - "null"
         audioChannels:
-          type: integer
+          type:
+            - integer
+            - "null"
         audioCodec:
-          type: string
+          type:
+            - string
+            - "null"
         audioFormat:
-          type: string
+          type:
+            - string
+            - "null"
         audioSampleRate:
-          type: integer
+          type:
+            - integer
+            - "null"
         capsApplied:
           description: |
             Applied capabilities (CONTRACT §2.13), any JSON value stored as jsonb.
@@ -1433,31 +1487,51 @@ components:
           description: |
             Why a requested capability was declined (CONTRACT §2.13), any JSON value stored as jsonb.
         charCount:
-          type: integer
+          type:
+            - integer
+            - "null"
         chunked:
-          type: boolean
+          type:
+            - boolean
+            - "null"
         computeType:
-          type: string
+          type:
+            - string
+            - "null"
         meanWordConfidence:
-          type: number
+          type:
+            - number
+            - "null"
         nWindows:
-          type: integer
+          type:
+            - integer
+            - "null"
         runnerHost:
-          type: string
+          type:
+            - string
+            - "null"
         segmentCount:
-          type: integer
+          type:
+            - integer
+            - "null"
         transcribeFinishedAt:
           description: |
             RFC 3339. A value the database cannot parse fails only the metrics write.
           format: date-time
-          type: string
+          type:
+            - string
+            - "null"
         transcribeStartedAt:
           description: |
             RFC 3339. A value the database cannot parse fails only the metrics write.
           format: date-time
-          type: string
+          type:
+            - string
+            - "null"
         wordCount:
-          type: integer
+          type:
+            - integer
+            - "null"
       type: object
     ASRRunnerErrorRequest:
       description: |
@@ -1467,7 +1541,7 @@ components:
       properties:
         error:
           description: |
-            The error to record, truncated to 2000 characters.
+            The error to record; NUL bytes are dropped and it is truncated to 2000 characters.
           type: string
         runner:
           description: |
@@ -1493,8 +1567,10 @@ components:
       properties:
         error:
           description: |
-            Failure detail, truncated to 2000 characters; absent or null clears it.
-          type: string
+            Failure detail (NUL bytes dropped, truncated to 2000 characters); absent or null clears it.
+          type:
+            - string
+            - "null"
         state:
           description: |
             The new state. `requested` and `idle` belong to the control API and are a 400 here.

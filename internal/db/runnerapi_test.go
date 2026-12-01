@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5/pgconn"
 )
@@ -64,4 +66,37 @@ func TestArbiterErrorBusy(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestRunnerErrorText: every runner-reported error drops its NUL bytes (text
+// columns reject them: SQLSTATE 22021, which would make a fail a 422 that
+// leaves the job claimed) before it is truncated to RunnerMaxErrorLen
+// characters — so a NUL never costs a character of the budget.
+func TestRunnerErrorText(t *testing.T) {
+	long := strings.Repeat("é", RunnerMaxErrorLen+10)
+	for name, tc := range map[string]struct{ in, want string }{
+		"plain":             {"boom", "boom"},
+		"empty":             {"", ""},
+		"NUL inside":        {"ffmpeg: \x00bad\x00 frame", "ffmpeg: bad frame"},
+		"only NULs":         {"\x00\x00", ""},
+		"truncated":         {long, long[:RunnerMaxErrorLen*len("é")]},
+		"NULs before limit": {strings.Repeat("\x00", 5) + long, long[:RunnerMaxErrorLen*len("é")]},
+	} {
+		t.Run(name, func(t *testing.T) {
+			got := runnerErrorText(tc.in)
+			if got != tc.want {
+				t.Fatalf("runnerErrorText(%q…) = %q…", firstN(tc.in, 20), firstN(got, 20))
+			}
+			if strings.ContainsRune(got, 0) || utf8.RuneCountInString(got) > RunnerMaxErrorLen {
+				t.Fatalf("result still has a NUL or is over the limit (%d runes)", utf8.RuneCountInString(got))
+			}
+		})
+	}
+}
+
+func firstN(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	return s[:n]
 }

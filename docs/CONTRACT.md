@@ -2548,7 +2548,7 @@ All env var names are fixed. No synonyms, no alternatives.
 | `EMBED_BATCH_SIZE` | no | `32`. Max transcripts the embed worker selects **per poll cycle** for BOTH gated-flow (`EVAL_GATES_EMBED`) passes — the eval pass and the embed pass each `… ORDER BY t.created_at ASC LIMIT $1`. Bounds the worker's per-cycle memory: an unbounded selection loads every matching transcript's `segments` JSONB into one slice, which OOM-kills the pod on a large backlog (e.g. a full re-embed after re-segmentation). The worker drains a backlog across cycles — a transcript that gets eval'd/embedded drops out of the next cycle's selection — and **loops immediately (no `pollInterval` sleep) whenever a pass returns a full batch**, so a multi-thousand-item backlog drains in back-to-back cycles rather than one batch per poll interval. Must be a **positive integer** — a non-positive or non-numeric value is fatal at startup (the OOM guard must never silently round-trip to unbounded). The ungated single-pass selection (`GetCompletedTranscripts`) is bounded by the same value but **keyset-paged** (`ORDER BY created_at, id`, `(created_at, id) > cursor`, `LIMIT`): each cycle walks every page, embedding one page before loading the next, so memory is bounded by one page while transcripts that keep failing to embed can never starve the ones behind them; the worker then sleeps `pollInterval` unless something was embedded (no hot retry of a failing transcript). |
 | `LIBRARY_COLLECTIONS` | no | JSON array describing each library root's shape, for the dashboard's author/title labels (see below). Empty → generic fallback. |
 | `CONTROL_API_TOKEN` | no | Bearer token required on the mutating control-API endpoints (§2.7). Empty → those endpoints fail closed (`503`); read endpoints are always open. |
-| `RUNNER_API_TOKEN` | no | Bearer token required on **every** ASR runner API route (`/api/v1/asr/*`, §2.12.3) — the runner's job protocol and gpu-arbiter's resume over HTTP. A separate secret from `CONTROL_API_TOKEN`; neither opens the other's routes (a warning is logged when both are set to the same value). Empty → every runner route fails closed (`503`) and runners stay on `DATABASE_URL`. Read by `earmark mcp` (chart: `secrets.runnerApiToken`). |
+| `RUNNER_API_TOKEN` | no | Bearer token required on **every** ASR runner API route (`/api/v1/asr/*`, §2.12.3) — the runner's job protocol and gpu-arbiter's resume over HTTP. A separate secret from `CONTROL_API_TOKEN`; neither opens the other's routes, and `earmark mcp` **refuses to start** when both are set to the same value (the error names the two variables, never the value). Empty → every runner route fails closed (`503`) and runners stay on `DATABASE_URL`. Read by `earmark mcp` (chart: `secrets.runnerApiToken`). |
 | `EVAL_MAX_FINDINGS_PER_CHUNK` | no | `12`. Cap on findings kept per chunk by the eval judge (highest-confidence retained; the judge over-flags). `<= 0` disables the cap. See §2.15. |
 | `EVAL_REASONING_EFFORT` | no | `auto`. The judge request's `reasoning_effort`, for every judge model. `auto`: `"none"` for local models, omitted when the model id contains `anthropic/`, `openrouter/` or `openai/` (aliases that hide the provider need `omit`); `omit`: never sent; any other value is sent verbatim. A propose model setting's `reasoning_effort` param outranks it. See §2.15. |
 | `EVAL_CHAT_TEMPLATE_KWARGS` | no | `auto`. The judge request's `chat_template_kwargs`, for every judge model. `auto`: `{"enable_thinking": false}` for local models, omitted when the model id contains `anthropic/`, `openrouter/` or `openai/` (aliases that hide the provider need `omit`); `omit`: never sent; a JSON object is sent verbatim. Anything else is a configuration error (the eval client fails to resolve). A propose model setting's `chat_template_kwargs` param outranks it. See §2.15. |
@@ -3296,7 +3296,10 @@ when the server has none; a missing or wrong token is `401` with
 `WWW-Authenticate: Bearer`. It is a separate secret from `CONTROL_API_TOKEN`:
 the control token is a `401` on every `/api/v1/asr/*` route and the runner
 token a `401` on every control mutation (each route is bound to exactly one
-expected token). The prefix is deliberately not `/api/v1/runner/`:
+expected token). Setting both to the same value would hand every runner host
+the control API's mutations, so the server **refuses to start** when
+`RUNNER_API_TOKEN` and `CONTROL_API_TOKEN` are both set and equal (a startup
+error naming the two variables, never the value). The prefix is deliberately not `/api/v1/runner/`:
 `POST /api/v1/runner/update` is the control-token route an operator uses to
 *request* an update. Layered, like the control API, on the LAN-only ingress;
 an ingress error-page middleware may replace the body of a 502–504 with HTML
@@ -3306,9 +3309,14 @@ but keeps the status, so **clients key on status codes, never on error bodies**.
 API rejects them; here a newer runner may send fields an older server does not
 know). Error bodies are `{"error":"…"}`. `{id}` must be a UUID → else `400`.
 `runner` is the runner's `RUNNER_IDENTITY` (written to `claimed_by`), required
-(1–200 characters) on every call that touches a job → else `400`. Bodies are
-capped at **64 KiB**, **64 MiB** for complete (the largest measured `segments`
-is 10.7 MB for a 12.3 h track) → `413` past the cap. A database error is a
+(1–200 characters) on every call that touches a job → else `400`. A body is
+exactly **one JSON value** (or empty) followed only by whitespace: a second
+document or any trailing content → `400`. Bodies are capped at **64 KiB**,
+**64 MiB** for complete (the largest measured `segments` is 10.7 MB for a
+12.3 h track) → `413` past the cap, trailing whitespace included. A body must
+arrive within its **read deadline** — 10 s, 2 min for complete — → `408`
+otherwise (set per request on the connection, cleared once the body is read,
+so it never bounds the database work). A database error is a
 logged `500` that echoes nothing — except, on the write routes (heartbeat,
 gpu-parked, update-state, claim, and every `jobs/{id}` POST), a write Postgres
 rejects for the request's **own data**: a data exception (SQLSTATE class 22 —
@@ -3326,10 +3334,12 @@ the status code alone, never the body (see Auth):
 - **`400`, `413`, `422` are permanent** — the request itself is bad; resending
   it cannot succeed. The runner marks the job failed (or gives up the call).
 - **Every other non-2xx is transient** and retried with backoff, bounded by the
-  job's attempts (§1.3): `5xx` (incl. the error page's 502–504), `408`, `429`,
-  and also `401`/`403`/`404`/`405` — those appear during a token rotation
-  (server and runner briefly disagree) or a rollback to a release without these
-  routes, and must not fail work that is otherwise fine.
+  job's attempts (§1.3): `5xx` (incl. the error page's 502–504), `408` (incl.
+  a body past its read deadline), `429`, `3xx` (a redirect is never followed —
+  a misconfigured URL, or an ingress redirecting mid-change), and also
+  `401`/`403`/`404`/`405` — those appear during a token rotation (server and
+  runner briefly disagree) or a rollback to a release without these routes,
+  and must not fail work that is otherwise fine.
 - The routes' documented outcomes are answers, not errors: `409 claim lost`
   (job heartbeat, complete — stop working on the job), `404` on
   `GET /api/v1/asr/jobs/{id}` (no such job), `503 runner_control busy` on the
@@ -3341,14 +3351,14 @@ the status code alone, never the body (see Auth):
 | `GET` | `/api/v1/asr/control` | — | `200 {"paused","runLimit","phase","arbiterYield","arbiterYieldAt","pendingWork","desiredRunnerVersion","runnerUpdateState","runnerVersion","gpuParked","heartbeatAgeSeconds"}` — one unlocked read of `runner_control` (missing row → not paused, `runLimit` null, `phase` `"idle"`, no yield, versions null; NULL phase → `"idle"`) plus `EXISTS (pending AND attempts < 3)`. `gpuParked` is `runner_gpu_parked` (only a definite `true` means parked); `heartbeatAgeSeconds` is `now() - runner_heartbeat_at` (null = never stamped); `arbiterYieldAt` RFC 3339. Advisory, like the runner's own reads. |
 | `POST` | `/api/v1/asr/heartbeat` | `{"version":string}` | `204` — `runner_heartbeat_at = now()`, plus `runner_version` when `version` is non-empty (empty/absent = liveness only). |
 | `PUT` | `/api/v1/asr/gpu-parked` | `{"parked":bool}` (required) | `204` — `runner_gpu_parked = parked` (§1.4 "Acknowledgement"). |
-| `PUT` | `/api/v1/asr/update-state` | `{"state":"updating"\|"success"\|"failed","error":string\|null}` | `204` — `runner_update_state`, `runner_update_error` (truncated to 2000 characters), `runner_update_at = now()`. Any other state, `requested` and `idle` included (the control API's), → `400`. |
+| `PUT` | `/api/v1/asr/update-state` | `{"state":"updating"\|"success"\|"failed","error":string\|null}` | `204` — `runner_update_state`, `runner_update_error` (NUL bytes dropped, truncated to 2000 characters), `runner_update_at = now()`. Any other state, `requested` and `idle` included (the control API's), → `400`. |
 | `POST` | `/api/v1/asr/claim` | `{"runner"}` | `200 {"job":{"id","filePath","checksum","biasTerms":[string]\|null}\|null,"reason":"claimed"\|"paused"\|"run_limit"\|"empty"}` — the gated claim of §1.4 in **one transaction**: `runner_control` row `FOR UPDATE` (missing → not paused, unlimited); paused → `paused`; `run_limit ≤ 0` → `run_limit`; else the §1.3 claim (`FOR UPDATE SKIP LOCKED`, `attempts < 3`, oldest first) and, only when a row was claimed and the run is bounded, `run_limit - 1`. `biasTerms` is `book_metadata.bias_terms` for the track's directory, as stored (the runner strips/filters), read after the commit, best-effort (error → logged, null). |
 | `GET` | `/api/v1/asr/jobs/{id}` | — | `200 {"id","status"}`; `404` unknown job. |
 | `POST` | `/api/v1/asr/jobs/{id}/heartbeat` | `{"runner"}` | `204` stamped (`updated_at = now()` guarded on `status='claimed' AND claimed_by`); **`409 {"error":"claim lost"}`** when nothing matched. |
 | `POST` | `/api/v1/asr/jobs/{id}/complete` | see below | `200 {"status":"done","alreadyDone":bool,"metricsWritten":bool}`; **`409`** claim lost. |
 | `POST` | `/api/v1/asr/jobs/{id}/release` | `{"runner"}` | `200 {"released":bool}` — back to `pending`, attempt refunded (`GREATEST(attempts-1,0)`), guarded on the claim; `false` = not this runner's claim, nothing changed. |
-| `POST` | `/api/v1/asr/jobs/{id}/release-transient` | `{"runner","error"}` | `200 {"status":"pending"\|"failed"\|null}` — §1.3 "Transient vs permanent failures" (attempt kept; `failed` with `max attempts reached; last transient error: …` at 3 attempts; error truncated to 2000); `null` = not this runner's claim. |
-| `POST` | `/api/v1/asr/jobs/{id}/fail` | `{"runner","error"}` | `200 {"failed":bool}` — §1.3 "Mark failed" (error truncated to 2000), guarded on the claim. |
+| `POST` | `/api/v1/asr/jobs/{id}/release-transient` | `{"runner","error"}` | `200 {"status":"pending"\|"failed"\|null}` — §1.3 "Transient vs permanent failures" (attempt kept; `failed` with `max attempts reached; last transient error: …` at 3 attempts; error NUL-stripped and truncated to 2000); `null` = not this runner's claim. |
+| `POST` | `/api/v1/asr/jobs/{id}/fail` | `{"runner","error"}` | `200 {"failed":bool}` — §1.3 "Mark failed" (error NUL-stripped and truncated to 2000 — a NUL, which Postgres text rejects, must not turn a fail into a `422` that leaves the job claimed), guarded on the claim. |
 | `POST` | `/api/v1/asr/arbiter/resume` | `{}` (optional `{"actor":string}`, ignored for now; empty body allowed) | `200 {"rowMissing":bool,"yieldCleared":bool,"legacyReleased":bool}` — see "gpu-arbiter resume" below; **`503 {"error":"runner_control busy"}`** when the row stays locked (the arbiter retries). |
 
 **complete.** Body `{"runner", "language" (required, non-empty), "modelName" (required,
@@ -3365,12 +3375,17 @@ jsonb; null → NULL), `meanWordConfidence`. `file_path` and `checksum` come fro
 the job row, never from the body. One server transaction:
 
 1. `SELECT file_path, checksum FROM transcription_jobs WHERE id=$1 AND status='claimed' AND claimed_by=$2 FOR UPDATE`;
-   no row → roll back; a job already `done` **with `claimed_by` = this runner**
-   is `200 alreadyDone:true` (a replay whose earlier commit landed — `done`
-   keeps `claimed_by`; the metrics upsert, being idempotent, is still
-   attempted best-effort), anything else — a job **another runner** finished
-   included, whose metrics are left alone — (or no such job) is `409` —
-   **nothing is written**;
+   no row → in the same transaction,
+   `SELECT 1 … WHERE id=$1 AND status='done' AND claimed_by=$2 FOR UPDATE`: a
+   job already `done` **with `claimed_by` = this runner** is
+   `200 alreadyDone:true` (a replay whose earlier commit landed — `done` keeps
+   `claimed_by`; the metrics upsert, being idempotent, is still attempted
+   best-effort, under the step-4 savepoint, while the row lock is held, so a
+   concurrent requeue — which resets the job, then deletes its `run_metrics` —
+   runs wholly before the replay (→ `409`) or wholly after it, and never leaves
+   the replay's metrics on a requeued job), anything else — a job **another
+   runner** finished included, whose metrics are left alone — (or no such job)
+   is `409` — **nothing is written**;
 2. `INSERT INTO transcripts (…, asr_params) … ON CONFLICT (job_id) DO NOTHING`;
 3. `UPDATE transcription_jobs SET status='done', error=NULL` (same guard);
 4. `SAVEPOINT`, the §1.5 `run_metrics` upsert (`ON CONFLICT (job_id) DO UPDATE …,
@@ -3413,10 +3428,12 @@ the gate `earmark-gpu-gate/<role>`.
 every request, auth failures included; `route` is the registered pattern. The
 server logs claim, complete, fail and both releases at Info.
 
-**Not changed.** Timeouts: the MCP `http.Server` sets only
-`ReadHeaderTimeout` (30 s), no `ReadTimeout`/`WriteTimeout`, so a 30–60 MB
-upload or a long complete transaction is not cut by the server; each handler
-bounds its own database work (30 s; complete 2 min; resume 8 s). Memory: one
+**Timeouts.** The MCP `http.Server` sets only `ReadHeaderTimeout` (30 s), no
+`ReadTimeout`/`WriteTimeout`; each runner route instead sets a read deadline
+for its own body (10 s; complete 2 min → `408`, above), cleared once the body
+is read, so a slow client cannot hold a request open while a long complete
+transaction is never cut by it. Each handler bounds its own database work
+(30 s; complete 2 min; resume 8 s). Memory: one
 complete request peaks at roughly **3–4× its body size** (the body is decoded
 whole, `segments` held verbatim, then bound as a query parameter) — ~40 MB for
 the largest measured transcript, ~250 MB at the 64 MiB cap; size the MCP pod's

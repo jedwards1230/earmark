@@ -5133,8 +5133,8 @@ class ApiRequestTests(_APITestCase):
         self.assertEqual(self.api.last()["body"], {"state": "failed", "error": "boom"})
 
     def test_status_errors_classify_by_code_not_body(self) -> None:
-        # Permanent ONLY when the request itself is bad (400/413/422) or the URL
-        # is misconfigured (3xx, never followed). Everything else — auth, a
+        # Permanent ONLY when the request itself is bad (400/413/422).
+        # Everything else — a redirect (never followed), auth, a
         # missing/unsupported route mid-rollout, 5xx — is TRANSIENT_DB, like a
         # rotated DB password in direct-Postgres mode.
         html = b"<html><body>Bad Gateway</body></html>"  # Traefik custom-errors
@@ -5153,8 +5153,9 @@ class ApiRequestTests(_APITestCase):
             (400, {"error": "bad"}, None),
             (413, html, None),
             (422, {"error": "invalid input syntax"}, None),
-            (308, b"", None),  # a redirect is never followed
-            (301, b"", None),
+            (308, b"", runner.TRANSIENT_DB),  # a redirect is never followed
+            (301, b"", runner.TRANSIENT_DB),
+            (302, b"", runner.TRANSIENT_DB),
         ]
         for status, body, kind in cases:
             with self.subTest(status=status):

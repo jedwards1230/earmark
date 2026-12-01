@@ -532,6 +532,108 @@ func TestIntegrationRunnerReleases(t *testing.T) {
 	}
 }
 
+// TestIntegrationRunnerErrorTextNUL: an error text carrying a NUL byte —
+// which Postgres text rejects (22021) — is stored with the NUL dropped by
+// every runner error write, so a fail lands instead of leaving the job
+// claimed behind a 422.
+func TestIntegrationRunnerErrorTextNUL(t *testing.T) {
+	d := integrationDB(t, newTestDatabase(t))
+	ctx := context.Background()
+	const msg = "ffmpeg: bad\x00frame"
+
+	f, _ := seedJob(t, d, "claimed", 1, ptr("r1"), 0)
+	if ok, err := d.FailJob(ctx, f, "r1", msg); err != nil || !ok {
+		t.Fatalf("fail with a NUL: %v, %v", ok, err)
+	}
+	if j := readJob(t, d, f); j.Status != "failed" || j.Error == nil || *j.Error != "ffmpeg: badframe" {
+		t.Fatalf("failed row: %+v", j)
+	}
+
+	tr, _ := seedJob(t, d, "claimed", 1, ptr("r1"), 0)
+	if st, err := d.ReleaseJobTransient(ctx, tr, "r1", msg); err != nil || st == nil || *st != "pending" {
+		t.Fatalf("transient release with a NUL: %v, %v", st, err)
+	}
+	if j := readJob(t, d, tr); j.Error == nil || *j.Error != "ffmpeg: badframe" {
+		t.Fatalf("transient row: %+v", j)
+	}
+
+	setControl(t, d, `INSERT INTO runner_control (id) VALUES (1) ON CONFLICT (id) DO NOTHING`)
+	m := msg
+	if err := d.SetRunnerUpdateState(ctx, "failed", &m); err != nil {
+		t.Fatalf("update state with a NUL: %v", err)
+	}
+	var stored *string
+	if err := d.pool.QueryRow(ctx, `SELECT runner_update_error FROM runner_control WHERE id = 1`).Scan(&stored); err != nil {
+		t.Fatal(err)
+	}
+	if stored == nil || *stored != "ffmpeg: badframe" {
+		t.Fatalf("runner_update_error = %v", stored)
+	}
+}
+
+// TestIntegrationRunnerCompleteReplayLocksJob: a replay's done-check and its
+// metrics write hold the job row lock together, so a requeue committing in
+// between cannot be followed by the replay recreating the requeued job's
+// metrics. The test's transaction plays the requeue: it locks the done job,
+// the replay blocks on that lock, the "requeue" re-pends the job and deletes
+// its run_metrics, commits — and the replay then finds the claim gone (409),
+// writing nothing.
+func TestIntegrationRunnerCompleteReplayLocksJob(t *testing.T) {
+	d := integrationDB(t, newTestDatabase(t))
+	ctx := context.Background()
+	id, _ := seedJob(t, d, "claimed", 1, ptr("r1"), 0)
+	if res, err := d.CompleteJob(ctx, id, sampleResult("r1")); err != nil || res.AlreadyDone {
+		t.Fatalf("complete: %+v, %v", res, err)
+	}
+
+	requeue, err := d.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = requeue.Rollback(ctx) }()
+	if _, err := requeue.Exec(ctx, `
+		UPDATE transcription_jobs SET status = 'pending', claimed_by = NULL, claimed_at = NULL
+		 WHERE id = $1`, id); err != nil {
+		t.Fatal(err)
+	}
+
+	type outcome struct {
+		res CompleteResult
+		err error
+	}
+	done := make(chan outcome, 1)
+	go func() {
+		replay := sampleResult("r1")
+		replay.Metrics.RunnerHost = ptr("stale-replay")
+		res, err := d.CompleteJob(ctx, id, replay)
+		done <- outcome{res, err}
+	}()
+	select {
+	case o := <-done:
+		t.Fatalf("the replay did not wait for the job row lock: %+v, %v", o.res, o.err)
+	case <-time.After(300 * time.Millisecond):
+	}
+
+	if _, err := requeue.Exec(ctx, `DELETE FROM run_metrics WHERE job_id = $1`, id); err != nil {
+		t.Fatal(err)
+	}
+	if err := requeue.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var o outcome
+	select {
+	case o = <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the replay never returned")
+	}
+	if !errors.Is(o.err, ErrClaimLost) {
+		t.Fatalf("replay after a requeue: %+v, %v (want ErrClaimLost)", o.res, o.err)
+	}
+	if n := countRowsPool(t, d, `SELECT count(*) FROM run_metrics WHERE job_id = $1`, id); n != 0 {
+		t.Fatalf("the replay recreated %d run_metrics rows for a requeued job", n)
+	}
+}
+
 type controlRow struct {
 	Yield     bool
 	YieldAt   *time.Time
