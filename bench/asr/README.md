@@ -1,0 +1,98 @@
+# ASR model bench
+
+Scores candidate ASR models against **ground truth**: the four public-domain books in
+the library (Frankenstein, Dracula, The Picture of Dorian Gray, The Worm Ouroboros),
+read against their Project Gutenberg text. It reports WER/CER, proper-noun recall,
+casing and punctuation F1, RTFx and peak VRAM, plus a side-by-side diff of every error
+region across models.
+
+It is a dev tool. It never writes to the database, and nothing here is deployed.
+`runner/pilot.py` (CONTRACT §1.11) is a different thing: it compares models with
+production, not with the true text, and feeds decide's audio votes.
+
+## Production baseline
+
+`nvidia/parakeet-tdt-1.1b` as stored in `transcripts`, scored over all 111 tracks
+(52.7 h) on 2026-12-01:
+
+| book | WER | name recall | share of errors that are names |
+|---|---|---|---|
+| Frankenstein (PG 84) | 1.2% | 96.0% | 3% |
+| Dracula (PG 345) | 2.3% | 92.5% | 6% |
+| Dorian Gray (PG 174) | 2.1% | 92.8% | 8% |
+| The Worm Ouroboros (PG 67090) | 5.6% | 37.6% | 46% |
+| **all** | **3.2%** (CER 1.0%) | 62.6% | |
+
+Ordinary prose is already near the floor. The fantasy book is where it fails: almost
+half its errors are invented names (`juss → jus`, `corinius → corineus`,
+`gro → grow`, `daha → dahar`). Casing and punctuation F1 are 0: production emits
+neither.
+
+The `core` set (2 whole chapters per book, 4.8 h) gives the same overall numbers
+(3.2% WER, 62% names), so it is the default.
+
+## Workflow
+
+```bash
+# 1. Anywhere with ffmpeg and the books share (stdlib Python only).
+python bench/asr/prepare.py --books-mount /mnt/tank-hdd/media/books --work work/ --set core
+
+# 2. Production's transcripts for the same clips, one row per query.
+python bench/asr/import_prod.py --manifest work/manifest.json --out work/results/prod-parakeet-tdt-1.1b \
+  --psql "kubectl -n earmark exec -i earmark-pg-1 -c postgres -- psql -U postgres -d earmark"
+
+# 3. On the GPU host, once per model (see "Running on desktop-2").
+python run.py --manifest work/manifest.json --out work/results \
+  --backend nemo --model nvidia/parakeet-tdt-0.6b-v2 --tag parakeet-0.6b-v2
+
+# 4. Anywhere: score every results/<tag>/ against the references.
+python bench/asr/score.py --manifest work/manifest.json --results work/results --out work/report
+```
+
+`score.py` writes `report.md`, `report.json` and `diff.html`. All models are scored over
+the same reference range per clip, which is the intersection of what each one aligned
+to. Audible credits and chapter announcements fall outside it and are counted
+separately as `unaligned_hyp_words`.
+
+## Backends
+
+| `--backend` | Models | Default window | Bias with `--bias names` |
+|---|---|---|---|
+| `nemo` | parakeet-tdt-0.6b-v2/v3, parakeet-tdt-1.1b, parakeet-ctc-*, canary-1b-v2 | 300 s | GPU-PB boosting tree, the same recipe as the production runner (key-phrases file, `depth_scaling` 2.0, `--bias-alpha` 2.5) |
+| `salm` | canary-qwen-2.5b | 38 s | names in the prompt |
+| `granite` | granite-speech-4.1-2b, granite-speech-5.0-2b | 60 s | `Keywords: …`, as on the model card |
+| `qwen3` | Qwen3-ASR-1.7B (`qwen-asr` package) | 300 s | `context=` (kwarg unverified; it fails loudly if wrong) |
+
+Every model is cut at the same places: silence midpoints from `prepare.py`, packed up
+to the window length. Differences in the results therefore come from the model, not
+from the cuts.
+
+`--bias names` feeds a model the reference's own proper nouns, the top `--bias-top`
+(default 60) per book. That is an **oracle**. It measures the most that a good per-book
+name list could buy. It does not measure what earmark's `book_metadata.bias_terms`
+would give: those are author, narrator and title tokens, and contain no character
+names.
+
+## Running on desktop-2
+
+There is no SSH and no hand-installs; ansible only, with the user's OK for each GPU
+run.
+
+- **GPU.** Hold the ASR tenant first with `POST http://127.0.0.1:48750/units/earmark-asr/stop`,
+  then release it with `/start`. `start` returns 409 while a game runs, and games always
+  win.
+- **Existing venvs** cover most backends without installing anything. Run `run.py` with
+  their `python.exe`, read-only:
+  - `nemo` → production's `C:\Program Files\earmark-asr\venv` (NeMo 2.7.3).
+  - `granite` → `C:\Program Files\earmark-asr-pilot\venv-granite`.
+  - `salm` → `...\earmark-asr-pilot\venv-canary`.
+- **`qwen3` needs a new venv** (`qwen-asr`). That is a homelab-ansible change.
+- **Audio.** The work dir (`core` is ~520 MB of 16 kHz WAV) is copied over with
+  `win_copy`. `run.py` reads WAV with the stdlib, so no backend venv needs an audio
+  library.
+
+## Tests
+
+```bash
+python -m pytest bench/asr/test_bench.py -v   # stdlib only; also run in CI
+```
