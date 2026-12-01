@@ -54,6 +54,7 @@ MCP_TRANSPORT=http ./earmark mcp  # HTTP transport on :8081
 ./earmark requeue --failed --yes               # retry all failed jobs (same archive semantics)
 ./earmark requeue --reembed "" --yes           # re-embed only (drop chunks, keep findings; e.g. after model/chunk change)
 ./earmark prune-chunks [--yes]                 # delete orphan chunk tails left by a re-chunk (CONTRACT §2.17); run before eval --backfill-*
+./earmark prune-fn-calls [--yes]               # drop the duplicate bodies of cache-hit fn_calls rows (CONTRACT §1.9 "Pruning cache-hit bodies"); --older-than 24h, --batch 5000, --vacuum-every 20000, --no-vacuum
 
 # After any re-chunk, re-anchor findings to the new chunks (dry-run unless --yes;
 # CONTRACT §2.17 "Re-anchoring"):
