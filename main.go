@@ -17,6 +17,7 @@ import (
 	"github.com/jedwards1230/earmark/cmd/models"
 	"github.com/jedwards1230/earmark/cmd/monitor"
 	"github.com/jedwards1230/earmark/cmd/prunechunks"
+	"github.com/jedwards1230/earmark/cmd/prunefncalls"
 	"github.com/jedwards1230/earmark/cmd/reanchor"
 	"github.com/jedwards1230/earmark/cmd/requeue"
 	"github.com/jedwards1230/earmark/cmd/scan"
@@ -43,6 +44,7 @@ func main() {
 	rootCmd.AddCommand(audit.AuditCmd)
 	rootCmd.AddCommand(labels.LabelsCmd)
 	rootCmd.AddCommand(prunechunks.PruneChunksCmd)
+	rootCmd.AddCommand(prunefncalls.PruneFnCallsCmd)
 	rootCmd.AddCommand(batch.BatchCmd)
 	rootCmd.AddCommand(asrpilot.ASRPilotCmd)
 	rootCmd.AddCommand(backfill.BackfillCmd)

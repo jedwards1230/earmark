@@ -568,8 +568,20 @@ CREATE TABLE fn_calls (
 ```
 
 Inserts are `ON CONFLICT DO NOTHING` on the cache index; rows are never
-updated. A cached row is served only when `model_resolved` is the expected
+updated, with one exception (below). A cached row is served only when `model_resolved` is the expected
 model (case and route prefix ignored). Cache hits are logged as their own rows (`cache_hit`, `cached_from`).
+
+A cache-hit row copies both bodies from its `cached_from` row. `earmark
+prune-fn-calls` (dry-run unless `--yes`; CONTRACT §1.9 "Pruning cache-hit
+bodies") overwrites `input` and `output` of successful cache-hit rows older than
+`--older-than` (default 24h) with `{"pruned": "cache_hit; body on cached_from
+row"}`, only while the `cached_from` row is a non-hit row that still has an
+output. It never touches a non-hit row (that would poison the cache slot), never
+changes another column and never deletes: four foreign keys point here
+(`cached_from`, `finding_events.fn_call_id`, `transcript_findings.fn_call_id`,
+`chunk_scan.fn_call_id`). A pruned row's bodies are on its `cached_from` row.
+VACUUM makes the space reusable; shrinking the file is a manual `VACUUM (FULL,
+ANALYZE) fn_calls` in a maintenance window (ACCESS EXCLUSIVE, see CONTRACT).
 
 ### 11. `finding_events` — Finding version history (CONTRACT §2.17)
 

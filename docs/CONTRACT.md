@@ -1780,7 +1780,10 @@ CREATE INDEX fn_calls_recipe_id_idx ON fn_calls (recipe_id, created_at);
 - **Cache.** The partial unique index admits one successful, non-cached row
   per `(fn, prompt_sha256, model_alias, input_sha256)`; that row is the cache
   entry. Writers insert with `ON CONFLICT … DO NOTHING` (`db.InsertFnCall`), so
-  an input is never paid for twice and log rows are never updated.
+  an input is never paid for twice and log rows are never updated — with one
+  documented exception: `earmark prune-fn-calls` overwrites the `input` and
+  `output` of old cache-hit rows (below, "Pruning cache-hit bodies"); no other
+  column and no non-hit row is ever updated.
 - **Serving** (`db.LookupFnCache`) returns that row only when its
   `model_resolved` is the expected model (the registry's `expected_model`,
   else the alias), compared without case or a route prefix
@@ -1789,7 +1792,9 @@ CREATE INDEX fn_calls_recipe_id_idx ON fn_calls (recipe_id, created_at);
   'model_fallback'` and its output kept, which also keeps it out of the cache
   slot; the caller still receives it, flagged as a fallback.
 - **A served call is still logged**, as its own row with `cache_hit = true`
-  and `cached_from` set, so the table counts every call.
+  and `cached_from` set, so the table counts every call. The row copies both
+  bodies from the served row; once pruned (below) it holds a marker instead,
+  and its bodies are read from its `cached_from` row.
 - **Errors** are logged with `error_class` and no output; they are never
   served. `error_class` is a bounded label: the HTTP status (`422`, `429`,
   `503`…), `timeout`, `canceled`, `invalid_reply` (a 200 that does not answer
@@ -1815,6 +1820,58 @@ CREATE INDEX fn_calls_recipe_id_idx ON fn_calls (recipe_id, created_at);
 - `recipe_id` is the call's recipe, registered (insert-if-absent) before the
   row is written. No prompt or completion text is stored outside `input` /
   `output`.
+
+**Pruning cache-hit bodies — `earmark prune-fn-calls`.** A cache-hit row's
+bodies are a byte-for-byte copy of its `cached_from` row's, and nothing reads
+them: `db.LookupFnCache` serves only non-hit rows, the aggregates
+(`recipe_scorecard`, `decide_scorecard`, `db.FnRoleActivity`, `earmark models
+report`) count rows and metadata, and the audit trail (§2.12.2) never serves
+`input`/`output`. On the live database (2026-12-01) 62,980 of 158,669 rows were
+such hits, holding ~51–54 MB of the table's 321 MB. The command overwrites both
+bodies of a row with the marker `{"pruned": "cache_hit; body on cached_from
+row"}` (`db.FnCallPrunedMarker`) when, and only when:
+
+```sql
+c.cache_hit AND c.cached_from IS NOT NULL AND c.error_class IS NULL
+AND c.created_at < <now() - --older-than> AND c.input <> <marker>
+AND EXISTS (SELECT 1 FROM fn_calls s WHERE s.id = c.cached_from
+            AND NOT s.cache_hit AND s.output IS NOT NULL AND s.input <> <marker>)
+```
+
+- **Never a source row, never a delete.** A non-hit row's `output` is the cache
+  entry: NULLing or replacing it would make the lookup miss, and the next paid
+  answer for the key would then be dropped by `ON CONFLICT DO NOTHING` — the
+  slot poisoned for good. Rows are never deleted: `fn_calls.cached_from`,
+  `finding_events.fn_call_id`, `transcript_findings.fn_call_id` and
+  `chunk_scan.fn_call_id` all reference `fn_calls` (`ON DELETE NO ACTION`), and
+  the scorecards count rows. Every metadata column — id, key, model, recipe,
+  tokens, cost, latency, `cache_hit`, `cached_from`, `created_at` — is kept, so
+  every count, cost and the audit trail read the same before and after.
+- **A row that references a pruned hit** (a decide event's `fn_call_id` is
+  the hit row when the decision was served from cache) finds the call's
+  bodies on that row's `cached_from` row.
+- **Dry run by default**: one aggregate — rows and `sum(pg_column_size)` of
+  `input`/`output` per `fn`, the id range, the cutoff — and nothing written.
+  `--yes` applies: `max(id)` and the cutoff (database clock) are pinned at the
+  start, then the walk goes over the primary key in windows of `--batch` ids
+  (default 5000), one short transaction each (`SET LOCAL lock_timeout = '5s'`,
+  `statement_timeout = '30s'`), and runs `VACUUM (ANALYZE) fn_calls` outside a
+  transaction every `--vacuum-every` updated rows (default 20000) and at the end
+  (`--no-vacuum` skips it). `--older-than` defaults to `24h`. Ctrl-C stops
+  between windows; a committed window stays committed, and a re-run skips
+  pruned rows (the marker), so it is idempotent. The report gives rows updated
+  and body bytes before/after (as stored, an estimate) and the table's size.
+- **Space.** The UPDATE plus VACUUM makes the old bodies' space (heap and TOAST)
+  reusable by new rows; the file does not shrink. `pg_repack` / `pg_squeeze` are
+  not available on the CNPG image. Shrinking is an optional **manual
+  maintenance-window step, not part of the CLI**: `VACUUM (FULL, ANALYZE)
+  fn_calls` rewrites the table under an ACCESS EXCLUSIVE lock (est. 10–60 s at
+  ~320 MB). While it runs it blocks every cache lookup and `fn_calls` write
+  (decide, scan and the judge stall), audit reads of `fn_calls`, and the
+  foreign-key checks of inserts into `finding_events`, `transcript_findings`
+  and `chunk_scan`. Run it only when no step run is live
+  (`earmark audit step_runs -f status=running` empty) and nothing is judging,
+  and with a `lock_timeout` so it gives up rather than queue behind a reader.
 
 #### Chunk scan — `chunk_scan`
 
@@ -3241,7 +3298,9 @@ a failed read (`add a --filter or lower --limit` on the statement timeout).
 2. *Mutable and cascading rows.* `finding_events`, `fn_calls` and
    `pipeline_events` are append-only (the retention prune of §1.7 removes
    `heartbeat` and `runner_availability` rows older than 180 days from
-   `pipeline_events`), except that `ON DELETE CASCADE` removes a job's
+   `pipeline_events`; `earmark prune-fn-calls` overwrites `input`/`output` of
+   old cache-hit `fn_calls` rows, §1.9 "Pruning cache-hit bodies" — columns
+   this endpoint never serves, so a served `fn_calls` row reads the same), except that `ON DELETE CASCADE` removes a job's
    `pipeline_events` with the job (§1.7) and a finding's `finding_events` with
    the finding (§2.17). `step_runs` (heartbeat, counters, status) and
    `judge_passes` (status, counts, `finished_at`) are updated in place until

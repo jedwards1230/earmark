@@ -136,8 +136,9 @@ func lookupFnCache(ctx context.Context, q rowScanner, key FnCacheKey, expectedMo
 // insertFnCallSQL logs one call. ON CONFLICT DO NOTHING targets the partial
 // cache index (the predicate must match it for Postgres to infer it): a
 // second successful row for a cached key is dropped, never an update — log
-// rows are immutable. Errored and cache-hit rows are outside the index and
-// always insert.
+// rows are immutable (the one exception, prunefncalls.go, overwrites only the
+// bodies of old cache-hit rows). Errored and cache-hit rows are outside the
+// index and always insert.
 var insertFnCallSQL = `
 	INSERT INTO fn_calls (fn, prompt_version, prompt_sha256, model_alias, model_resolved,
 	                      model_revision, recipe_id, input_sha256, input, output, error_class,
