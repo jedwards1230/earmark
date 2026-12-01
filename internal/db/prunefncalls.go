@@ -231,7 +231,13 @@ func pruneFnCallBodies(ctx context.Context, b txBeginner, cutoff time.Time, afte
 	if err != nil {
 		return FnCallPruneBatch{}, fmt.Errorf("fn_calls prune: begin: %w", err)
 	}
-	defer func() { _ = tx.Rollback(ctx) }()
+	// Roll back on a bounded context of its own: after Ctrl-C the caller's ctx
+	// is already cancelled, and the rollback must still be sent.
+	defer func() {
+		rctx, cancel := context.WithTimeout(context.Background(), batchCloseTimeout)
+		defer cancel()
+		_ = tx.Rollback(rctx)
+	}()
 	for _, set := range []string{pruneFnCallsLockTimeoutSQL, pruneFnCallsStatementTimeoutSQL} {
 		if _, err := tx.Exec(ctx, set); err != nil {
 			return FnCallPruneBatch{}, fmt.Errorf("fn_calls prune: %s: %w", set, err)
