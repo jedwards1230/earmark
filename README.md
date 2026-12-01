@@ -216,17 +216,24 @@ Releases publish a container image to `ghcr.io/jedwards1230/earmark` and a Helm 
 helm install earmark oci://ghcr.io/jedwards1230/charts/earmark
 ```
 
-It renders two Deployments — **ingest** (monitor + worker) and **mcp** (server) — plus an
-Ingress, a Prometheus `PodMonitor`, and optionally a CloudNativePG PostgreSQL cluster
-(`cnpg.enabled`), 1Password `OnePasswordItem` secrets (`secrets.enabled`), and an
-`earmark-eval-backfill` CronJob (`evalBackfill.enabled`, off by default) that runs
+It renders two Deployments — **ingest** (monitor + worker) and **mcp** (server) — and a
+Service, plus a CloudNativePG PostgreSQL cluster `<release>-pg` (`cnpg.enabled`, on by
+default). The Ingress (`ingress.enabled`) and Prometheus `PodMonitor` (`podMonitor.enabled`)
+are opt-in, and so is a `<release>-eval-backfill` CronJob (`evalBackfill.enabled`) that runs
 `earmark eval --backfill-unevaluated --write --limit N` on a schedule — the judging pass for
-decoupled mode (`config.evalInPipeline: false`) — and an `earmark-batch` CronJob
+decoupled mode (`config.evalInPipeline: false`) — and a `<release>-batch` CronJob
 (`batch.enabled`, off by default) that runs the `earmark batch` GPU time-sharing coordinator on
 a schedule (`concurrencyPolicy: Forbid` plus an advisory lock, so a second run exits 0
 untouched). Both reuse the Deployments' image, env
-(`AI_ENDPOINTS`/`AI_ROLES`, the gateway key), security contexts and node placement. The books
-directory is expected as an existing `ReadOnlyMany` PVC named by `booksPvcName`.
+(`AI_ENDPOINTS`/`AI_ROLES`, the gateway key), security contexts and node placement.
+
+The chart creates no Secrets. The database DSN comes from an existing Secret
+(`databaseSecret.name`, default `<release>-pg-credentials`; with `cnpg.enabled` it is also the
+CNPG bootstrap Secret, so it must be `kubernetes.io/basic-auth` with `username`/`password` plus
+the `DATABASE_URL` key), and each optional token (`secrets.*.existingSecret`) turns its feature
+on only when set. Create those Secrets however you like, or ship an ExternalSecret or other
+secrets-manager resource with the release through `extraObjects`. The books directory is
+expected as an existing read-only PVC named by `booksPvcName` (default `<release>-books`).
 [`values.yaml`](deploy/helm/earmark/values.yaml) documents every key inline.
 
 The ASR runner is **not** deployed by this chart — it runs natively on a GPU host.

@@ -53,7 +53,7 @@ func (f *fakeReportStore) RunnerReport(_ context.Context, runner string) (db.Run
 
 var _ runnerReportStore = (*fakeReportStore)(nil)
 
-const fullReport = `{"version":"v1.2.3","runner":"desktop-2","host":"gpu-host","pid":4242,
+const fullReport = `{"version":"v1.2.3","runner":"gpu-1","host":"gpu-host","pid":4242,
 	"startedAt":"2026-12-01T09:00:00.5+00:00",
 	"gpu":{"name":"RTX 5090","vramUsedMb":5120,"vramTotalMb":32607,"utilPercent":87},
 	"lastError":{"message":"boom","at":"2026-12-01T09:05:00+00:00","kind":"job_failed"},
@@ -76,7 +76,7 @@ func TestHeartbeatSelfReportStored(t *testing.T) {
 		t.Fatalf("upserts = %d, want 1", len(f.upserts))
 	}
 	u := f.upserts[0]
-	if u.Runner != "desktop-2" || *u.Version != "v1.2.3" || *u.Host != "gpu-host" || *u.PID != 4242 {
+	if u.Runner != "gpu-1" || *u.Version != "v1.2.3" || *u.Host != "gpu-host" || *u.PID != 4242 {
 		t.Errorf("scalars = %+v", u)
 	}
 	if u.StartedAt == nil || !u.StartedAt.Equal(time.Date(2026, 12, 1, 9, 0, 0, 5e8, time.UTC)) {
@@ -259,7 +259,7 @@ func TestStatusRunnerReportsAdditive(t *testing.T) {
 	f := newFakeReports()
 	started := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
 	f.reports = []db.RunnerReport{{
-		Runner: "desktop-2", Host: ptr("gpu-host"), StartedAt: &started,
+		Runner: "gpu-1", Host: ptr("gpu-host"), StartedAt: &started,
 		GPU:          []byte(`{"name":"RTX 5090","vramUsedMb":1,"vramTotalMb":2,"utilPercent":null}`),
 		LastError:    []byte(`{"message":"boom","at":null,"kind":"claim_loop"}`),
 		LogTailCount: 7, ReportedAt: started.Add(time.Minute), AgeSeconds: 12.5,
@@ -290,7 +290,7 @@ func TestStatusRunnerReportsAdditive(t *testing.T) {
 		t.Error("the status summary must not carry the log lines")
 	}
 	for k, want := range map[string]string{
-		"runner": `"desktop-2"`, "host": `"gpu-host"`, "version": "null", "pid": "null",
+		"runner": `"gpu-1"`, "host": `"gpu-host"`, "version": "null", "pid": "null",
 		"startedAt": `"2026-12-01T09:00:00Z"`, "reportedAt": `"2026-12-01T09:01:00Z"`,
 		"ageSeconds": "12.5", "logTailCount": "7",
 		"gpu":       `{"name":"RTX 5090","vramUsedMb":1,"vramTotalMb":2,"utilPercent":null}`,

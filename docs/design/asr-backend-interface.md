@@ -193,7 +193,7 @@ type ASRServer struct {
 }
 ```
 
-### 4.2 Shareable-repo constraint (NO homelab specifics)
+### 4.2 Shareable-repo constraint (NO deployment specifics)
 
 This is a hard rule and the current code already follows it (`gpu-1`, `example.com`
 placeholders). The design preserves it:
@@ -202,8 +202,8 @@ placeholders). The design preserves it:
   generic placeholders (`gpu-1`, `mac-1`, `cpu-1`, `nvidia/parakeet-...`,
   `http://gpu-1:48750/status`). No real IPs/hostnames.
 - **Real values** (actual hosts, gpu-arbiter URLs, which box runs which family)
-  live **only** in the homelab-k8s helmfile (`repos/homelab-k8s/apps/earmark/`),
-  injected as the `ASR_SERVERS` JSON via Helm `config.asrServers`.
+  live **only** in the operator's own Helm values, injected as the
+  `ASR_SERVERS` JSON via `config.asrServers`.
 - Demo/example data (`internal/mcp/demo.go`) uses generic placeholder servers.
 
 ### 4.3 Helm `values.yaml` (spec only, not implemented here)
@@ -221,7 +221,7 @@ config:
 ```
 
 No template logic change is required (it's pass-through JSON). Document the new
-fields in the values comment. Real per-host values stay in homelab-k8s.
+fields in the values comment. Real per-host values stay in the operator's values.
 
 ## 5. Data model
 
@@ -501,7 +501,7 @@ The smallest first-useful increment. **Ships A/B legibility with zero routing.**
 - New `internal/asr` package: capability enum + parse/validate + label helpers.
 - DB migration: the §5.2 `run_metrics` columns (`ADD COLUMN IF NOT EXISTS`).
 - Config: extend `ASRServer` with `family`/`runtime`/`capabilities`/`languages`.
-- Runner (homelab-ansible, separate repo, same atomic change set per §4 Change
+- Runner (`runner/runner.py`, same atomic change set per §4 Change
   Control): write `asr_family`/`asr_runtime`/`caps_applied`/`caps_skipped_reason`/
   `mean_word_confidence`. Existing NeMo runner: declares `context_biasing` declined
   on TDT (the known-broken case), records `applied=false` + reason.
@@ -522,7 +522,7 @@ Only if/when we want earmark to *steer* work, not just observe it.
 - `internal/asr.Match` ranking (pure, tested).
 - **CONTRACT claim-semantics change (§1.3)** so the runner filters claims by
   advertised capability / target token — **the breaking change**, gets its own
-  contract version + explicit sign-off + atomic 3-repo update.
+  contract version + explicit sign-off + atomic server + runner + values update.
 - **Outcome:** primary + capability-aware fallback. Do not start until 1–2 prove
   the capability data is trustworthy in production.
 
@@ -532,11 +532,11 @@ Phase 1: `docs/CONTRACT.md`, `internal/asr/*` (new), `internal/db/db.go`
 (schema-init ALTERs + runner UPSERT slice + `HostMetrics`/`ServerObservation`
 fields), `internal/config/config.go` (`ASRServer` fields), `.env.example`,
 `deploy/helm/earmark/values.yaml` (comment/schema), `CLAUDE.md` (package note).
-Plus homelab-ansible runner (separate repo) and homelab-k8s `ASR_SERVERS` real
-values (separate repo) — atomic per Change Control.
+Plus `runner/runner.py` and the deployment's `ASR_SERVERS` values — atomic per
+Change Control.
 
 Phase 2: `internal/mcp/servers.go`, `internal/mcp/api.go`, `internal/mcp/demo.go`,
 `internal/mcp/layout.html` (badge CSS), tests; optional `cmd/compare` + `main.go`.
 
 Phase 3: `internal/db/db.go` (`requirements` column + claim filter),
-`internal/asr` (`Match`), `docs/CONTRACT.md` §1.3, runner repo. Breaking.
+`internal/asr` (`Match`), `docs/CONTRACT.md` §1.3, `runner/runner.py`. Breaking.

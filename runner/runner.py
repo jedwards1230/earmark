@@ -77,7 +77,7 @@ Control-plane transport (selected at startup, logged once; never the token):
     Exactly one of the two set fails startup and --self-check.
 
 Environment variables (systemd EnvironmentFile on Linux, the service XML on Windows):
-    EARMARK_API_URL             HTTP API mode: earmark base URL (e.g. https://earmark.lilbro.cloud;
+    EARMARK_API_URL             HTTP API mode: earmark base URL (e.g. https://earmark.example.com;
                                 https only — http:// needs EARMARK_API_ALLOW_HTTP=1; no
                                 credentials, query or fragment; a trailing / is fine;
                                 redirects are not followed)
@@ -816,7 +816,7 @@ class _ApiError(Exception):
     _API_PERMANENT_STATUSES; a 3xx included) classifies as TRANSIENT_DB in
     _classify_failure, so today's DB retry/backoff applies; only 400/413/422
     (a bad request) are permanent. Decided by status code only, never by the
-    body: Traefik replaces 502–504 bodies with an HTML error page."""
+    body: a reverse proxy may replace 502–504 bodies with an HTML error page."""
 
     def __init__(self, message: str, status: int | None, transient: bool) -> None:
         super().__init__(message)
@@ -837,7 +837,7 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 def _api_error_text(raw: bytes) -> str:
     """The server's {"error": "..."} text for a log line, or "" — only ever
-    informational (Traefik's 502–504 HTML is ignored); never used to decide."""
+    informational (a reverse proxy's 502–504 HTML is ignored); never used to decide."""
     try:
         doc = json.loads(raw.decode("utf-8"))
     except (ValueError, UnicodeDecodeError):

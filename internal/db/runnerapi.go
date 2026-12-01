@@ -9,9 +9,8 @@ package db
 // in either order. The server's schema is always current (it migrates on
 // start), so none of the runner's "column missing" fallbacks are carried over.
 //
-// The gpu-arbiter gate's resume transition (homelab-ansible
-// roles/asr_runner_windows/templates/gpu_gate.py.j2) is ported the same way:
-// ArbiterResume.
+// The gpu-arbiter gate's resume transition (the GPU gate script that runs
+// beside the ASR runner) is ported the same way: ArbiterResume.
 
 import (
 	"bytes"

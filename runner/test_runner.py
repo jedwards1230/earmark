@@ -5326,7 +5326,7 @@ class ApiRequestTests(_APITestCase):
         # Everything else — a redirect (never followed), auth, a
         # missing/unsupported route mid-rollout, 5xx — is TRANSIENT_DB, like a
         # rotated DB password in direct-Postgres mode.
-        html = b"<html><body>Bad Gateway</body></html>"  # Traefik custom-errors
+        html = b"<html><body>Bad Gateway</body></html>"  # a reverse proxy's custom error page
         cases = [
             (502, html, runner.TRANSIENT_DB),
             (503, {"error": "runner API token not configured"}, runner.TRANSIENT_DB),

@@ -7,7 +7,7 @@ import (
 
 // These cases are not hypothetical. They are verbatim captures of what real
 // judge models returned when probed with earmark's own system prompt against
-// the live Ollama endpoint on desktop-2 (2026-08-18). They exist because the
+// a live Ollama endpoint. They exist because the
 // synthetic tests in anchor_test.go prove the ladder is *internally*
 // consistent, while these prove it survives what models actually emit.
 //

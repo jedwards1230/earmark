@@ -29,7 +29,8 @@ info:
     **Auth.** Read operations are always open. Mutating operations require
     `Authorization: Bearer <CONTROL_API_TOKEN>` (compared in constant time) and
     **fail closed with 503 when the server has no token configured** — see the
-    per-operation responses. This is layered on a LAN-only ingress.
+    per-operation responses. Reads are unauthenticated: expose the server on a
+    trusted network only.
 
 
     **ASR runner API.** The `/api/v1/asr/*` operations (tag `asr`) are a
@@ -603,8 +604,8 @@ paths:
             schema: { $ref: "#/components/schemas/ASRHeartbeatRequest" }
             example:
               version: "v0.60.0"
-              runner: "desktop-2"
-              host: "desktop-2"
+              runner: "gpu-1"
+              host: "gpu-1"
               pid: 4242
               startedAt: "2026-12-01T09:00:00+00:00"
               gpu: { name: "NVIDIA GeForce RTX 5090", vramUsedMb: 5120, vramTotalMb: 32607, utilPercent: 87 }
@@ -705,7 +706,7 @@ paths:
         content:
           application/json:
             schema: { $ref: "#/components/schemas/ASRRunnerRequest" }
-            example: { runner: "desktop-2" }
+            example: { runner: "gpu-1" }
       responses:
         "200":
           description: The claim outcome.
