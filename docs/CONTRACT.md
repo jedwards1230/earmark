@@ -701,7 +701,8 @@ works for DB-mode and HTTP-mode runners alike because it is **materialised in
 - **Ownership — an operator request wins.** The operator writes
   (`POST /api/v1/runner/update`, `/actions/runner-update`) set
   `desired_runner_version_source = 'operator'`; a clear sets the version **and** the
-  source to `NULL` (state `idle`). The follower writes only when
+  source to `NULL` (state `idle`, except mid-attempt — see "Never mid-attempt"). The
+  follower writes only when
   1. no version is desired (`desired_runner_version` NULL/empty — never set, or
      cleared), or
   2. the desired version is the follower's own (`source = 'follow'`) **and** the
@@ -715,7 +716,9 @@ works for DB-mode and HTTP-mode runners alike because it is **materialised in
   twice: once the follower's target ends `failed` (or `success`) no tick touches it
   until the server's release changes or an operator requests something. **Clearing
   re-arms following**: the clear empties the request, so the next tick (≤ 60 s)
-  requests the server tag again — the same tag that just failed included. That is
+  requests the server tag again — the same tag that just failed included (a clear
+  while an attempt is in flight re-arms following only once that attempt is past the
+  in-flight bound — see "Never mid-attempt"). That is
   deliberate: with following on, "clear" is the operator's "retry the server release",
   not a dismissal. To stop the runner from following, pin a version (or turn
   `RUNNER_FOLLOW_SERVER_VERSION` off) instead of clearing.
@@ -727,7 +730,18 @@ works for DB-mode and HTTP-mode runners alike because it is **materialised in
   that dies mid-update never stamps `success` / `failed`), so a stale `updating` does
   not block following forever. Together with the target-scoped stamps above, a release
   landing mid-attempt is requested once the attempt ends, and a failure of the old
-  target never marks the new one.
+  target never marks the new one. **A clear does not lift the guard.** A clear cannot
+  stop an attempt the runner already started (it has read its target and is fetching /
+  swapping), so `ClearRunnerUpdate` empties the request and its source but, while the
+  `updating` stamp is younger than the bound, keeps it — `runner_update_state` stays
+  `updating` and `runner_update_at` keeps the attempt's own timestamp (otherwise
+  `idle` and `now()`, as before). The follower therefore writes nothing into the
+  emptied request mid-swap. The attempt's closing stamp is target-scoped and the
+  request is now empty, so it does not land; following resumes (≤ 60 s) once the
+  stamp ages past the bound, i.e. at most 15 minutes after the attempt started.
+  Meanwhile the API reports `state: updating` with no desired version (the Models page
+  shows no update line without a desired version). An operator **request** (not a
+  clear) mid-attempt still overrides as before — it sets `requested` outright.
 - **Forward only.** Replacing its own target only with a *newer* release keeps two
   replicas of different versions (a rolling update) from flapping the runner between
   them. Rolling the server back therefore does **not** roll the runner back; pin the

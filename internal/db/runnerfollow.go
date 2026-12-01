@@ -58,6 +58,20 @@ var (
 		  FROM runner_control WHERE id = 1`, fmt.Sprintf(updateInFlightSQL, 1))
 	followRunnerVersionSQL = followRunnerVersionBase + `
 	   AND NOT ` + fmt.Sprintf(updateInFlightSQL, 4)
+	// clearRunnerUpdateSQL (ClearRunnerUpdate) empties the request and its
+	// owner; the state resets to 'idle' unless an attempt is in flight, whose
+	// 'updating' stamp (state and timestamp) it keeps so the follower's guard
+	// still holds. SET expressions all read the pre-update row.
+	clearRunnerUpdateSQL = fmt.Sprintf(`
+		UPDATE runner_control
+		SET desired_runner_version = NULL,
+		    desired_runner_version_source = NULL,
+		    runner_update_state = CASE WHEN %[1]s THEN runner_control.runner_update_state ELSE 'idle' END,
+		    runner_update_error = NULL,
+		    runner_update_at = CASE WHEN %[1]s THEN runner_control.runner_update_at ELSE now() END,
+		    updated_at = now(),
+		    updated_by = $1
+		WHERE id = 1`, fmt.Sprintf(updateInFlightSQL, 2))
 )
 
 // RunnerDesiredVersion reads the desired runner version, its source and

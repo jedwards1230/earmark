@@ -164,8 +164,10 @@ follow target that failed is not requested again automatically until the
 server's release changes — clearing the request re-arms following, which is how
 you retry it. The runner's update-state stamps carry the target they belong to,
 so an attempt at a target the server replaced meanwhile never marks the new
-one, and the server does not replace a target while an attempt is in flight
-(CONTRACT §1.4 "Following the server version").
+one, and the server does not replace a target while an attempt is in flight —
+a clear made mid-attempt keeps the `updating` state, so following resumes only
+once that attempt is past the 15-minute in-flight bound (CONTRACT §1.4
+"Following the server version").
 
 **Try a pull request's runner** — pin the PR head's full 40-character commit
 SHA (branch names contain `/`, which the runner's ref check refuses):

@@ -56,20 +56,23 @@ const tickTimeout = 10 * time.Second
 
 // releaseRe matches a release build's version: the release workflow stamps
 // X.Y.Z (the image tag); the git tag is vX.Y.Z. Anything else — "dev", a
-// "-dirty" or pre-release suffix, a commit SHA — is not a release.
+// "-dirty" or pre-release suffix, a commit SHA — is not a release. The regexp
+// alone admits components too large for uint64; parseTag rejects those, and
+// ReleaseTag goes through it so every tag it accepts is one newer can compare.
 var releaseRe = regexp.MustCompile(`^v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$`)
 
 // ReleaseTag returns the git tag ("vX.Y.Z") for a release build's version, or
 // ok=false when version is not a release (a dev or dirty build).
 func ReleaseTag(version string) (tag string, ok bool) {
 	v := strings.TrimSpace(version)
-	if !releaseRe.MatchString(v) {
+	if _, ok := parseTag(v); !ok {
 		return "", false
 	}
 	return "v" + strings.TrimPrefix(v, "v"), true
 }
 
-// parseTag splits a release tag into its three numbers.
+// parseTag splits a release tag into its three numbers; ok=false when tag is
+// not X.Y.Z / vX.Y.Z or a component overflows uint64.
 func parseTag(tag string) ([3]uint64, bool) {
 	m := releaseRe.FindStringSubmatch(strings.TrimSpace(tag))
 	if m == nil {
@@ -174,10 +177,19 @@ func Run(ctx context.Context, st Store, serverVersion string, interval time.Dura
 
 	var lastErr string
 	tick := func() {
+		if ctx.Err() != nil {
+			// Shutting down: a tick that fired alongside ctx.Done() (select
+			// picks either) does no work.
+			return
+		}
 		tctx, cancel := context.WithTimeout(ctx, tickTimeout)
 		defer cancel()
 		wrote, err := Tick(tctx, st, tag)
 		switch {
+		case err != nil && ctx.Err() != nil:
+			// Cancelled mid-tick: a clean shutdown, not a failure to report.
+			// (The tick's own timeout leaves ctx alive and is logged below.)
+			return
 		case err != nil:
 			if err.Error() != lastErr {
 				lastErr = err.Error()

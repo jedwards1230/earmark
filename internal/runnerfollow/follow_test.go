@@ -1,13 +1,16 @@
 package runnerfollow
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/jedwards1230/earmark/internal/db"
+	elog "github.com/jedwards1230/earmark/internal/log"
 )
 
 func sp(s string) *string { return &s }
@@ -31,6 +34,10 @@ func TestReleaseTag(t *testing.T) {
 		{"01.2.3", "", false},
 		{"vv1.2.3", "", false},
 		{"9f1c2d3e4b5a69788796a5b4c3d2e1f001122334", "", false}, // a SHA is never the server's follow tag
+		{"18446744073709551615.0.0", "v18446744073709551615.0.0", true}, // max uint64 still compares
+		{"18446744073709551616.0.0", "", false},                         // overflows uint64: newer could never compare it
+		{"v1.99999999999999999999.0", "", false},
+		{"1.2.99999999999999999999", "", false},
 	} {
 		t.Run(tc.in, func(t *testing.T) {
 			got, ok := ReleaseTag(tc.in)
@@ -84,12 +91,23 @@ type fakeRow struct {
 	staleUpdating     bool
 	reads, writes     int
 	readErr, writeErr error
+	// onRead, when set, runs at the start of every read (outside the lock);
+	// a non-nil error is returned as the read's.
+	onRead func(ctx context.Context) error
 	// interfere runs between the follower's read and its write (a concurrent
 	// operator request or another replica's tick).
 	interfere func(r *fakeRow)
 }
 
-func (r *fakeRow) RunnerDesiredVersion(context.Context) (db.RunnerDesired, error) {
+func (r *fakeRow) RunnerDesiredVersion(ctx context.Context) (db.RunnerDesired, error) {
+	if r.onRead != nil {
+		if err := r.onRead(ctx); err != nil {
+			r.mu.Lock()
+			r.reads++
+			r.mu.Unlock()
+			return db.RunnerDesired{}, err
+		}
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.reads++
@@ -131,7 +149,14 @@ func (r *fakeRow) operatorSet(v string) {
 	r.desired, r.source, r.state = sp(v), sp(db.RunnerVersionSourceOperator), sp("requested")
 }
 
-func (r *fakeRow) operatorClear() { r.desired, r.source, r.state = nil, nil, sp("idle") }
+// operatorClear empties the request; like ClearRunnerUpdate it keeps an
+// in-flight 'updating' stamp (a clear cannot stop a started attempt).
+func (r *fakeRow) operatorClear() {
+	r.desired, r.source = nil, nil
+	if !r.inFlight() {
+		r.state, r.staleUpdating = sp("idle"), false
+	}
+}
 
 // runnerStamp mirrors db.SetRunnerUpdateState: a stamp carrying the target it
 // belongs to applies only while that target is still desired; nil is a legacy
@@ -395,5 +420,136 @@ func TestTickReplacementVersusAttempt(t *testing.T) {
 			t.Fatal("the compare-and-set ignored an attempt that started meanwhile")
 		}
 		want(t, r, "v1.0.0", "follow", "updating")
+	})
+}
+
+// TestTickClearMidAttempt: a clear while the runner is mid-attempt empties the
+// request but keeps the 'updating' stamp, so the follower does not request a
+// new target under a swap in progress; following resumes once the attempt is
+// past the in-flight bound (the runner's target-scoped closing stamp no longer
+// matches the emptied request, so the bound is what ends the wait).
+func TestTickClearMidAttempt(t *testing.T) {
+	r := &fakeRow{}
+	tick(t, r, "v1.0.0")
+	r.runnerStamp("updating", sp("v1.0.0"))
+	r.operatorClear()
+	if !eq(r.desired, nil) || !eq(r.source, nil) || deref(r.state) != "updating" {
+		t.Fatalf("after a mid-attempt clear: (%s, %s, %s), want (<nil>, <nil>, updating)",
+			deref(r.desired), deref(r.source), deref(r.state))
+	}
+	for _, tag := range []string{"v1.0.0", "v1.1.0"} {
+		if tick(t, r, tag) {
+			t.Fatalf("the clear let the follower request %s mid-attempt", tag)
+		}
+	}
+	if r.runnerStamp("success", sp("v1.0.0")) {
+		t.Fatal("the cleared attempt's stamp applied to an emptied request")
+	}
+	r.staleUpdating = true // the attempt ages past db.RunnerUpdateInFlightBound
+	if !tick(t, r, "v1.1.0") {
+		t.Fatal("following did not resume once the attempt was past the bound")
+	}
+	want(t, r, "v1.1.0", "follow", "requested")
+
+	// Not in flight, a clear resets to idle as before.
+	r.runnerStamp("failed", sp("v1.1.0"))
+	r.operatorClear()
+	if deref(r.state) != "idle" {
+		t.Fatalf("state after a clear with no attempt in flight = %s, want idle", deref(r.state))
+	}
+}
+
+// syncBuffer is a goroutine-safe log sink.
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func captureLog(t *testing.T) *syncBuffer {
+	t.Helper()
+	b := &syncBuffer{}
+	elog.SetOutput(b)
+	t.Cleanup(func() { elog.SetOutput(nil) })
+	return b
+}
+
+const tickFailedMsg = "runner follow tick failed"
+
+// runUntil starts Run with a long interval (only the startup tick), waits for
+// ready, cancels, and waits for Run to return.
+func runUntil(t *testing.T, ctx context.Context, cancel context.CancelFunc, r *fakeRow, ready <-chan struct{}) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() {
+		Run(ctx, r, "0.50.28", time.Hour)
+		close(done)
+	}()
+	if ready != nil {
+		select {
+		case <-ready:
+		case <-time.After(5 * time.Second):
+			t.Fatal("the startup tick never read")
+		}
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Run did not stop on cancel")
+	}
+}
+
+// TestRunShutdownIsNotAnError: a tick cancelled mid-flight by shutdown logs
+// nothing at Error level; a tick that fails while the server runs still does.
+func TestRunShutdownIsNotAnError(t *testing.T) {
+	t.Run("cancelled mid-tick", func(t *testing.T) {
+		logs := captureLog(t)
+		reading := make(chan struct{})
+		var once sync.Once
+		r := &fakeRow{onRead: func(ctx context.Context) error {
+			once.Do(func() { close(reading) })
+			<-ctx.Done()
+			return ctx.Err()
+		}}
+		ctx, cancel := context.WithCancel(context.Background())
+		runUntil(t, ctx, cancel, r, reading)
+		if strings.Contains(logs.String(), tickFailedMsg) {
+			t.Fatalf("a clean shutdown logged a tick failure:\n%s", logs.String())
+		}
+	})
+	t.Run("a real failure is still logged", func(t *testing.T) {
+		logs := captureLog(t)
+		reading := make(chan struct{})
+		var once sync.Once
+		r := &fakeRow{onRead: func(context.Context) error {
+			once.Do(func() { close(reading) })
+			return errors.New("boom")
+		}}
+		ctx, cancel := context.WithCancel(context.Background())
+		runUntil(t, ctx, cancel, r, reading)
+		if !strings.Contains(logs.String(), tickFailedMsg) {
+			t.Fatalf("a failed tick was not logged:\n%s", logs.String())
+		}
+	})
+	t.Run("no tick after cancellation", func(t *testing.T) {
+		r := &fakeRow{}
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		runUntil(t, ctx, cancel, r, nil)
+		if r.reads != 0 {
+			t.Fatalf("reads = %d after cancellation, want 0", r.reads)
+		}
 	})
 }

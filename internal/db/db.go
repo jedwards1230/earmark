@@ -2670,18 +2670,15 @@ func (db *DB) SetDesiredRunnerVersion(ctx context.Context, version, by string) e
 // clear/abort affordance after a success or to dismiss a failure. Clearing also
 // drops the ownership marker, so a server following its own release tag
 // (RUNNER_FOLLOW_SERVER_VERSION) requests that tag again on its next tick.
+//
+// A clear cannot stop an attempt the runner has already started, so while one
+// is in flight (an 'updating' stamp younger than RunnerUpdateInFlightBound) the
+// clear keeps that stamp — runner_update_state and runner_update_at — and only
+// empties the request: the follower's in-flight guard still holds, so it does
+// not request a new target mid-swap; it re-requests once the attempt ages past
+// the bound (CONTRACT §1.4 "Following the server version").
 func (db *DB) ClearRunnerUpdate(ctx context.Context, by string) error {
-	_, err := db.pool.Exec(ctx, `
-		UPDATE runner_control
-		SET desired_runner_version = NULL,
-		    desired_runner_version_source = NULL,
-		    runner_update_state = 'idle',
-		    runner_update_error = NULL,
-		    runner_update_at = now(),
-		    updated_at = now(),
-		    updated_by = $1
-		WHERE id = 1
-	`, by)
+	_, err := db.pool.Exec(ctx, clearRunnerUpdateSQL, by, RunnerUpdateInFlightBound.Seconds())
 	if err != nil {
 		return fmt.Errorf("clear runner update: %w", err)
 	}

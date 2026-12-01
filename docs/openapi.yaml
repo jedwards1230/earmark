@@ -457,7 +457,9 @@ paths:
 
 
         An empty or omitted `version` **clears** the request (resets the update
-        state). The body is decoded with unknown fields rejected; malformed JSON
+        state to `idle` — unless the runner is mid-attempt, whose `updating`
+        state is kept so the server does not request a new target under the
+        swap; CONTRACT §1.4 "Following the server version"). The body is decoded with unknown fields rejected; malformed JSON
         is a 400.
 
 

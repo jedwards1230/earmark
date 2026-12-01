@@ -414,6 +414,63 @@ func TestIntegrationFollowVersusRunnerAttempt(t *testing.T) {
 		wantRow(t, conn, "v1.1.0", "follow", "requested")
 	})
 
+	t.Run("a clear mid-attempt keeps the follower out", func(t *testing.T) {
+		d, conn := integrationDB(t)
+		mustTick(t, d, "v1.0.0")
+		stamp(t, d, "updating", "v1.0.0", nil)
+		started := readRow(t, conn).UpdateAt
+		if err := d.ClearRunnerUpdate(ctx, "dashboard"); err != nil {
+			t.Fatal(err)
+		}
+		// The request and its owner are gone; the attempt's stamp is not.
+		r := readRow(t, conn)
+		if r.Desired != nil || r.Source != nil || deref(r.State) != "updating" {
+			t.Fatalf("after a mid-attempt clear: (%s, %s, %s), want (<nil>, <nil>, updating)",
+				deref(r.Desired), deref(r.Source), deref(r.State))
+		}
+		if started == nil || r.UpdateAt == nil || !r.UpdateAt.Equal(*started) {
+			t.Fatalf("runner_update_at moved from %v to %v: the clear restarted the in-flight bound", started, r.UpdateAt)
+		}
+		if deref(r.UpdatedBy) != "dashboard" {
+			t.Fatalf("updated_by = %s, want dashboard", deref(r.UpdatedBy))
+		}
+		for _, tag := range []string{"v1.0.0", "v1.1.0"} {
+			if mustTick(t, d, tag) {
+				t.Fatalf("the clear let the follower request %s mid-attempt", tag)
+			}
+		}
+		// The attempt's own closing stamp is target-scoped and the request is
+		// empty, so it does not apply; the bound ends the wait.
+		if stamp(t, d, "success", "v1.0.0", nil) {
+			t.Fatal("the cleared attempt's stamp applied to an emptied request")
+		}
+		exec(t, conn, `UPDATE runner_control SET runner_update_at = now() - $1 * interval '1 second'`,
+			(db.RunnerUpdateInFlightBound + time.Minute).Seconds())
+		if !mustTick(t, d, "v1.1.0") {
+			t.Fatal("following did not resume once the attempt was past the bound")
+		}
+		wantRow(t, conn, "v1.1.0", "follow", "requested")
+	})
+
+	t.Run("a clear over a stale updating resets to idle", func(t *testing.T) {
+		d, conn := integrationDB(t)
+		mustTick(t, d, "v1.0.0")
+		stamp(t, d, "updating", "v1.0.0", nil)
+		exec(t, conn, `UPDATE runner_control SET runner_update_at = now() - $1 * interval '1 second'`,
+			(db.RunnerUpdateInFlightBound + time.Minute).Seconds())
+		if err := d.ClearRunnerUpdate(ctx, "api"); err != nil {
+			t.Fatal(err)
+		}
+		r := readRow(t, conn)
+		if r.Desired != nil || r.Source != nil || deref(r.State) != "idle" {
+			t.Fatalf("after clearing a crashed attempt: (%s, %s, %s), want (<nil>, <nil>, idle)",
+				deref(r.Desired), deref(r.Source), deref(r.State))
+		}
+		if r.UpdateAt == nil || time.Since(*r.UpdateAt) > time.Minute {
+			t.Fatalf("runner_update_at = %v, want restamped by the clear", r.UpdateAt)
+		}
+	})
+
 	t.Run("legacy runner without version writes unconditionally", func(t *testing.T) {
 		d, conn := integrationDB(t)
 		mustTick(t, d, "v1.0.0")
