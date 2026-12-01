@@ -529,7 +529,7 @@ func TestIntegrationRunnerCompleteNUL(t *testing.T) {
 	r.Segments = []byte(`[{"id":0,"start":0.10,"end":1.5,"text":"hello world",` +
 		`"words":[{"word":"hel\u0000lo","start":0.10,"end":0.5},{"wo\u0000rd":"world","start":0.6,"end":1.5}]}]`)
 	r.ASRParams = []byte(`{"beam":4,"note":"\u0000"}`)
-	r.Metrics.RunnerHost = ptr("desk\x00top-2")
+	r.Metrics.RunnerHost = ptr("gpu\x00-1")
 	r.Metrics.CapsApplied = []byte(`{"word_timestamps\u0000":true}`)
 
 	res, err := d.CompleteJob(ctx, id, r)
