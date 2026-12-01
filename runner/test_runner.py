@@ -6471,6 +6471,21 @@ class SelfReportHeartbeatTests(_SelfReportCase, _APITestCase):
                          ["before", "cannot open /media/bad?name.m4b", "after"])
         self.assertEqual(b["lastError"]["message"], "job j: ?")
 
+    def test_a_lone_surrogate_in_identity_or_gpu_name_does_not_drop_the_report(self) -> None:
+        # RUNNER_IDENTITY and the GPU name come from the environment / driver;
+        # a lone surrogate there must not make the report unserializable.
+        with mock.patch.object(runner, "RUNNER_IDENTITY", "gpu-host\udcff"), \
+                mock.patch.object(runner, "_gpu_from_torch",
+                                  return_value={"name": "RTX\udcff", "vramUsedMb": 1.0,
+                                                "vramTotalMb": 2.0, "utilPercent": 3.0}), \
+                mock.patch.dict(runner._gpu_cache, {"at": None, "value": None}):
+            runner.log.warning("still here")
+            runner._runner_heartbeat(self.conn)
+        b = self.body()
+        self.assertEqual(b["runner"], "gpu-host?")
+        self.assertEqual(b["gpu"]["name"], "RTX?")
+        self.assertEqual(b["logTail"][-1]["message"], "still here")
+
     def test_a_warning_during_the_heartbeat_does_not_recurse(self) -> None:
         # A 401 makes _status_error log a WARNING (the auth hint) while the
         # heartbeat request is in flight; the ring records it, nothing re-sends.

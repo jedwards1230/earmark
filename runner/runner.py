@@ -2181,10 +2181,12 @@ def _self_report() -> dict[str, Any]:
     last_error = _last_error_snapshot()
     if last_error is not None:
         last_error = {k: _report_text(v) for k, v in last_error.items()}
-    logs = [dict(r, message=_report_text(r.get("message", ""))) for r in _log_ring.snapshot()]
+    logs = [dict(r, message=_report_text(r.get("message", "")),
+                 logger=_report_text(r.get("logger", ""), 200))
+            for r in _log_ring.snapshot()]
     logs = logs[-REPORT_MAX_LOG_RECORDS:]
     report: dict[str, Any] = {
-        "runner": RUNNER_IDENTITY,
+        "runner": _report_text(RUNNER_IDENTITY, 200),
         "host": _report_text(socket.gethostname(), 255),
         "pid": os.getpid(),
         "startedAt": RUNNER_STARTED_AT,
