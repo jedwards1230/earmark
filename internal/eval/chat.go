@@ -2,11 +2,13 @@ package eval
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"net/http"
 	neturl "net/url"
@@ -119,6 +121,9 @@ func parseChatOptions(opts map[string]string) (chatParams, error) {
 	var p chatParams
 	for k, raw := range opts {
 		v := strings.TrimSpace(raw)
+		if StepOwnedOptions[k] {
+			continue // read by the step that owns it, never forwarded
+		}
 		switch k {
 		case optionAPIKey:
 			continue
@@ -149,6 +154,16 @@ func parseChatOptions(opts map[string]string) (chatParams, error) {
 		}
 	}
 	return p, nil
+}
+
+// StepOwnedOptions are chat-endpoint option keys a step reads itself rather
+// than forwarding into the request body: the lexicon step's web-search switch
+// (CONTRACT §2.21). Skipped by every chat client built here — the judge's
+// included, so a chat endpoint shared by the eval and lexicon roles never sends
+// "web_search": true to the judge's provider.
+var StepOwnedOptions = map[string]bool{
+	"web_search":              true,
+	"web_search_context_size": true,
 }
 
 // optionValue decodes an unknown option's string as a JSON number, boolean,
@@ -305,6 +320,93 @@ func withThinkingControls(cfg chatConfig, src EvalEndpointSource) (ChatClient, e
 		cfg.Params.Temperature = &temp
 	}
 	return newOpenAIChatClient(cfg), nil
+}
+
+// StructuredChatConfig configures the chat client for a step other than the
+// judge (internal/lexicon): the same OpenAI-compatible client, request rules
+// and fail-closed reply checks, with the caller's reply schema.
+type StructuredChatConfig struct {
+	BaseURL string
+	Model   string
+	APIKey  string
+	// Options are the endpoint's AI_ENDPOINTS options, parsed exactly as the
+	// judge parses them (parseChatOptions): temperature / top_p / max_tokens,
+	// reserved keys refused, StepOwnedOptions skipped, the rest forwarded.
+	Options map[string]string
+	// Setting is the step's model-setting layer (reasoning_effort,
+	// chat_template_kwargs, temperature). The judge's EVAL_* env vars are NOT
+	// read: they are the judge's deployment-wide defaults, not this step's.
+	Setting JudgeSetting
+	// Step names the setting in error messages ("lexicon").
+	Step string
+	// SchemaName / Schema pin the reply (response_format json_schema, strict).
+	SchemaName string
+	Schema     any
+	// DefaultMaxTokens is max_tokens when the options set none (<= 0 →
+	// the judge's default).
+	DefaultMaxTokens int
+	// Extra are request fields the caller sets (e.g. web_search_options).
+	// They win over forwarded endpoint options of the same name and never
+	// replace a field the client sets itself.
+	Extra map[string]any
+}
+
+// StructuredChatClient is the chat client NewStructuredChatClient builds.
+type StructuredChatClient interface {
+	// Model is the requested model id.
+	Model() string
+	// CompleteWithModel sends one system+user exchange. An unusable reply —
+	// empty, thinking-only, truncated or refused — is an error, never content.
+	CompleteWithModel(ctx context.Context, system, user string) (Completion, error)
+	// RequestParams reports every request field besides the prompt that
+	// shapes the reply.
+	RequestParams() map[string]any
+}
+
+// NewStructuredChatClient builds the judge's chat client for another step's
+// reply schema. The base URL gets the same scheme/host guard as the judge's.
+func NewStructuredChatClient(cfg StructuredChatConfig) (StructuredChatClient, error) {
+	cfg.BaseURL, cfg.Model = strings.TrimSpace(cfg.BaseURL), strings.TrimSpace(cfg.Model)
+	if cfg.BaseURL == "" || cfg.Model == "" {
+		return nil, errors.New("chat endpoint is missing baseURL or model")
+	}
+	if err := validateBaseURL(cfg.BaseURL); err != nil {
+		return nil, err
+	}
+	if cfg.Schema == nil || strings.TrimSpace(cfg.SchemaName) == "" {
+		return nil, errors.New("a structured chat client needs a reply schema and its name")
+	}
+	params, err := parseChatOptions(cfg.Options)
+	if err != nil {
+		return nil, err
+	}
+	step := cmp.Or(strings.TrimSpace(cfg.Step), "step")
+	t, err := resolveThinking(cfg.Model, cfg.Setting, thinkingLayers{step: step})
+	if err != nil {
+		return nil, err
+	}
+	if tp := cfg.Setting.Temperature; tp != nil {
+		if *tp < 0 || math.IsNaN(*tp) || math.IsInf(*tp, 0) {
+			return nil, fmt.Errorf("%s model setting param temperature must be a non-negative number, got %v", step, *tp)
+		}
+		temp := *tp
+		params.Temperature = &temp
+	}
+	if params.MaxTokens <= 0 && cfg.DefaultMaxTokens > 0 {
+		params.MaxTokens = cfg.DefaultMaxTokens
+	}
+	if len(cfg.Extra) > 0 {
+		extra := make(map[string]any, len(params.Extra)+len(cfg.Extra))
+		maps.Copy(extra, params.Extra)
+		maps.Copy(extra, cfg.Extra)
+		params.Extra = extra
+	}
+	c := newOpenAIChatClient(chatConfig{BaseURL: cfg.BaseURL, Model: cfg.Model, APIKey: cfg.APIKey, Thinking: t, Params: params})
+	c.responseFormat = &responseFormat{
+		Type:       "json_schema",
+		JSONSchema: &jsonSchema{Name: cfg.SchemaName, Strict: true, Schema: cfg.Schema},
+	}
+	return c, nil
 }
 
 // validateBaseURL requires a parseable http/https URL with a host, rejecting
