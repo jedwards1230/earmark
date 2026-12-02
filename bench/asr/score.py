@@ -296,7 +296,8 @@ def main(argv: list[str] | None = None) -> int:
 
     report = {
         "models": {m: {**totals[m].summary(),
-                       "peak_vram_mib": runs[m].get("peak_reserved_mib"),
+                       # torch backends report their own process; nemotron the whole card.
+                       "peak_vram_mib": runs[m].get("peak_reserved_mib") or runs[m].get("peak_card_used_mib"),
                        "model": runs[m].get("model"), "params": runs[m].get("params")}
                    for m in models},
         "per_book": {m: {b: c.summary() for b, c in per_book[m].items()} for m in models},
