@@ -4672,6 +4672,7 @@ var resetSQL = `
 	DROP VIEW     IF EXISTS decide_scorecard;
 	DROP VIEW     IF EXISTS recipe_scorecard;
 	DROP VIEW     IF EXISTS finding_label_current;
+	DROP TABLE    IF EXISTS book_lexicons       CASCADE;
 	DROP TABLE    IF EXISTS runner_reports      CASCADE;
 	DROP TABLE    IF EXISTS finding_asr_votes   CASCADE;
 	DROP TABLE    IF EXISTS pilot_texts         CASCADE;
@@ -4704,6 +4705,7 @@ var resetSQL = `
 	DROP FUNCTION IF EXISTS transcript_findings_keep_origin()     CASCADE;
 	DROP FUNCTION IF EXISTS model_setting_events_append_only()    CASCADE;
 	DROP FUNCTION IF EXISTS finding_labels_append_only()          CASCADE;
+	DROP FUNCTION IF EXISTS book_lexicons_append_only()           CASCADE;
 	DROP FUNCTION IF EXISTS finding_correction_key(TEXT, TEXT, TEXT) CASCADE;
 	DROP TABLE    IF EXISTS goose_db_version;
 `

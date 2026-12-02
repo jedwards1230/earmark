@@ -1,0 +1,300 @@
+package mcp
+
+// Book lexicon API (CONTRACT §2.21, §2.12): POST /api/v1/books/lexicon asks
+// the configured provider for a book's term list and stores it (unless
+// dry_run); GET /api/v1/books/lexicon reads a book's current one. The
+// generation is synchronous — one model call, minutes with web search — and
+// one runs at a time: a second POST while one is in flight is a 429, so a
+// retrying client cannot stack paid calls.
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/url"
+	"strings"
+	"sync/atomic"
+	"time"
+
+	"github.com/jedwards1230/earmark/internal/config"
+	"github.com/jedwards1230/earmark/internal/db"
+	"github.com/jedwards1230/earmark/internal/eval"
+	"github.com/jedwards1230/earmark/internal/lexicon"
+	"github.com/jedwards1230/earmark/internal/recipe"
+)
+
+// lexiconReadTimeout bounds GET /api/v1/books/lexicon's one-row read.
+const lexiconReadTimeout = 5 * time.Second
+
+// lexiconActor is book_lexicons.created_by for an API generation.
+const lexiconActor = "api"
+
+// lexiconStore is the database capability behind the lexicon API (*db.DB
+// implements it). A DBInterface without it (the demo, the plain mocks)
+// answers 503.
+type lexiconStore interface {
+	lexicon.Store
+	CurrentBookLexicon(ctx context.Context, bookDir, asin string) (db.BookLexicon, error)
+}
+
+var _ lexiconStore = (*db.DB)(nil)
+
+// lexiconProviderFunc builds the provider for one generation, on the lexicon
+// step's effective model (the model setting re-read per request, CONTRACT
+// §2.20). webSearch, when non-nil, overrides the configured switch.
+type lexiconProviderFunc func(ctx context.Context, webSearch *bool) (lexicon.Provider, error)
+
+// lexiconState is the API's generation wiring.
+type lexiconState struct {
+	// provider is swapped for a fake in tests; nil → defaultLexiconProvider.
+	provider lexiconProviderFunc
+	// inFlight admits one generation at a time. The zero value is ready.
+	inFlight atomic.Bool
+}
+
+// defaultLexiconProvider is the LiteLLM driver on the lexicon step's
+// effective config.
+func (s *MCPServer) defaultLexiconProvider(ctx context.Context, webSearch *bool) (lexicon.Provider, error) {
+	if s.cfg == nil {
+		return nil, lexicon.ErrNotConfigured
+	}
+	eff, err := s.effectiveStep(ctx, s.cfg, recipe.StepLexicon)
+	if err != nil {
+		return nil, err
+	}
+	return lexicon.FromConfig(eff, lexicon.RunOptions{WebSearch: webSearch})
+}
+
+// lexiconRequest is POST /api/v1/books/lexicon's body: exactly one of
+// book_dir / asin.
+type lexiconRequest struct {
+	BookDir string `json:"book_dir,omitempty"`
+	ASIN    string `json:"asin,omitempty"`
+	// DryRun generates and returns the lexicon without storing it.
+	DryRun bool `json:"dry_run,omitempty"`
+	// WebSearch, when set, overrides the configured web-search switch for
+	// this generation.
+	WebSearch *bool `json:"web_search,omitempty"`
+	// Hints are free-form notes added to the prompt (at most 20).
+	Hints []string `json:"hints,omitempty"`
+}
+
+// apiLexiconTerm is one term of a lexicon response.
+type apiLexiconTerm struct {
+	Term       string   `json:"term"`
+	Kind       string   `json:"kind"`
+	Aliases    []string `json:"aliases"`
+	SoundsLike []string `json:"sounds_like"`
+	Confidence float64  `json:"confidence"`
+	Source     string   `json:"source"`
+}
+
+// apiLexicon is a lexicon as the API returns it: a stored row (GET, or a
+// POST that stored it) or a dry run's answer (id, created_at, created_by
+// null; stored false).
+type apiLexicon struct {
+	ID            *int64           `json:"id"`
+	Stored        bool             `json:"stored"`
+	BookDir       string           `json:"book_dir"`
+	ASIN          *string          `json:"asin"`
+	RecipeID      string           `json:"recipe_id"`
+	Provider      string           `json:"provider"`
+	ModelAlias    string           `json:"model_alias"`
+	ModelResolved *string          `json:"model_resolved"`
+	WebSearch     bool             `json:"web_search"`
+	PromptVersion string           `json:"prompt_version"`
+	PromptSHA256  string           `json:"prompt_sha256"`
+	TermCount     int              `json:"term_count"`
+	Terms         []apiLexiconTerm `json:"terms"`
+	CreatedAt     *string          `json:"created_at"`
+	CreatedBy     *string          `json:"created_by"`
+}
+
+// handleAPILexiconPost serves POST /api/v1/books/lexicon (control token).
+func (s *MCPServer) handleAPILexiconPost(w http.ResponseWriter, r *http.Request) {
+	var body lexiconRequest
+	if err := decodeJSONBody(r, &body); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	body.BookDir, body.ASIN = strings.TrimSpace(body.BookDir), strings.TrimSpace(body.ASIN)
+	if (body.BookDir == "") == (body.ASIN == "") {
+		writeJSONError(w, http.StatusBadRequest, `exactly one of "book_dir" and "asin" is required`)
+		return
+	}
+	st, ok := s.db.(lexiconStore)
+	if !ok {
+		writeJSONError(w, http.StatusServiceUnavailable, "book lexicons not available on this server")
+		return
+	}
+	if !s.lexicon.inFlight.CompareAndSwap(false, true) {
+		w.Header().Set("Retry-After", "30")
+		writeJSONError(w, http.StatusTooManyRequests, "a lexicon generation is already running")
+		return
+	}
+	defer s.lexicon.inFlight.Store(false)
+
+	ctx := r.Context()
+	build := s.lexicon.provider
+	if build == nil {
+		build = s.defaultLexiconProvider
+	}
+	p, err := build(ctx, body.WebSearch)
+	if err != nil {
+		var se *config.StepSettingError
+		switch {
+		case errors.Is(err, lexicon.ErrNotConfigured), errors.As(err, &se):
+			writeJSONError(w, http.StatusServiceUnavailable, err.Error())
+		default:
+			s.logger.Error("api lexicon: provider not built", "error", err)
+			writeJSONError(w, http.StatusServiceUnavailable, "lexicon provider misconfigured: "+err.Error())
+		}
+		return
+	}
+	res, err := lexicon.GenerateForBook(ctx, st, p, lexicon.GenerateOptions{
+		BookDir: body.BookDir, ASIN: body.ASIN, Hints: body.Hints, DryRun: body.DryRun, CreatedBy: lexiconActor,
+	})
+	if err != nil {
+		code, msg := lexiconErrorStatus(err)
+		if code >= 500 {
+			s.logger.Error("api lexicon: generation failed", "book_dir", body.BookDir, "asin", body.ASIN, "error", err)
+		}
+		writeJSONError(w, code, msg)
+		return
+	}
+	s.logger.Info("api lexicon generated", "book_dir", res.Request.BookDir, "terms", len(res.Lexicon.Terms),
+		"model", res.Lexicon.ModelAlias, "web_search", res.Lexicon.WebSearch, "stored", res.Stored != nil)
+	if res.Stored != nil {
+		writeJSON(w, http.StatusCreated, storedLexicon(*res.Stored, res.Lexicon.Terms))
+		return
+	}
+	writeJSON(w, http.StatusOK, dryRunLexicon(res))
+}
+
+// lexiconErrorStatus maps a generation error to a status and a message that
+// never carries a provider body (it can echo the prompt).
+func lexiconErrorStatus(err error) (int, string) {
+	var se *eval.StatusError
+	var ue *url.Error
+	switch {
+	case errors.Is(err, lexicon.ErrInvalidRequest):
+		return http.StatusBadRequest, err.Error()
+	case errors.Is(err, lexicon.ErrBookNotFound):
+		return http.StatusNotFound, err.Error()
+	case errors.Is(err, lexicon.ErrAmbiguousASIN):
+		return http.StatusConflict, err.Error()
+	case errors.Is(err, lexicon.ErrInvalidReply):
+		return http.StatusBadGateway, "lexicon provider failed: invalid_reply (the reply is not a valid term list)"
+	case errors.Is(err, lexicon.ErrEmptyLexicon):
+		return http.StatusBadGateway, "lexicon provider failed: empty (the reply listed no terms)"
+	case errors.Is(err, eval.ErrTruncatedResponse):
+		return http.StatusBadGateway, "lexicon provider failed: truncated (raise the endpoint's max_tokens option, or lower max_terms)"
+	case errors.Is(err, eval.ErrRefusalResponse):
+		return http.StatusBadGateway, "lexicon provider failed: refused"
+	case errors.Is(err, eval.ErrThinkingOnlyResponse), errors.Is(err, eval.ErrEmptyResponse):
+		return http.StatusBadGateway, "lexicon provider failed: empty reply"
+	case errors.As(err, &se):
+		return http.StatusBadGateway, fmt.Sprintf("lexicon provider failed: the endpoint answered %d", se.Code)
+	case errors.Is(err, context.DeadlineExceeded):
+		return http.StatusGatewayTimeout, "lexicon provider failed: timeout"
+	case errors.Is(err, context.Canceled):
+		return http.StatusServiceUnavailable, "lexicon generation cancelled"
+	case errors.As(err, &ue):
+		return http.StatusBadGateway, "lexicon provider failed: unreachable"
+	}
+	return http.StatusInternalServerError, "internal error"
+}
+
+// handleAPILexiconGet serves GET /api/v1/books/lexicon?book_dir=…|asin=… —
+// the book's current (newest) lexicon. Unauthenticated like the other reads:
+// a term list is book metadata.
+func (s *MCPServer) handleAPILexiconGet(w http.ResponseWriter, r *http.Request) {
+	q, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, "malformed query string")
+		return
+	}
+	var bookDir, asin string
+	for k, vs := range q {
+		if k != "book_dir" && k != "asin" {
+			writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("unknown parameter %q", k))
+			return
+		}
+		if len(vs) != 1 || strings.TrimSpace(vs[0]) == "" {
+			writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("parameter %q must be given once, non-empty", k))
+			return
+		}
+		if k == "book_dir" {
+			bookDir = strings.TrimSpace(vs[0])
+		} else {
+			asin = strings.TrimSpace(vs[0])
+		}
+	}
+	if (bookDir == "") == (asin == "") {
+		writeJSONError(w, http.StatusBadRequest, `exactly one of "book_dir" and "asin" is required`)
+		return
+	}
+	st, ok := s.db.(lexiconStore)
+	if !ok {
+		writeJSONError(w, http.StatusServiceUnavailable, "book lexicons not available on this server")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), lexiconReadTimeout)
+	defer cancel()
+	l, err := st.CurrentBookLexicon(ctx, bookDir, asin)
+	if errors.Is(err, db.ErrBookLexiconNotFound) {
+		writeJSONError(w, http.StatusNotFound, "no lexicon for this book")
+		return
+	}
+	if err != nil {
+		s.logger.Error("api lexicon read error", "error", err)
+		writeJSONError(w, http.StatusInternalServerError, "internal error")
+		return
+	}
+	var terms []lexicon.Term
+	if err := json.Unmarshal(l.Terms, &terms); err != nil {
+		s.logger.Error("api lexicon: stored terms undecodable", "id", l.ID, "error", err)
+		writeJSONError(w, http.StatusInternalServerError, "internal error")
+		return
+	}
+	writeJSON(w, http.StatusOK, storedLexicon(l, terms))
+}
+
+// storedLexicon is the response for a stored row.
+func storedLexicon(l db.BookLexicon, terms []lexicon.Term) apiLexicon {
+	id, at, by := l.ID, l.CreatedAt.UTC().Format(time.RFC3339), l.CreatedBy
+	return apiLexicon{
+		ID: &id, Stored: true, BookDir: l.BookDir, ASIN: nonEmpty(l.ASIN), RecipeID: l.RecipeID,
+		Provider: l.Provider, ModelAlias: l.ModelAlias, ModelResolved: nonEmpty(l.ModelResolved),
+		WebSearch: l.WebSearch, PromptVersion: l.PromptVersion, PromptSHA256: l.PromptSHA256,
+		TermCount: len(terms), Terms: apiTerms(terms), CreatedAt: &at, CreatedBy: &by,
+	}
+}
+
+// dryRunLexicon is the response for a generation that stored nothing.
+func dryRunLexicon(res lexicon.Result) apiLexicon {
+	lex := res.Lexicon
+	return apiLexicon{
+		BookDir: res.Request.BookDir, ASIN: nonEmpty(res.Request.ASIN), RecipeID: res.RecipeID,
+		Provider: lex.Provider, ModelAlias: lex.ModelAlias, ModelResolved: nonEmpty(lex.ModelResolved),
+		WebSearch: lex.WebSearch, PromptVersion: lex.PromptVersion, PromptSHA256: lex.PromptSHA256,
+		TermCount: len(lex.Terms), Terms: apiTerms(lex.Terms),
+	}
+}
+
+func apiTerms(in []lexicon.Term) []apiLexiconTerm {
+	out := make([]apiLexiconTerm, len(in))
+	for i, t := range in {
+		out[i] = apiLexiconTerm(t)
+	}
+	return out
+}
+
+func nonEmpty(s string) *string {
+	if s == "" {
+		return nil
+	}
+	return &s
+}

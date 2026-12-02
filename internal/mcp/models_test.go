@@ -286,7 +286,7 @@ func TestBuildRecipeRows(t *testing.T) {
 			steps = append(steps, r.Step)
 		}
 		assert.Equal(t, []string{recipe.StepPropose, recipe.StepEmbed}, steps, "only tracked steps, canonical order")
-		assert.Equal(t, []string{"asr (provenance per transcript)", "decide", "propagate", "scan", "format"}, untracked)
+		assert.Equal(t, []string{"asr (provenance per transcript)", "decide", "propagate", "scan", "format", "lexicon (per book)"}, untracked)
 
 		p := rows[0]
 		assert.Equal(t, "aaaaaaaaaaaa", p.RecipeShort)

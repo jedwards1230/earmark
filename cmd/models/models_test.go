@@ -167,7 +167,7 @@ func TestView(t *testing.T) {
 		{Step: "scan", EndpointID: "gone", Model: "clef-1.0.0", UpdatedBy: "cli:carol", UpdatedAt: at},
 	}
 	views := View(baseCfg(), rows)
-	require.Len(t, views, 4)
+	require.Len(t, views, 5)
 	byStep := map[string]StepView{}
 	for _, v := range views {
 		byStep[v.Step] = v
@@ -201,7 +201,7 @@ func TestView(t *testing.T) {
 	require.NoError(t, Show(&buf, baseCfg(), rows, true))
 	var js []StepView
 	require.NoError(t, json.Unmarshal(buf.Bytes(), &js))
-	require.Len(t, js, 4)
+	require.Len(t, js, 5)
 	assert.Equal(t, "propose", js[0].Step)
 }
 

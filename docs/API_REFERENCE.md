@@ -120,6 +120,8 @@ JSON endpoints on the same `:8081` port as the MCP server. Read endpoints are al
 | `POST` | `/api/v1/pipeline/run` | bearer | `{"limit":N}` (N≥1) | `202 {"paused":false,"runLimit":N}` |
 | `DELETE` | `/api/v1/pipeline/run` | bearer | — | `200` clears the bounded run (`run_limit→NULL`) |
 | `POST` | `/api/v1/runner/update` | bearer | `{"version":"<tag or 40-char SHA>"}` (empty clears) | `202` runner-update state — requests the runner self-update; wins over `RUNNER_FOLLOW_SERVER_VERSION` until cleared (CONTRACT §1.4, §2.12) |
+| `GET` | `/api/v1/books/lexicon?book_dir=…\|asin=…` | none | — | `200` the book's current lexicon (newest stored): `id, stored, book_dir, asin, recipe_id, provider, model_alias, model_resolved, web_search, prompt_version, prompt_sha256, term_count, terms[]` (`{term, kind, aliases, sounds_like, confidence, source}`), `created_at, created_by`; `404` none; `400` neither/both/unknown parameter; `503` no lexicon store (demo). CONTRACT §2.21 |
+| `POST` | `/api/v1/books/lexicon` | bearer | `{"book_dir":…}` or `{"asin":…}`, optional `"dry_run":true`, `"web_search":bool`, `"hints":[…]` | Generates the book's term list through the lexicon step's model (`AI_ROLES.lexicon` / `earmark models set lexicon`) — a **paid, synchronous** call, one at a time — and stores it: `201` stored, `200` dry run (nothing stored); `404` unknown book, `409` ambiguous ASIN, `429` one already running, `502` provider failed / unusable reply (nothing stored), `503` token unset / no lexicon endpoint / invalid setting, `504` timeout. CONTRACT §2.21 |
 | `GET` | `/api/v1/openapi.yaml` | none | — | `200` the OpenAPI 3.1 contract for this API (`application/yaml`), embedded in the binary |
 
 **Single-job smoke test**:
@@ -203,7 +205,10 @@ All API endpoints return JSON on error:
 | 400 | Bad request / missing parameter |
 | 401 | Missing or wrong bearer token (`WWW-Authenticate: Bearer`) |
 | 408 | ASR runner API: body not received within its read deadline (10 s; 2 min for complete) — transient, retry |
-| 409 | ASR runner API: the job is no longer claimed by this runner |
+| 409 | ASR runner API: the job is no longer claimed by this runner / book lexicon: the ASIN matches several books |
+| 429 | Audit: three reads already running / book lexicon: a generation is already running (`Retry-After`) |
+| 502 | Book lexicon: the provider failed or its reply was unusable (nothing stored) |
+| 504 | Book lexicon: the provider call timed out |
 | 413 | ASR runner API: body over its cap (64 KiB; 64 MiB for complete) |
 | 422 | ASR runner API: Postgres rejected the request's data (SQLSTATE class 22/23) — permanent, do not retry |
 | 503 | `CONTROL_API_TOKEN` not set (mutating endpoints) / `RUNNER_API_TOKEN` not set (every `/api/v1/asr/*` route) |

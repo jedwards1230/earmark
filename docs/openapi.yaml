@@ -65,6 +65,8 @@ tags:
     description: >
       The ASR runner API (`/api/v1/asr/*`) — the runner's job protocol and
       gpu-arbiter's resume, authenticated with `RUNNER_API_TOKEN`.
+  - name: lexicon
+    description: Per-book term lists (proper nouns, invented words) for ASR biasing (CONTRACT §2.21).
   - name: meta
     description: The API's own machine-readable contract.
 
@@ -959,6 +961,130 @@ paths:
         "408": { $ref: "#/components/responses/RequestTimeout" }
         "413": { $ref: "#/components/responses/PayloadTooLarge" }
         "503": { $ref: "#/components/responses/RunnerTokenNotConfigured" }
+
+  /api/v1/books/lexicon:
+    get:
+      tags: [lexicon]
+      operationId: getBookLexicon
+      summary: A book's current lexicon
+      description: >
+        The newest stored lexicon (CONTRACT §2.21) of the book named by
+        `book_dir`, or the newest stored under `asin`. Exactly one of the two
+        parameters; any other parameter is a 400. One indexed row; the terms
+        are bounded (≤ 500). Unauthenticated like the other reads.
+      security: []
+      parameters:
+        - name: book_dir
+          in: query
+          required: false
+          description: The book directory (`book_metadata.book_dir`).
+          schema: { type: string, minLength: 1 }
+        - name: asin
+          in: query
+          required: false
+          description: The book's ASIN.
+          schema: { type: string, minLength: 1 }
+      responses:
+        "200":
+          description: The current lexicon.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Lexicon" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "404":
+          description: The book has no stored lexicon.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "500": { $ref: "#/components/responses/InternalError" }
+        "503":
+          description: This server keeps no lexicons (the demo).
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+    post:
+      tags: [lexicon]
+      operationId: generateBookLexicon
+      summary: Generate (and store) a book's lexicon
+      description: >
+        Builds the request from what earmark knows about the book — its
+        `book_metadata` record: title, authors, narrators, series, the
+        catalogue description (HTML stripped) and the chapter titles — asks
+        the lexicon step's configured provider (`AI_ROLES.lexicon`, or the
+        lexicon model setting; CONTRACT §2.20) for the proper nouns and
+        invented words a listener hears in it, and appends the answer to
+        `book_lexicons` with its recipe. With `dry_run` nothing is stored.
+
+
+        **A paid, synchronous model call**: it can take minutes (longer with
+        web search), so give the client a generous timeout. One generation
+        runs at a time; a second request while one is running is a 429. An
+        unusable reply — not the term list's schema, no terms, truncated,
+        refused — fails closed (502) and stores nothing. Provider error bodies
+        are never echoed.
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/LexiconRequest" }
+            example: { book_dir: "/books/E.R. Eddison/The Worm Ouroboros", dry_run: true }
+      responses:
+        "200":
+          description: A dry run's lexicon (nothing stored).
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Lexicon" }
+        "201":
+          description: The lexicon, stored.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Lexicon" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404":
+          description: No `book_metadata` row for the book directory or ASIN.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "409":
+          description: The ASIN matches more than one book directory (they are named); give a `book_dir`.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "429":
+          description: A lexicon generation is already running.
+          headers:
+            Retry-After:
+              description: Seconds to wait.
+              schema: { type: integer }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "500": { $ref: "#/components/responses/InternalError" }
+        "502":
+          description: >
+            The provider failed or its reply was unusable (`invalid_reply`,
+            empty, truncated, refused, an error status, unreachable). Nothing
+            stored.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "503":
+          description: >
+            `CONTROL_API_TOKEN` is unset (fails closed), no lexicon endpoint is
+            configured (`AI_ROLES.lexicon` unbound and no model setting), the
+            lexicon model setting is invalid against this deployment, or this
+            server keeps no lexicons (the demo).
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "504":
+          description: The provider did not answer within the call timeout. Nothing stored.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
 
   /api/v1/openapi.yaml:
     get:
@@ -1892,6 +2018,183 @@ components:
         - tpmLimit
         - allowedModels
         - teamKey
+      type: object
+    Lexicon:
+      description: |
+        A book lexicon (CONTRACT §2.21): a stored `book_lexicons` row, or a dry run's answer (then `id`, `created_at` and `created_by` are null and `stored` is false).
+      properties:
+        asin:
+          description: |
+            The book's ASIN; null when the book has no catalogue match.
+          type:
+            - string
+            - "null"
+        book_dir:
+          description: |
+            The book directory (`book_metadata.book_dir`).
+          type: string
+        created_at:
+          description: |
+            When the row was stored (RFC 3339, UTC); null on a dry run.
+          type:
+            - string
+            - "null"
+        created_by:
+          description: |
+            Who stored it (`api`, `cli:<login>`); null on a dry run.
+          type:
+            - string
+            - "null"
+        id:
+          description: |
+            The `book_lexicons` id; null on a dry run. A book's current lexicon is its highest id.
+          type:
+            - integer
+            - "null"
+        model_alias:
+          description: |
+            The model id requested.
+          type: string
+        model_resolved:
+          description: |
+            The model the endpoint reported serving the request; null when it reported none.
+          type:
+            - string
+            - "null"
+        prompt_sha256:
+          description: |
+            Hash of the prompt's static parts (system prompt, user layout, reply schema).
+          type: string
+        prompt_version:
+          description: |
+            The prompt version, e.g. `lexicon@v1`.
+          type: string
+        provider:
+          description: |
+            The driver that generated it (`litellm`).
+          type: string
+        recipe_id:
+          description: |
+            The lexicon recipe (CONTRACT §1.9); computed, not registered, on a dry run.
+          type: string
+        stored:
+          description: |
+            Whether this lexicon is a stored row.
+          type: boolean
+        term_count:
+          description: |
+            The number of terms, 1–500.
+          type: integer
+        terms:
+          description: |
+            The terms, most important first.
+          items:
+            $ref: '#/components/schemas/LexiconTerm'
+          type:
+            - array
+            - "null"
+        web_search:
+          description: |
+            Whether the request asked the provider to search the web.
+          type: boolean
+      required:
+        - id
+        - stored
+        - book_dir
+        - asin
+        - recipe_id
+        - provider
+        - model_alias
+        - model_resolved
+        - web_search
+        - prompt_version
+        - prompt_sha256
+        - term_count
+        - terms
+        - created_at
+        - created_by
+      type: object
+    LexiconRequest:
+      additionalProperties: false
+      description: |
+        Which book to generate a lexicon for — exactly one of `book_dir` and `asin` — and the run's options.
+      properties:
+        asin:
+          description: |
+            The book's ASIN; refused (409) when it matches more than one book directory.
+          type: string
+        book_dir:
+          description: |
+            The book directory (`book_metadata.book_dir`).
+          type: string
+        dry_run:
+          description: |
+            Generate and return the lexicon without storing it (nor its recipe).
+          type: boolean
+        hints:
+          description: |
+            Free-form notes added to the prompt (at most 20, each cut at 300 characters).
+          items:
+            type: string
+          type: array
+        web_search:
+          description: |
+            Overrides the configured web-search switch for this generation (CONTRACT §2.21 "Web search").
+          type: boolean
+      type: object
+    LexiconTerm:
+      description: |
+        One lexicon term.
+      properties:
+        aliases:
+          description: |
+            Other written forms the book uses.
+          items:
+            type: string
+          type:
+            - array
+            - "null"
+        confidence:
+          description: |
+            The model's confidence the term occurs in the book with this spelling, 0–1.
+          type: number
+        kind:
+          description: |
+            What the term names.
+          enum:
+            - character
+            - place
+            - organization
+            - thing
+            - term
+            - other
+          type: string
+        sounds_like:
+          description: |
+            Plain-word renderings of how a listener might mishear it.
+          items:
+            type: string
+          type:
+            - array
+            - "null"
+        source:
+          description: |
+            Where the model says the term came from.
+          enum:
+            - knowledge
+            - web
+          type: string
+        term:
+          description: |
+            The canonical spelling, as printed in the book.
+          type: string
+      required:
+        - term
+        - kind
+        - aliases
+        - sounds_like
+        - confidence
+        - source
       type: object
     PauseRequest:
       additionalProperties: false
