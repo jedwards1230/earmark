@@ -90,14 +90,40 @@ def load_audio(path: Path) -> Any:
     return np.frombuffer(pcm, dtype="<i2").astype(np.float32) / 32768.0
 
 
-def lexicon_terms(path: Path, top: int) -> list[str]:
-    """Canonical terms of an earmark lexicon (most important first), deduplicated."""
+# Capitalised words that name nothing on their own: boosting them pulls them into
+# ordinary speech ("Pall Mall Gazette" boosts "mall"; "Mrs Westenra" boosts "mrs").
+_NOT_NAME_WORDS = {
+    "the", "of", "and", "a", "an", "in", "on", "at", "to", "for", "de", "la", "le", "von", "van",
+    "mr", "mrs", "miss", "sir", "lord", "lady", "king", "queen", "prince", "princess", "count",
+    "duke", "doctor", "dr", "captain", "sister", "brother", "father", "mother", "saint", "st",
+    "castle", "tower", "room", "hall", "house", "street", "road", "pass", "river", "lake",
+    "mount", "isle", "isles", "island", "sea", "city", "gazette", "knife", "host", "sacred",
+    "iron", "great", "old", "new", "north", "south", "east", "west", "alliance", "lords",
+    "duchess", "madame", "madam", "blue", "gate", "fields", "leaf", "green", "white",
+}
+
+
+def lexicon_terms(path: Path, top: int, words: bool = False) -> list[str]:
+    """Canonical terms of an earmark lexicon (most important first), deduplicated.
+
+    With ``words``, multi-word terms are split into their capitalised words and
+    generic ones (titles, "Castle", "Gazette", ...) are dropped: single-word
+    names, the shape of the oracle list that did not hurt WER.
+    """
+    import re
+
     data = json.loads(path.read_text(encoding="utf-8"))
     seen: list[str] = []
     for t in data.get("terms", []):
         term = (t.get("term") if isinstance(t, dict) else str(t)).strip()
-        if term and term not in seen:
-            seen.append(term)
+        parts = [term]
+        if words:
+            parts = [w for w in re.findall(r"[^\W\d_][\w'\u2019-]*", term)
+                     if len(w) >= 3 and w[:1].isupper()
+                     and w.lower().strip("'\u2019") not in _NOT_NAME_WORDS]
+        for part in parts:
+            if part and part not in seen:
+                seen.append(part)
     return seen[:top]
 
 
@@ -406,6 +432,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--batch", type=int, default=4)
     ap.add_argument("--bias", choices=("none", "names", "lexicon"), default="none",
                     help="names = oracle list from the reference; lexicon = --lexicon-dir/<book>.json")
+    ap.add_argument("--lexicon-words", action="store_true",
+                    help="split lexicon terms into single capitalised name words (drops generic words)")
     ap.add_argument("--lexicon-dir", type=Path,
                     help="dir of <book>.json lexicons (earmark `lexicon draft` output: {terms:[{term,...}]})")
     ap.add_argument("--bias-top", type=int, default=60)
@@ -444,7 +472,8 @@ def main(argv: list[str] | None = None) -> int:
             names = man["books"][clip["book"]].get("name_forms") or man["books"][clip["book"]]["names"]
             terms = names[: args.bias_top]
         elif args.bias == "lexicon":
-            terms = lexicon_terms(args.lexicon_dir / f"{clip['book']}.json", args.bias_top)
+            terms = lexicon_terms(args.lexicon_dir / f"{clip['book']}.json", args.bias_top,
+                                  words=args.lexicon_words)
         else:
             terms = []
         backend.sync()
@@ -467,6 +496,7 @@ def main(argv: list[str] | None = None) -> int:
                    "bias_place": args.bias_place if args.backend == "granite" and args.bias != "none" else None,
                    "bias_top": args.bias_top if args.bias != "none" else None,
                    "lexicon_dir": str(args.lexicon_dir) if args.bias == "lexicon" else None,
+                   "lexicon_words": args.lexicon_words if args.bias == "lexicon" else None,
                    "bias_alpha": args.bias_alpha if args.backend == "nemo" and args.bias != "none" else None},
         "load_sec": round(load_sec, 1), **backend.device_info(),
         "python": sys.version.split()[0], "os": platform.platform(),
