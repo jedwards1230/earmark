@@ -25,7 +25,8 @@ Backends (one per runtime; each needs only its own stack in the venv):
   nemotron Nemotron 3.5 Transcribe 30B-A4B via a running `nemo-speech serve`
            (NeMo-Speech.cpp, NVFP4 GGUF). --bias names adds "Context terms: ...".
 
---bias names uses the reference's own proper nouns (the manifest's top
+--bias lexicon reads a per-book list (earmark's `lexicon draft` JSON) from --lexicon-dir:
+the realistic arm. --bias names uses the reference's own proper nouns (the manifest's top
 --bias-top names per book). That is an ORACLE: it measures the most a good
 per-book name list could buy, not what earmark's metadata-derived bias_terms
 (author/narrator/title tokens) give today.
@@ -87,6 +88,17 @@ def load_audio(path: Path) -> Any:
             raise SystemExit(f"{path}: not 16 kHz mono s16 (re-run prepare.py)")
         pcm = w.readframes(w.getnframes())
     return np.frombuffer(pcm, dtype="<i2").astype(np.float32) / 32768.0
+
+
+def lexicon_terms(path: Path, top: int) -> list[str]:
+    """Canonical terms of an earmark lexicon (most important first), deduplicated."""
+    data = json.loads(path.read_text(encoding="utf-8"))
+    seen: list[str] = []
+    for t in data.get("terms", []):
+        term = (t.get("term") if isinstance(t, dict) else str(t)).strip()
+        if term and term not in seen:
+            seen.append(term)
+    return seen[:top]
 
 
 def write_wav(path: Path, audio: Any) -> None:
@@ -392,7 +404,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--tag", required=True, help="result dir name, e.g. parakeet-tdt-0.6b-v2")
     ap.add_argument("--window", type=float, help="max window seconds (default per backend)")
     ap.add_argument("--batch", type=int, default=4)
-    ap.add_argument("--bias", choices=("none", "names"), default="none")
+    ap.add_argument("--bias", choices=("none", "names", "lexicon"), default="none",
+                    help="names = oracle list from the reference; lexicon = --lexicon-dir/<book>.json")
+    ap.add_argument("--lexicon-dir", type=Path,
+                    help="dir of <book>.json lexicons (earmark `lexicon draft` output: {terms:[{term,...}]})")
     ap.add_argument("--bias-top", type=int, default=60)
     ap.add_argument("--bias-alpha", type=float, default=2.5, help="nemo boosting weight")
     ap.add_argument("--bias-place", choices=("after", "before"), default="after",
@@ -425,8 +440,13 @@ def main(argv: list[str] | None = None) -> int:
         dur = len(audio) / SAMPLE_RATE
         wins = plan_windows(dur, clip.get("silences", []), window)
         chunks = [audio[int(a * SAMPLE_RATE):int(b * SAMPLE_RATE)] for a, b in wins]
-        names = man["books"][clip["book"]].get("name_forms") or man["books"][clip["book"]]["names"]
-        terms = names[: args.bias_top] if args.bias == "names" else []
+        if args.bias == "names":
+            names = man["books"][clip["book"]].get("name_forms") or man["books"][clip["book"]]["names"]
+            terms = names[: args.bias_top]
+        elif args.bias == "lexicon":
+            terms = lexicon_terms(args.lexicon_dir / f"{clip['book']}.json", args.bias_top)
+        else:
+            terms = []
         backend.sync()
         t = time.perf_counter()
         texts: list[str] = []
@@ -446,6 +466,7 @@ def main(argv: list[str] | None = None) -> int:
         "params": {"window": window, "batch": args.batch, "bias": args.bias,
                    "bias_place": args.bias_place if args.backend == "granite" and args.bias != "none" else None,
                    "bias_top": args.bias_top if args.bias != "none" else None,
+                   "lexicon_dir": str(args.lexicon_dir) if args.bias == "lexicon" else None,
                    "bias_alpha": args.bias_alpha if args.backend == "nemo" and args.bias != "none" else None},
         "load_sec": round(load_sec, 1), **backend.device_info(),
         "python": sys.version.split()[0], "os": platform.platform(),
