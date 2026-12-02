@@ -1526,6 +1526,7 @@ there is no other schema code. The version is recorded in `goose_db_version`.
 | 21 | `00021_runner_desired_version_source.sql` | (There is no version 20; goose allows gaps, as with 16. Versions are applied in order, so merge order is jedwards1230/earmark#242 → #243 (this, 21) → #244 (22) → #245 (23).) Who set the runner's desired version (§1.4 "Following the server version"): `runner_control.desired_runner_version_source TEXT`, nullable, `CHECK (… IS NULL OR … IN ('operator','follow'))`, `ADD COLUMN IF NOT EXISTS` (Down `DROP COLUMN IF EXISTS`). No default, no rewrite, no backfill — `NULL` reads as an operator's (or no) request. ACCESS EXCLUSIVE on the one-row `runner_control` only, `lock_timeout` 5s. |
 | 22 | `00022_runner_reports.sql` | The runner self-report (§1.12): `runner_reports` — the latest report per runner identity (`runner` PK, `version`, `host`, `pid`, `started_at`, `gpu`/`last_error` JSONB objects, `log_tail` JSONB array, `reported_at`) plus `runner_reports_reported_at_idx`. New table only: no ALTER, no lock on an existing table, nothing backfilled (`lock_timeout` 5s by convention). Down drops it without a guard — every row is re-sent by the next heartbeat. Versions apply strictly in order and there is no version 20 (goose allows gaps), so the merge order is jedwards1230/earmark#242 → #243 (21) → #244 (this, 22) → #245 (23). |
 | 23 | `00023_pilot_texts.sql` | (Follows 21 and 22, jedwards1230/earmark#243 and #244.) Retires the second-ASR pilot's bulk (§1.11): `pilot_texts` (`id` = the `pilot_transcripts` id, `file_path`, `production_transcript_id` → `transcripts(id) ON DELETE CASCADE`, `model_id`, `model_revision`, `scope` with 17's CHECK, `raw_text`, `created_at`; 17's unique key and production index) filled from `pilot_transcripts` verbatim, so the spelling pass reads the same rows; `finding_asr_votes.model_revision TEXT NOT NULL` (and `model_id`) set from each vote's pilot row; the votes' foreign key moves from `pilot_transcripts` to `pilot_texts` (same ids, `ON DELETE CASCADE`); `DROP TABLE pilot_transcripts` (547 MB, 415 MB of it segments; the files are returned at once). Locks `transcripts`, `pilot_transcripts`, `finding_asr_votes` ACCESS EXCLUSIVE up front, in that order (dropping a table with a foreign key locks the referenced table's RI triggers; a requeue locks `transcripts` first), `lock_timeout` 5s; readers of `transcripts` wait for the ~100 MB copy (about 2 s on a local disk). Down recreates `pilot_transcripts` empty with 17's schema and foreign key, and refuses while `pilot_texts` or `finding_asr_votes` has rows unless `earmark.allow_data_loss = 'on'` (then the votes are deleted); the data comes back only from a `pg_dump` taken before applying. |
+| 24 | `00024_book_lexicons.sql` | The book lexicon (§2.21): `book_lexicons` — append-only (a row trigger refuses UPDATE/DELETE), one row per stored generation: `book_dir`, `asin`, `recipe_id` → `recipes` (NOT NULL), `provider`, `model_alias`, `model_resolved`, `web_search`, `terms` JSONB with `term_count` 1–500 and `CHECK (jsonb_typeof(terms) = 'array' AND jsonb_array_length(terms) = term_count)`, `created_at`, `created_by`; indexes `(book_dir, id DESC)` and `(asin, id DESC) WHERE asin IS NOT NULL` (a book's current lexicon is its newest row). Widens the step CHECKs of `recipes`, `current_recipes`, `model_settings` and `model_setting_events` to admit `lexicon`. Locks those four tables ACCESS EXCLUSIVE up front, in their writers' order (`recipes` before `current_recipes`, `model_settings` before `model_setting_events`), `lock_timeout` 5s; all four are small. Down refuses while a lexicon, a `lexicon` recipe, setting or settings event exists unless `earmark.allow_data_loss = 'on'` (then it deletes them, with `model_setting_events`' append-only trigger disabled for that DELETE only) and narrows the CHECKs back. |
 
 **Rules.** Schema changes are new numbered files; a migration that has shipped
 is never edited. **Migrations are merged and deployed strictly in version
@@ -1632,7 +1633,7 @@ so three questions are queries: what made this text, what is out of date, and
 ```sql
 CREATE TABLE recipes (
     recipe_id      TEXT        NOT NULL PRIMARY KEY,  -- lowercase hex sha256 of the canonical JSON below
-    step           TEXT        NOT NULL,              -- asr | propose | decide | propagate | scan | format | embed
+    step           TEXT        NOT NULL,              -- asr | propose | decide | propagate | scan | format | embed | lexicon
     step_version   INTEGER     NOT NULL,              -- bumped when earmark's logic for the step changes output; 0 = legacy
     code_version   TEXT        NOT NULL,              -- the build that FIRST registered it: earmark "<tag>+<commit>" (runner tag for asr); 'legacy-unknown'. Not part of recipe_id (format 2)
     model_alias    TEXT,                              -- what was asked for (the model id / LiteLLM alias sent)
@@ -1660,6 +1661,9 @@ CREATE INDEX recipe_builds_code_version_idx ON recipe_builds (code_version);
 | `transcript_chunks` | `recipe_id` | `embed` (chunking + embedding) | `InsertChunks`, on insert and re-embed |
 
 All three are nullable FKs to `recipes`. NULL means "unstamped".
+`book_lexicons.recipe_id` (§2.21, recipe step `lexicon`) is a NOT NULL FK: a
+lexicon is stored together with the recipe it was made under, in one
+transaction (`db.InsertBookLexicon`).
 
 **Canonical form / ID (format 2).** `recipe_id` = lowercase hex SHA-256 of
 these exact bytes — keys in this order, no whitespace, empty strings as `null`,
@@ -3030,6 +3034,8 @@ actions (`/actions/*`, guarded by the `HX-Request` header). It writes the
 | `POST` | `/api/v1/pipeline/run` | bearer | `{"limit":N}` (N≥1) | `202 {"paused":false,"runLimit":N}` — run N then auto-pause |
 | `DELETE` | `/api/v1/pipeline/run` | bearer | — | `200` clears the bounded run (`run_limit→NULL`) |
 | `POST` | `/api/v1/runner/update` | bearer | `{"version":"<tag or 40-char SHA>"}` (empty/omitted clears) | `202 {runningVersion,desiredVersion,desiredSource,state,updateAvailable,…}` — request the runner self-update to that ref (sets `desired_runner_version` + `'requested'`, source `operator`); the runner performs the swap (§1.4). An operator request wins over `RUNNER_FOLLOW_SERVER_VERSION` until cleared; clearing resumes following (§1.4 "Following the server version") |
+| `GET` | `/api/v1/books/lexicon?book_dir=…\|asin=…` | none | — | `200` the book's current lexicon (§2.21): the newest `book_lexicons` row of the book directory, or the newest stored under the ASIN — `id, stored, book_dir, asin, recipe_id, provider, model_alias, model_resolved, web_search, prompt_version, prompt_sha256, term_count, terms[], created_at, created_by`. `404` none stored; `400` neither or both parameters, an empty or repeated one, or any other parameter; `503` this server keeps no lexicons (the demo). One indexed row; reads stay open like the others |
+| `POST` | `/api/v1/books/lexicon` | bearer | `{"book_dir":…}` or `{"asin":…}`, optional `"dry_run":true`, `"web_search":bool`, `"hints":[…]` | Generates the book's lexicon synchronously through the lexicon step's provider (§2.21) and, unless `dry_run`, appends it with its recipe: `201` the stored lexicon (same shape as the `GET`), `200` a dry run's (`id`/`created_at`/`created_by` null, `stored:false`). `400` bad body (unknown fields rejected; exactly one of `book_dir`/`asin`); `404` no `book_metadata` row; `409` the ASIN names several book directories; `429` (`Retry-After`) one generation already running; `502` the provider failed or its reply was unusable (nothing stored, provider bodies never echoed); `503` token unset, no lexicon endpoint, an invalid lexicon model setting, or no lexicon store; `504` the call timed out |
 | `GET` | `/api/v1/openapi.yaml` | none | — | `200` this API's OpenAPI 3.1 contract (`application/yaml`), served verbatim from bytes embedded in the binary so a deployed instance is self-describing |
 | `*` | `/api/v1/asr/*` | runner bearer | JSON | The ASR runner API — the runner's claim / heartbeat / done / fail / release protocol and gpu-arbiter's resume, 13 operations under `RUNNER_API_TOKEN`: §2.12.3 |
 
@@ -3791,6 +3797,10 @@ chat endpoint, `options` are sent in the `/chat/completions` request body:
 - **Reserved keys** earmark sets itself — `model`, `messages`, `stream`,
   `response_format`, `reasoning_effort`, `chat_template_kwargs` — are rejected
   the same way (the thinking controls have their own env vars, §2.15).
+- **Step-owned keys** — `web_search`, `web_search_context_size` — are read by
+  the lexicon step (§2.21 "Web search") and never forwarded by any chat
+  client, the judge's included, so an endpoint shared by the `eval` and
+  `lexicon` roles can carry them.
 - **Every other key is forwarded** so a future backend needs no code change.
   Option values are strings on the wire, so a value that is a JSON number,
   boolean, array or object is sent as that JSON value (`"top_k": "20"` → `20`,
@@ -3877,7 +3887,7 @@ LiteLLM pass-through, e.g.
 #### `AI_ROLES` (JSON object)
 
 ```jsonc
-{ "embeddings": "embed-1", "eval": "eval-1", "decide": "jev", "scan": "jev" }
+{ "embeddings": "embed-1", "eval": "eval-1", "decide": "jev", "scan": "jev", "lexicon": "eval-1" }
 ```
 
 `embeddings` is **required** when `AI_ENDPOINTS` is set and MUST resolve to an
@@ -3885,8 +3895,11 @@ endpoint of type `embeddings` — it is the endpoint the worker embeds chunks
 with. `eval` is **optional** and MUST resolve to a `chat` endpoint when present
 (it is reserved for a future read-only eval layer; absent → no eval).
 `decide` and `scan` are **optional** and MUST resolve to `systemone`
-endpoints when present (absent → the step is disabled). Configs without them
-are unaffected.
+endpoints when present (absent → the step is disabled). `lexicon` is
+**optional** and MUST resolve to a `chat` endpoint when present — the book
+lexicon step (§2.21); absent → the step is off unless a lexicon model setting
+names an endpoint (§2.20). It may share the eval role's endpoint. Configs
+without them are unaffected.
 
 #### Validation (fail-closed)
 
@@ -3906,6 +3919,10 @@ cause invisible embed failures. earmark refuses to start when:
 - `AI_ROLES.eval` is set but points at an unknown id or a non-`chat` endpoint.
 - `AI_ROLES.decide` or `AI_ROLES.scan` is set but points at an unknown id or a
   non-`systemone` endpoint.
+- `AI_ROLES.lexicon` is set but points at an unknown id or a non-`chat`
+  endpoint.
+- A `chat` endpoint's `web_search` option is not `true`/`false`, or its
+  `web_search_context_size` is not `low`, `medium` or `high` (§2.21).
 - A `systemone` endpoint names an unpinned model or sets `options`.
 
 (When `AI_ENDPOINTS` is **absent**, a malformed `EMBEDDINGS_BASE_URL` is not
@@ -7191,7 +7208,8 @@ Qwen × Clef) and to make the default model a database decision.
 
 **Steps.** `propose` (the eval judge, `AI_ROLES.eval`, a `chat` endpoint),
 `decide` and `scan` (`systemone` endpoints), `embed` (`AI_ROLES.embeddings`,
-an `embeddings` endpoint). The CLI also accepts `eval`/`judge` and
+an `embeddings` endpoint), `lexicon` (the book lexicon, `AI_ROLES.lexicon`, a
+`chat` endpoint; §2.21, migration 24). The CLI also accepts `eval`/`judge` and
 `embeddings`.
 
 **Precedence.** per-run override (`--endpoint`/`--model` on `earmark eval`,
@@ -7203,7 +7221,7 @@ step is off). An override never writes `model_settings`.
 it, plus optional pins with `MODELS_FILE` semantics (§2.18):
 `expected_model`, `revision`, `params` (known: `usd_per_mtok_in`; on
 `propose` also `reasoning_effort`, `chat_template_kwargs` and `temperature`, §2.15 "Thinking
-controls", and `judge_prompt` (`v2` default / `v3`), §2.15 "Book context"; on `decide` also the decide policy keys, §2.19 "Decide policy"). URLs and
+controls", and `judge_prompt` (`v2` default / `v3`), §2.15 "Book context"; on `decide` also the decide policy keys, §2.19 "Decide policy"; on `lexicon` `reasoning_effort`, `chat_template_kwargs`, `temperature`, `web_search`, `web_search_context_size` and `max_terms`, §2.21). URLs and
 keys are never stored: where to connect and with which credential stays in
 the env registry, so a setting can only choose among endpoints the deployment
 already declares. Applying it (`config.(*Config).WithStepSettings`) returns a
@@ -7268,6 +7286,7 @@ unchanged. Rows for other steps are unaffected.
 | `earmark mcp` / `serve` search | once **before serving** (synchronous), then every 30 s (`db.ModelSettingsRefresh`) | `embed`, for the query embedder. A new embedder is dimension-probed before the swap; a failed probe, an invalid row or a failed read keeps the embedder in use, is logged, and shows on the Models page Embeddings card (DEGRADED, "search kept its previous embedder") |
 | Models page, `GET /api/v1/status` | every render (2 s deadline) | all steps, invalid rows shown as errors; the judge card and "run eval" buttons are enabled by a valid `propose` row even with no env judge |
 | Dashboard "run eval" button | each click | `propose`, strictly |
+| `POST /api/v1/books/lexicon`, `earmark lexicon generate` | each request / run | `lexicon`, strictly (`generate` then its `--endpoint`/`--model`) |
 
 `earmark batch` (phase coordination) and `earmark backfill` (metadata) call no
 model and do not read it.
@@ -7302,7 +7321,7 @@ chunks. `earmark models set embed` prints this.
 
 ```sql
 CREATE TABLE model_settings (
-    step           TEXT        PRIMARY KEY,   -- propose | decide | scan | embed (CHECK)
+    step           TEXT        PRIMARY KEY,   -- propose | decide | scan | embed | lexicon (CHECK; lexicon since 24)
     endpoint_id    TEXT        NOT NULL,      -- an AI_ENDPOINTS id; never a URL or key (non-empty, ≤ 256)
     model          TEXT        NOT NULL,      -- the model id to request (non-empty, ≤ 256)
     expected_model TEXT,                      -- pin: what should answer; NULL = the requested model ('' refused)
@@ -7314,7 +7333,7 @@ CREATE TABLE model_settings (
 
 CREATE TABLE model_setting_events (           -- append-only (trigger refuses UPDATE/DELETE)
     id         BIGSERIAL   PRIMARY KEY,
-    step       TEXT        NOT NULL,           -- propose | decide | scan | embed (CHECK)
+    step       TEXT        NOT NULL,           -- propose | decide | scan | embed | lexicon (CHECK; lexicon since 24)
     action     TEXT        NOT NULL,           -- set | unset (set ⇒ new_value, unset ⇒ no new_value)
     old_value  JSONB,                          -- the row before (object); NULL = the env default was in effect
     new_value  JSONB,                          -- the row after (object); NULL = unset
@@ -7358,6 +7377,156 @@ endpoint's model. Changes are attributed `cli:<$USER>` (the os user when
 `$USER` is unset), the convention of other CLI-attributed writes. The
 dashboard is read-only for settings; editing them there (and a write route on
 the control API) is a follow-up.
+
+### 2.21 Book lexicon (`book_lexicons`)
+
+The ASR (NeMo Parakeet on the GPU host) misspells invented proper nouns —
+fantasy names it has never seen. Fed to the recogniser as biasing terms, a
+per-book list of those names fixes most of them: on *The Worm Ouroboros* an
+oracle name list lifted name recall from ~37 % to ~80 %
+(jedwards1230/earmark#240). `book_metadata.bias_terms` (§1.6) holds only
+author, narrator, series and title tokens. The **lexicon step** asks a model
+for the list from what earmark already knows about the book and stores it.
+The runner consuming it is a later change; this section is the producer.
+
+**Provider seam** (`internal/lexicon`). A `Provider` turns a `Request` into a
+`Lexicon` — `Generate(ctx, Request) (Lexicon, error)` — and fails closed: an
+unusable answer is an error, never an empty or partial lexicon. LiteLLM is the
+one driver today; another (the webhook below) implements the same interface.
+
+- **Request** — what earmark knows: `book_dir`, `asin`, `title` (required),
+  `authors`, `narrators` (the `book_metadata` credits split at commas),
+  `series` + `series_position` (the first series), `description` (the ASIN
+  catalogue description with its HTML stripped by the decide step's
+  `decide.StripHTML`), `chapters` (chapter titles; titles that are only
+  numbering and stock words — "Chapter 12", "Part II", "Opening Credits" — are
+  dropped, Roman numerals only when upper-case) and free-form `hints`.
+  Normalised before use: whitespace collapsed, empty and repeated entries
+  dropped, and capped (title 300 runes, description 4,000, ≤ 200 chapters of
+  ≤ 120, ≤ 20 hints of ≤ 300, ≤ 10 credits each); a cut is never an error.
+- **Term** — `term` (canonical spelling, as printed), `kind` (`character` ·
+  `place` · `organization` · `thing` · `term` · `other`), `aliases` (other
+  written forms), `sounds_like` (plain-word renderings of how a listener might
+  mishear it), `confidence` (0–1), `source` (`knowledge` · `web`).
+- **Lexicon** — the terms (most important first, ≥ 1) plus `provider`,
+  `model_alias` (requested), `model_resolved` (the response's `model`),
+  `web_search`, `prompt_version` + `prompt_sha256`, optional usage/cost, and
+  the recipe it was made under.
+
+**LiteLLM driver.** An OpenAI-compatible chat completion through the AI
+endpoint registry — `AI_ROLES.lexicon` (§2.14), a `chat` endpoint, with the
+runtime lexicon model setting applied (§2.20: per-run `--endpoint`/`--model` >
+`model_settings` row > env). It is the judge's chat client
+(`eval.NewStructuredChatClient`): the same option parsing and reserved keys,
+temperature omitted on hosted routes, the thinking knobs (the lexicon setting's
+`reasoning_effort` / `chat_template_kwargs` > the route default — the judge's
+`EVAL_*` env vars are **not** read), `response_format` `json_schema` strict
+(`book_lexicon`), and the same fail-closed reply checks (empty,
+thinking-only, truncated, refused). `max_tokens` defaults to 16,384 (a
+150-term reply is ~10k tokens); a reply cut at it fails closed — raise the
+endpoint's `max_tokens` option or lower `max_terms`. Each attempt is bounded
+(5 min) and retried by the judge's rule (`eval.CallPolicy.RetryDelay`: 429 /
+5xx / timeouts / transport errors, 2 retries; never a reply-level failure).
+An endpoint option `web_search_options` is refused (the switch below owns it).
+
+**Reply decoding** (fail closed, `invalid_reply`): exactly the schema's object
+— unknown fields, trailing content or a wrong type refuse the whole reply, as
+does any term that is empty or over 100 runes, has an unknown `kind`/`source`,
+a `confidence` outside [0, 1], over 10 aliases or 5 `sounds_like`, or an entry
+over 100 runes. Kept terms are trimmed; a repeated term (case-insensitive)
+keeps its first entry; aliases and `sounds_like` drop blanks, repeats and the
+term itself; the list is cut to `max_terms` in the model's order. A reply with
+no terms is an error too (`empty`): an empty lexicon is never stored, so it
+cannot replace a useful one.
+
+**Prompt `lexicon@v1`.** The system prompt asks for the proper nouns and
+invented or unusual words a listener hears in *this* book — characters,
+places, peoples and factions, ships, creatures, artefacts, titles, languages,
+made-up words — canonical spellings as printed, nothing generic, most
+important first; the user message carries the request's fields, then "List up
+to N terms." (`max_terms`, default 150, 1–500) and, with web search, an
+instruction to search. `prompt_sha256` hashes the system prompt, the user
+layout strings and the reply schema; any edit to them bumps the version.
+
+**Recipe.** Step `lexicon`, `step_version` 1 (bump on a change to the
+normalisation or decoding), `model_alias` the requested model,
+`model_resolved` the step's pinned `expected_model` else the requested one,
+`model_revision` the pin's, prompt `lexicon@v1` + sha, and params: every
+request field that shapes the reply (`temperature` when sent, the thinking
+knobs, forwarded options, `web_search_options`) except `max_tokens`, plus
+`provider`, `max_terms` and `web_search`. Registered only when a lexicon is
+stored (a dry run computes the id, writes nothing).
+
+**Web search.** Opt-in, default off. Resolved per knob: a run's
+`--web-search` / the API body's `web_search` > the lexicon setting's
+`web_search` param > the lexicon endpoint's `web_search` option (`"true"`) >
+off; `web_search_context_size` (`low` · `medium` default · `high`) likewise
+from the param or the option. On, the request carries LiteLLM's
+`web_search_options: {"search_context_size": …}` and the prompt asks for a
+search. **Whether a search actually happens depends on the routed model and
+provider**: LiteLLM translates the field for providers that support it, and
+others may ignore it or reject the request. `web_search` records what was
+asked, not what the provider did; terms the model says came from a search
+carry `source: "web"`.
+
+**Storage** (migration 24):
+
+```sql
+CREATE TABLE book_lexicons (                    -- append-only: a row trigger refuses UPDATE/DELETE
+    id             BIGSERIAL   PRIMARY KEY,
+    book_dir       TEXT        NOT NULL,        -- book_metadata.book_dir (non-empty)
+    asin           TEXT,                        -- NULL when the book has none ('' refused)
+    recipe_id      TEXT        NOT NULL REFERENCES recipes (recipe_id),  -- the lexicon recipe (§1.9)
+    provider       TEXT        NOT NULL,        -- ^[a-z][a-z0-9_-]{0,31}$, e.g. litellm
+    model_alias    TEXT        NOT NULL,        -- requested (non-empty, ≤ 256)
+    model_resolved TEXT,                        -- the response "model"; NULL when not reported
+    web_search     BOOLEAN     NOT NULL,        -- what the request asked for
+    terms          JSONB       NOT NULL,        -- the Term array; jsonb_array_length(terms) = term_count
+    term_count     INTEGER     NOT NULL,        -- 1..500
+    created_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
+    created_by     TEXT        NOT NULL         -- "api", "cli:<login>" (non-empty, ≤ 256)
+);
+CREATE INDEX book_lexicons_book_dir_idx ON book_lexicons (book_dir, id DESC);
+CREATE INDEX book_lexicons_asin_idx ON book_lexicons (asin, id DESC) WHERE asin IS NOT NULL;
+```
+
+A book's **current** lexicon is its newest row (highest `id`); by ASIN, the
+newest row stored under that ASIN. Reads are one indexed row
+(`db.CurrentBookLexicon`); the terms are bounded by the CHECKs, never scanned
+across rows. The book is looked up by `book_dir`, or by ASIN through
+`book_metadata` (at most 10 directories read; more than one is ambiguous —
+`409` / an error naming them).
+
+**API** (§2.12): `POST /api/v1/books/lexicon` (control token, fails closed) —
+synchronous, one generation at a time (`429` while one runs); `GET
+/api/v1/books/lexicon?book_dir=…|asin=…` (open). **CLI:**
+
+```bash
+earmark lexicon generate --book <book_dir|asin> [--web-search[=false]] [--max-terms N] [--hint H]... \
+                         [--endpoint <id> --model <id>] [--yes]     # dry run (prints JSON) unless --yes; --book with a "/" is a dir
+earmark lexicon draft --title T --author A [--author B] [--narrator N] [--series S --series-position P] [--asin X] \
+                      [--description-file F|-] [--chapters-file F] [--hint H]... [--web-search] [--search-context-size medium] \
+                      --endpoint-url URL --model M [--api-key-env VAR] [--max-terms 150] [--max-tokens 16384] \
+                      [--reasoning-effort E] [--timeout 5m] [--retries 2]
+```
+
+`draft` needs **no database**: it never reads `DATABASE_URL`, `AI_ENDPOINTS`,
+`AI_ROLES`, `MODELS_FILE` or the model settings, never connects, and stores
+nothing — the book and the endpoint come from flags, the bearer token from the
+environment variable `--api-key-env` names. `--endpoint-url` is the
+OpenAI-compatible base (the LiteLLM root ending in `/v1`); the client posts to
+`<url>/chat/completions`. It prints the lexicon JSON (with `recipe_id`,
+`title`, `stored: false`) on stdout, diagnostics on stderr. It is the entry
+point for ASR benchmarks.
+
+**Planned: webhook driver** (not implemented). A second `Provider` for an
+asynchronous agent (e.g. a claude.ai routine) that researches a book with
+tools: `POST` the normalised `Request` plus a callback URL and a one-time
+token to the configured webhook; the agent later `POST`s a `{terms:[…]}` reply
+to an earmark callback route under the control token, which validates it with
+the same decoder (`lexicon.DecodeTerms`) and stores it as a `book_lexicons`
+row with its own `provider` and recipe. Until then generation is synchronous
+and LiteLLM-only.
 
 ---
 

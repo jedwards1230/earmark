@@ -924,3 +924,71 @@ func TestPilotTextsMigration(t *testing.T) {
 		t.Error("resetSQL is missing pilot_texts (every migration-created object is reset)")
 	}
 }
+
+// TestBookLexiconsMigration pins 00024 (CONTRACT §2.21): lock timeout, the
+// four step-CHECK tables locked in their writers' order before the CHECKs are
+// widened to admit 'lexicon', the append-only book_lexicons table with its
+// bounded terms and indexes; Down refuses unless earmark.allow_data_loss is on,
+// locks before the check, and narrows the CHECKs back; resetSQL drops the
+// table and its trigger function.
+func TestBookLexiconsMigration(t *testing.T) {
+	b, err := migrationFiles.ReadFile("migrations/00024_book_lexicons.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawUp, rawDown, ok := strings.Cut(string(b), "-- +goose Down")
+	if !ok {
+		t.Fatal("no Down section")
+	}
+	up, down := norm(stripSQLComments(rawUp)), norm(stripSQLComments(rawDown))
+	for name, part := range map[string]string{"Up": up, "Down": down} {
+		if !strings.HasPrefix(part, "SET LOCAL lock_timeout = '5s';") {
+			t.Errorf("%s: want SET LOCAL lock_timeout first; got %q", name, part[:min(80, len(part))])
+		}
+	}
+	lock := strings.Index(up, "LOCK TABLE recipes, current_recipes, model_settings, model_setting_events IN ACCESS EXCLUSIVE MODE;")
+	alter := strings.Index(up, "ALTER TABLE")
+	if lock < 0 || alter < lock {
+		t.Error("Up must lock the four tables, in their writers' order, before any ALTER")
+	}
+	for _, want := range []string{
+		"ADD CONSTRAINT recipes_step_valid CHECK (step IN ('asr','propose','decide','propagate','scan','format','embed','lexicon'));",
+		"ADD CONSTRAINT current_recipes_step_valid CHECK (step IN ('asr','propose','decide','propagate','scan','format','embed','lexicon'));",
+		"ADD CONSTRAINT model_settings_step_valid CHECK (step IN ('propose', 'decide', 'scan', 'embed', 'lexicon'));",
+		"ADD CONSTRAINT model_setting_events_step_valid CHECK (step IN ('propose', 'decide', 'scan', 'embed', 'lexicon'));",
+		"CREATE TABLE book_lexicons (",
+		"recipe_id TEXT NOT NULL REFERENCES recipes (recipe_id),",
+		"CONSTRAINT book_lexicons_term_count_valid CHECK (term_count BETWEEN 1 AND 500),",
+		"CONSTRAINT book_lexicons_terms_array CHECK (jsonb_typeof(terms) = 'array' AND jsonb_array_length(terms) = term_count)",
+		"CREATE INDEX book_lexicons_book_dir_idx ON book_lexicons (book_dir, id DESC);",
+		"CREATE INDEX book_lexicons_asin_idx ON book_lexicons (asin, id DESC) WHERE asin IS NOT NULL;",
+		"BEFORE UPDATE OR DELETE ON book_lexicons",
+	} {
+		if !strings.Contains(up, want) {
+			t.Errorf("Up lacks %q", want)
+		}
+	}
+	for _, banned := range []string{"UPDATE recipes", "DELETE FROM", "INSERT INTO"} {
+		if strings.Contains(up, banned) {
+			t.Errorf("Up must not touch existing rows; found %q", banned)
+		}
+	}
+	if lk, guard := strings.Index(down, "LOCK TABLE"), strings.Index(down, "earmark.allow_data_loss"); lk < 0 || guard < lk {
+		t.Error("Down must lock its tables before the refusal check")
+	}
+	for _, want := range []string{
+		"DROP TABLE book_lexicons;",
+		"DELETE FROM recipes WHERE step = 'lexicon';",
+		"ADD CONSTRAINT recipes_step_valid CHECK (step IN ('asr','propose','decide','propagate','scan','format','embed'));",
+		"ADD CONSTRAINT model_settings_step_valid CHECK (step IN ('propose', 'decide', 'scan', 'embed'));",
+	} {
+		if !strings.Contains(down, want) {
+			t.Errorf("Down lacks %q", want)
+		}
+	}
+	for _, want := range []string{"DROP TABLE    IF EXISTS book_lexicons       CASCADE;", "DROP FUNCTION IF EXISTS book_lexicons_append_only()"} {
+		if !strings.Contains(resetSQL, want) {
+			t.Errorf("resetSQL lacks %q (every migration-created object is reset)", want)
+		}
+	}
+}

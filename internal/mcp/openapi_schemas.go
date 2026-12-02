@@ -118,6 +118,10 @@ func schemaTypes() []schemaType {
 		{"ASRFailResponse", reflect.TypeOf(asrFailResponse{}), roleResponse},
 		{"ASRJobStatus", reflect.TypeOf(asrJobStatus{}), roleResponse},
 		{"ASRArbiterResumeRequest", reflect.TypeOf(asrArbiterResumeRequest{}), roleOpenRequest},
+		// Book lexicon API (lexicon.go).
+		{"LexiconRequest", reflect.TypeOf(lexiconRequest{}), roleRequest},
+		{"Lexicon", reflect.TypeOf(apiLexicon{}), roleResponse},
+		{"LexiconTerm", reflect.TypeOf(apiLexiconTerm{}), roleResponse},
 		{"ASRArbiterResumeResponse", reflect.TypeOf(asrArbiterResumeResponse{}), roleResponse},
 	}
 }

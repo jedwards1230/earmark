@@ -207,6 +207,7 @@ var stepRole = map[string]string{
 	recipe.StepEmbed:   roleEmbeddings,
 	recipe.StepDecide:  roleDecide,
 	recipe.StepScan:    roleScan,
+	recipe.StepLexicon: roleLexicon,
 }
 
 // ParseModelRegistry decodes and validates a model registry document. Unknown
@@ -348,6 +349,47 @@ const (
 	ParamJudgePrompt = "judge_prompt"
 )
 
+// Book lexicon params (CONTRACT §2.21): the lexicon step's own knobs, on a
+// model_settings row or MODELS_FILE steps.lexicon.params. web_search and
+// web_search_context_size are also accepted as the lexicon endpoint's
+// AI_ENDPOINTS options (strings there); a per-run flag outranks both.
+const (
+	// ParamWebSearch turns on the provider's web search for the request
+	// (LiteLLM web_search_options). A boolean; default false.
+	ParamWebSearch = "web_search"
+	// ParamWebSearchContextSize is web_search_options.search_context_size:
+	// "low", "medium" (the default) or "high".
+	ParamWebSearchContextSize = "web_search_context_size"
+	// ParamMaxTerms caps the terms asked for and kept, 1..MaxLexiconTerms
+	// (default 150).
+	ParamMaxTerms = "max_terms"
+	// MaxLexiconTerms is the largest max_terms accepted.
+	MaxLexiconTerms = 500
+)
+
+// WebSearchContextSizeParam reads a web_search_context_size value: "low",
+// "medium" or "high", any case, returned lower-cased.
+func WebSearchContextSizeParam(v any) (string, error) {
+	s, ok := v.(string)
+	if ok {
+		switch l := strings.ToLower(strings.TrimSpace(s)); l {
+		case "low", "medium", "high":
+			return l, nil
+		}
+	}
+	return "", fmt.Errorf("must be \"low\", \"medium\" or \"high\", got %v", v)
+}
+
+// MaxTermsParam reads a max_terms value: an integer in 1..MaxLexiconTerms
+// (an int from YAML, a float64 from JSON or a --param flag).
+func MaxTermsParam(v any) (int, error) {
+	f, ok := toFloat(v)
+	if !ok || f != math.Trunc(f) || f < 1 || f > MaxLexiconTerms {
+		return 0, fmt.Errorf("must be an integer in 1..%d, got %v", MaxLexiconTerms, v)
+	}
+	return int(f), nil
+}
+
 // JudgePromptParam reads a judge_prompt param: "v2" or "v3" (also
 // "judge@v2" / "judge@v3"), any case, returned as "v2" / "v3".
 func JudgePromptParam(v any) (string, error) {
@@ -370,6 +412,9 @@ func knownPinParams(step string) []string {
 		return []string{ParamUSDPerMTokIn, ParamReasoningEffort, ParamChatTemplateKwargs, ParamTemperature, ParamJudgePrompt}
 	case recipe.StepDecide:
 		return append([]string{ParamUSDPerMTokIn}, DecidePolicyParams...)
+	case recipe.StepLexicon:
+		return []string{ParamUSDPerMTokIn, ParamReasoningEffort, ParamChatTemplateKwargs, ParamTemperature,
+			ParamWebSearch, ParamWebSearchContextSize, ParamMaxTerms}
 	}
 	return []string{ParamUSDPerMTokIn}
 }
@@ -415,7 +460,15 @@ func validatePinParams(step string, params map[string]any) error {
 			if f, ok := toFloat(v); !ok || f < 0 || f > 1 || math.IsNaN(f) {
 				return &pinParamError{fmt.Sprintf(".%s must be a number in [0, 1], got %v", k, v)}
 			}
-		case ParamRejectRequiresLowercase:
+		case ParamWebSearchContextSize:
+			if _, err := WebSearchContextSizeParam(v); err != nil {
+				return &pinParamError{fmt.Sprintf(".%s %v", k, err)}
+			}
+		case ParamMaxTerms:
+			if _, err := MaxTermsParam(v); err != nil {
+				return &pinParamError{fmt.Sprintf(".%s %v", k, err)}
+			}
+		case ParamRejectRequiresLowercase, ParamWebSearch:
 			if _, ok := v.(bool); !ok {
 				return &pinParamError{fmt.Sprintf(".%s must be true or false, got %v", k, v)}
 			}

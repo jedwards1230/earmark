@@ -58,6 +58,9 @@ var apiRoutes = []apiRoute{
 	// runner, so open like the other reads.
 	{Method: "GET", Pattern: "/api/v1/runner/report", handler: (*MCPServer).handleAPIRunnerReport},
 	{Method: "GET", Pattern: "/api/v1/openapi.yaml", handler: (*MCPServer).handleOpenAPISpec},
+	// A book's current lexicon (CONTRACT §2.21): book metadata, open like the
+	// other reads.
+	{Method: "GET", Pattern: "/api/v1/books/lexicon", handler: (*MCPServer).handleAPILexiconGet},
 
 	// Mutating routes — bearer-token guarded, fail-closed (503) when
 	// CONTROL_API_TOKEN is unset.
@@ -65,6 +68,8 @@ var apiRoutes = []apiRoute{
 	{Method: "POST", Pattern: "/api/v1/pipeline/run", auth: authControl, handler: (*MCPServer).handleAPIRun},
 	{Method: "DELETE", Pattern: "/api/v1/pipeline/run", auth: authControl, handler: (*MCPServer).handleAPIRunClear},
 	{Method: "POST", Pattern: "/api/v1/runner/update", auth: authControl, handler: (*MCPServer).handleAPIRunnerUpdate},
+	// Generates (paid model call) and stores a book lexicon (CONTRACT §2.21).
+	{Method: "POST", Pattern: "/api/v1/books/lexicon", auth: authControl, handler: (*MCPServer).handleAPILexiconPost},
 
 	// ASR runner API (CONTRACT §2.12 "ASR runner API") — the runner's database
 	// protocol over HTTP, plus gpu-arbiter's resume. Every route, reads
