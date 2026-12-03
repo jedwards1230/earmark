@@ -105,6 +105,15 @@ MCP_TRANSPORT=http ./earmark mcp  # HTTP transport on :8081
 ./earmark decide --audio-vote --yes --limit 2000 --max-accepts 500          # writes applies + rejects only (never holds), as jev:<audio recipe>
 ./earmark decide revert --recipe <audio recipe id>                         # undoes only the rung's decisions
 
+# Book lexicon (CONTRACT §2.21): per-book names/invented words for ASR biasing, from AI_ROLES.lexicon
+# (or `earmark models set lexicon ...`). generate is a dry run unless --yes (stores in book_lexicons).
+./earmark lexicon generate --book "/books/E.R. Eddison/The Worm Ouroboros"   # --book with a "/" = dir, else ASIN
+./earmark lexicon generate --book B0029Z9OBM --web-search --yes
+# draft: NO database, no registry — book + endpoint from flags, key from the named env var; prints JSON (benchmarks):
+LITELLM_API_KEY=sk-… ./earmark lexicon draft --title "The Worm Ouroboros" --author "E. R. Eddison" \
+  --description-file worm.html --chapters-file chapters.txt \
+  --endpoint-url http://litellm:4000/v1 --model <litellm model> --api-key-env LITELLM_API_KEY [--web-search]
+
 # Batched two-phase pipeline coordinator (GPU time-sharing; CONTRACT §1.4):
 ./earmark batch                                # batches of 10 until queue drains
 ./earmark batch --batch-size 25 --max-batches 3
@@ -132,7 +141,9 @@ is a foreign key `ON DELETE SET NULL` (CONTRACT §1.4). The findings pages'
 For scripts/agents there is a JSON **control API** under `/api/v1` (see
 `docs/CONTRACT.md §2.12`): `GET /status`, `GET /runs` (the step runs — what
 decide/scan/eval is doing now, §1.10), `GET|PUT /pipeline/pause`, and
-`POST|DELETE /pipeline/run` (run N jobs then auto-pause — a one-call smoke test), and
+`POST|DELETE /pipeline/run` (run N jobs then auto-pause — a one-call smoke test),
+`GET|POST /books/lexicon` (a book's term list for ASR biasing, CONTRACT §2.21; the POST is a paid,
+synchronous model call under the control token), and
 `GET /audit/{source}` (the audit trail as stored: `finding_events`, `judge_passes`, `fn_calls`,
 `step_runs`, `pipeline_events`; `?after=<id>&limit=<n>&<filter>=<v>` oldest first, or `?order=desc&before=<id>` newest first (`next` = last row's id, fed back as `after` / `before`), a slim column allowlist per
 source in `internal/db/audit.go` — no prompt/reply bodies, error text, command lines or library
@@ -280,6 +291,7 @@ Debug-only (both must be set):
 | `internal/fn` | Pure-function wrapper (CONTRACT §1.9 `fn_calls`): canonical-JSON input hash, cache lookup/serve, recipe registration, one `fn_calls` row per call, a `systemone <model>` gen_ai span with no content, and `earmark_model_calls_total` (incl. `outcome="cached"`). Refuses unpinned models (`jev-latest`/`*-preview`). A reply from another model is stored with `error_class='model_fallback'` and never served. |
 | `internal/systemone` | TypeSafe System One client (CONTRACT §2.14): `POST {base}/v1/systemone`, `GET {base}/v1/models`; strict decode (`*DecodeError`), typed 422/429/5xx/timeout errors, cost from `x-litellm-response-cost` else the input-token estimate. Live smoke test `TestLiveSmoke` is skipped unless `EARMARK_SYSTEMONE_LIVE=1`. `Client.With(opts…)` copies a client with its own options (shared transport). Never logs bodies or the key. |
 | `internal/scan` | Chunk quality scan (CONTRACT §1.9 "Chunk scan", `earmark scan`): the `scan_chunk` pure function (six System One questions per chunk, `scan_chunk@v1`), the state layout (pristine text + neighbouring segments marked context-only), strict answer mapping (any missing/mistyped answer → `invalid_reply`, never cached, no row), and the `earmark_quality_index` arithmetic. Writes only `chunk_scan` (via `db.InsertChunkScan`) and `fn_calls` (via `internal/fn`). |
+| `internal/lexicon` | Book lexicon (CONTRACT §2.21): the `Provider` seam (`Generate(ctx, Request) (Lexicon, error)`) and the LiteLLM driver — a strict-JSON-schema chat call through `AI_ROLES.lexicon` (runtime setting step `lexicon`, CONTRACT §2.20) on the judge's chat client (`eval.NewStructuredChatClient`, retries by `eval.CallPolicy.RetryDelay`; the judge's `EVAL_*` env knobs are not read). Prompt `lexicon@v1`, recipe step `lexicon` `step_version` 1. `Request` (title/credits/series/catalogue description via `decide.StripHTML`/chapter titles minus `GenericChapterTitle` ones/hints, normalised and capped), `DecodeTerms` (fail closed: any off-schema reply or out-of-bounds term is `ErrInvalidReply`, no terms `ErrEmptyLexicon`), web search opt-in (`web_search_options`; run flag > setting param > endpoint option). `GenerateForBook` loads the book through the `BookStore` seam and stores via `db.InsertBookLexicon` unless dry run. No DB access of its own. |
 | `internal/genai` | Telemetry helpers shared by the judge and `internal/fn`: the `earmark_model_calls` counter, bounded error classes, endpoint description, `SameModel`. |
 | `internal/config` | Env-var configuration loader (incl. `ASR_SERVERS` registry + per-server backend descriptor; and the `AI_ENDPOINTS`/`AI_ROLES` AI endpoint registry, CONTRACT §2.14, with legacy `EMBEDDINGS_*` synthesis + role resolution). Runtime step model settings (`stepsettings.go`, CONTRACT §2.20): `WithStepSettings` (strict) / `WithValidStepSettings` (display) return a **clone** with each setting applied — the role rebound to the named endpoint, or to a synthesized `<id>@<step>` copy when it asks a shared endpoint for another model, and the step's `MODELS_FILE` pin replaced wholesale when the model changes — so every consumer and recipe sees the effective model unchanged; never mutates the base config. `StepSource`, `OverrideSetting`, `DescribeStep`. `MODELS_FILE` also carries the optional top-level `audio_vote` block (`AudioVoteConfig`: rule + ≥2 `{model_id, revision}`, strict, validated; `ParseAudioModelFlag` for `--audio-model`). |
 

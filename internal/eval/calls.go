@@ -127,7 +127,15 @@ func (j *Judge) CallPolicy() CallPolicy { return j.policy }
 // error, nor anything once the caller's context is done or the retries are
 // spent.
 func (j *Judge) retryDelay(ctx context.Context, err error, attempt int) (time.Duration, bool) {
-	if ctx.Err() != nil || attempt >= j.policy.Retries {
+	return j.policy.RetryDelay(ctx, err, attempt)
+}
+
+// RetryDelay is the judge's retry rule (see Judge.retryDelay) for any caller of
+// a chat client built here — internal/lexicon retries its calls by it, so a
+// 429, a 5xx or a transport failure is handled the same way, and a reply-level
+// failure is never retried.
+func (p CallPolicy) RetryDelay(ctx context.Context, err error, attempt int) (time.Duration, bool) {
+	if ctx.Err() != nil || attempt >= p.Retries {
 		return 0, false
 	}
 	var se *StatusError
@@ -138,12 +146,12 @@ func (j *Judge) retryDelay(ctx context.Context, err error, attempt int) (time.Du
 		if se.RetryAfter > 0 {
 			return min(se.RetryAfter, maxRetryAfter), true
 		}
-		return j.policy.backoff(attempt), true
+		return p.backoff(attempt), true
 	}
 	if replyLevel(err) || !transient(err) {
 		return 0, false
 	}
-	return j.policy.backoff(attempt), true
+	return p.backoff(attempt), true
 }
 
 // transient reports whether a call failure is worth another attempt: the

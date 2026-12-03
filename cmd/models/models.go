@@ -64,7 +64,7 @@ var (
 	historyLimit int
 )
 
-const stepsHelp = "propose (the eval judge, AI_ROLES.eval; alias eval, judge), decide, scan, embed (AI_ROLES.embeddings; alias embeddings)"
+const stepsHelp = "propose (the eval judge, AI_ROLES.eval; alias eval, judge), decide, scan, embed (AI_ROLES.embeddings; alias embeddings), lexicon (the book lexicon, AI_ROLES.lexicon)"
 
 // ModelsCmd is `earmark models`.
 var ModelsCmd = &cobra.Command{

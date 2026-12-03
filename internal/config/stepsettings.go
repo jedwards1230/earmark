@@ -35,7 +35,7 @@ const (
 
 // SettingSteps are the steps a runtime setting may target, in display order.
 // propose is AI_ROLES.eval, embed is AI_ROLES.embeddings.
-var SettingSteps = []string{recipe.StepPropose, recipe.StepDecide, recipe.StepScan, recipe.StepEmbed}
+var SettingSteps = []string{recipe.StepPropose, recipe.StepDecide, recipe.StepScan, recipe.StepEmbed, recipe.StepLexicon}
 
 // stepEndpointType is the endpoint type each setting step requires.
 var stepEndpointType = map[string]AIEndpointType{
@@ -43,6 +43,7 @@ var stepEndpointType = map[string]AIEndpointType{
 	recipe.StepDecide:  AIEndpointTypeSystemOne,
 	recipe.StepScan:    AIEndpointTypeSystemOne,
 	recipe.StepEmbed:   AIEndpointTypeEmbeddings,
+	recipe.StepLexicon: AIEndpointTypeChat,
 }
 
 // StepSetting is one step's runtime model choice: the endpoint (an
@@ -406,6 +407,8 @@ func (c *Config) bindRole(role, id string) {
 		c.AIRoles.Decide = id
 	case roleScan:
 		c.AIRoles.Scan = id
+	case roleLexicon:
+		c.AIRoles.Lexicon = id
 	}
 }
 

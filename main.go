@@ -11,6 +11,7 @@ import (
 	"github.com/jedwards1230/earmark/cmd/decide"
 	"github.com/jedwards1230/earmark/cmd/eval"
 	"github.com/jedwards1230/earmark/cmd/labels"
+	"github.com/jedwards1230/earmark/cmd/lexicon"
 	"github.com/jedwards1230/earmark/cmd/list"
 	"github.com/jedwards1230/earmark/cmd/mcp"
 	"github.com/jedwards1230/earmark/cmd/models"
@@ -42,6 +43,7 @@ func main() {
 	rootCmd.AddCommand(models.ModelsCmd)
 	rootCmd.AddCommand(audit.AuditCmd)
 	rootCmd.AddCommand(labels.LabelsCmd)
+	rootCmd.AddCommand(lexicon.LexiconCmd)
 	rootCmd.AddCommand(prunechunks.PruneChunksCmd)
 	rootCmd.AddCommand(prunefncalls.PruneFnCallsCmd)
 	rootCmd.AddCommand(batch.BatchCmd)

@@ -94,10 +94,23 @@ func autoThinking(hosted bool) (string, map[string]any) {
 // layer s, then the env vars, then the route default. Invalid values in any
 // layer are a configuration error naming where they came from.
 func ResolveThinking(model string, s JudgeSetting) (Thinking, error) {
+	return resolveThinking(model, s, thinkingLayers{env: true, step: "propose"})
+}
+
+// thinkingLayers says which layers resolveThinking reads: the env vars are the
+// judge's own (EVAL_*), so another step (internal/lexicon) resolves its knobs
+// from its model setting and the route default only. step names the model
+// setting in error messages.
+type thinkingLayers struct {
+	env  bool
+	step string
+}
+
+func resolveThinking(model string, s JudgeSetting, layers thinkingLayers) (Thinking, error) {
 	t := Thinking{Hosted: isHostedRoute(model)}
 	autoEffort, autoKwargs := autoThinking(t.Hosted)
 
-	raw, src, where := pickLayer(s.ReasoningEffort, envReasoningEffort, "reasoning_effort")
+	raw, src, where := pickLayer(s.ReasoningEffort, envReasoningEffort, "reasoning_effort", layers)
 	t.EffortSource = src
 	switch strings.ToLower(raw) {
 	case "", thinkingAuto:
@@ -110,7 +123,7 @@ func ResolveThinking(model string, s JudgeSetting) (Thinking, error) {
 		t.ReasoningEffort = raw
 	}
 
-	raw, src, where = pickLayer(s.ChatTemplateKwargs, envChatTemplateKwargs, "chat_template_kwargs")
+	raw, src, where = pickLayer(s.ChatTemplateKwargs, envChatTemplateKwargs, "chat_template_kwargs", layers)
 	t.KwargsSource = src
 	switch strings.ToLower(raw) {
 	case "", thinkingAuto:
@@ -129,10 +142,14 @@ func ResolveThinking(model string, s JudgeSetting) (Thinking, error) {
 }
 
 // pickLayer returns the first set layer's raw value, its source token and a
-// name for error messages: the setting param, else the env var, else auto.
-func pickLayer(setting, envVar, param string) (raw, source, where string) {
+// name for error messages: the setting param, else the env var (when layers
+// reads it), else auto.
+func pickLayer(setting, envVar, param string, layers thinkingLayers) (raw, source, where string) {
 	if v := strings.TrimSpace(setting); v != "" {
-		return v, ThinkingFromSetting, "propose model setting param " + param
+		return v, ThinkingFromSetting, layers.step + " model setting param " + param
+	}
+	if !layers.env {
+		return "", ThinkingFromAuto, ""
 	}
 	if v := strings.TrimSpace(os.Getenv(envVar)); v != "" {
 		return v, ThinkingFromEnv, envVar

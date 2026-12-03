@@ -142,6 +142,9 @@ type AIRoles struct {
 	Eval       string `json:"eval"`             // id of a chat endpoint for the eval layer; "" = disabled
 	Decide     string `json:"decide,omitempty"` // id of a systemone endpoint for the decide step; "" = disabled
 	Scan       string `json:"scan,omitempty"`   // id of a systemone endpoint for the scan step; "" = disabled
+	// Lexicon is the id of a chat endpoint for the book lexicon step
+	// (CONTRACT §2.21); "" = disabled.
+	Lexicon string `json:"lexicon,omitempty"`
 }
 
 // validAIType reports whether t is a recognized endpoint type.
@@ -368,6 +371,14 @@ func validateChatOptions(opts map[string]string) error {
 			if n, err := strconv.Atoi(v); err != nil || n <= 0 {
 				return fmt.Errorf("option %q must be a positive integer, got %q", k, raw)
 			}
+		case ParamWebSearch:
+			if _, err := strconv.ParseBool(v); err != nil {
+				return fmt.Errorf("option %q must be true or false, got %q", k, raw)
+			}
+		case ParamWebSearchContextSize:
+			if _, err := WebSearchContextSizeParam(v); err != nil {
+				return fmt.Errorf("option %q %v", k, err)
+			}
 		default:
 			if slices.Contains(reservedChatOptionKeys, k) {
 				return fmt.Errorf("option %q is set by earmark and cannot be overridden", k)
@@ -448,6 +459,7 @@ func validateAIRoles(roles *AIRoles, eps []AIEndpoint) error {
 		{roleEval, roles.Eval, AIEndpointTypeChat},
 		{roleDecide, roles.Decide, AIEndpointTypeSystemOne},
 		{roleScan, roles.Scan, AIEndpointTypeSystemOne},
+		{roleLexicon, roles.Lexicon, AIEndpointTypeChat},
 	} {
 		if r.id == "" {
 			continue
@@ -892,6 +904,12 @@ func (c *Config) ScanEndpoint() (AIEndpoint, bool) {
 	return c.endpointForRole(roleScan)
 }
 
+// LexiconEndpoint returns the chat endpoint bound to the "lexicon" role (the
+// book lexicon step, CONTRACT §2.21); ok=false when unbound (the step is off).
+func (c *Config) LexiconEndpoint() (AIEndpoint, bool) {
+	return c.endpointForRole(roleLexicon)
+}
+
 // RoleForEndpoint returns the AI_ROLES key bound to an endpoint id, or "" when
 // the endpoint is registered but unbound. Used by the dashboard to label which
 // role an endpoint serves.
@@ -908,6 +926,8 @@ func (c *Config) RoleForEndpoint(id string) string {
 		return roleDecide
 	case c.AIRoles.Scan:
 		return roleScan
+	case c.AIRoles.Lexicon:
+		return roleLexicon
 	}
 	return ""
 }
@@ -917,6 +937,7 @@ const (
 	roleEval       = "eval"
 	roleDecide     = "decide"
 	roleScan       = "scan"
+	roleLexicon    = "lexicon"
 )
 
 // endpointForRole resolves a role name to its bound endpoint.
@@ -934,6 +955,8 @@ func (c *Config) endpointForRole(role string) (AIEndpoint, bool) {
 		id = c.AIRoles.Decide
 	case roleScan:
 		id = c.AIRoles.Scan
+	case roleLexicon:
+		id = c.AIRoles.Lexicon
 	}
 	if id == "" {
 		return AIEndpoint{}, false
