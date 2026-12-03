@@ -500,6 +500,13 @@ cnpg:
     # Empty → storageClass omitted (the cluster's default StorageClass).
     storageClass: ""
 
+  # Extra postgresql.conf parameters for the Cluster (spec.postgresql.parameters),
+  # as a string → string map. Empty → none. Example, hybrid post-quantum TLS key
+  # exchange on PostgreSQL 18 with an OpenSSL >= 3.5 image:
+  #   ssl_groups: "X25519MLKEM768:X25519:prime256v1"
+  postgresql:
+    parameters: {}
+
   # WAL archiving + scheduled base backups to any S3-compatible object store,
   # through the Barman Cloud CNPG plugin (which must be installed). Off by
   # default.
@@ -508,6 +515,10 @@ cnpg:
     # S3 endpoint URL, required when enabled, e.g. https://s3.example.com
     s3Endpoint: ""
     bucket: "postgres-backups"
+    # Archive prefix (barman serverName). Empty → the cluster name. Change it in
+    # the same release as a major-version imageName bump: pg_upgrade starts a new
+    # system on timeline 1, which must not land on top of the old major's archive.
+    serverName: ""
     retention: "30d"
     # Six-field cron: daily at 03:00 (CONTRACT §2.5)
     schedule: "0 0 3 * * *"

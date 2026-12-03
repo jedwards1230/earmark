@@ -882,6 +882,9 @@
             "regionKey": {
               "type": "string",
               "minLength": 1
+            },
+            "serverName": {
+              "type": "string"
             }
           }
         },
@@ -894,6 +897,18 @@
           "properties": {
             "enablePodMonitor": {
               "type": "boolean"
+            }
+          }
+        },
+        "postgresql": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "parameters": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "string"
+              }
             }
           }
         }

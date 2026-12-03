@@ -39,6 +39,16 @@ spec:
   # For CNPG 1.27 on PG16, this is the correct mechanism; do NOT use
   # spec.postgresql.extensions (requires PG18 + K8s 1.35).
   imageName: {{ required "cnpg.imageName is required" .Values.cnpg.imageName | quote }}
+  {{- with .Values.cnpg.postgresql.parameters }}
+
+  # Extra postgresql.conf settings, passed through as-is (CNPG rejects the
+  # parameters it manages itself). Values must be strings.
+  postgresql:
+    parameters:
+      {{- range $k, $v := . }}
+      {{ $k }}: {{ $v | quote }}
+      {{- end }}
+  {{- end }}
 
   bootstrap:
     initdb:
@@ -83,7 +93,10 @@ spec:
       isWALArchiver: true
       parameters:
         barmanObjectName: {{ include "earmark.fullname" . }}-backup-store
-        serverName: {{ include "earmark.cnpg.clusterName" . }}
+        # Archive prefix under the bucket. Defaults to the cluster name; change it
+        # together with a major-version imageName bump so the new timeline never
+        # mixes with the old major's WAL and backups.
+        serverName: {{ .Values.cnpg.backup.serverName | default (include "earmark.cnpg.clusterName" .) }}
         backupTarget: "prefer-standby"
         # NOTE: retentionPolicy is NOT a plugin parameter — the sidecar ignores
         # it there. It lives on the ObjectStore spec below.
