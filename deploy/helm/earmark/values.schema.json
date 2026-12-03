@@ -908,6 +908,9 @@
               "type": "object",
               "additionalProperties": {
                 "type": "string"
+              },
+              "propertyNames": {
+                "pattern": "^[a-z][a-z0-9_.]*$"
               }
             }
           }
