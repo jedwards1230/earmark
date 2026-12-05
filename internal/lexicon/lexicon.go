@@ -81,6 +81,9 @@ type Usage struct {
 type Lexicon struct {
 	// Terms, most important first; at least one.
 	Terms []Term `json:"terms"`
+	// Dropped counts the entries of the reply the sanitiser refused
+	// (CleanEntry): they are not in Terms.
+	Dropped Dropped `json:"dropped"`
 	// Provider names the driver ("litellm").
 	Provider string `json:"provider"`
 	// ModelAlias is the model id requested; ModelResolved the one the

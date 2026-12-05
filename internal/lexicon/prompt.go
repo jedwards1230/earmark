@@ -18,7 +18,9 @@ const PromptVersion = "lexicon@v1"
 
 // StepVersion is the lexicon recipe's step_version (CONTRACT §1.9): bump it
 // when the decoding / normalisation in this package changes what is stored.
-const StepVersion = 1
+// 2: entries are sanitised one by one (CleanEntry, 48 runes) and a failing
+// one is dropped, where 1 refused the whole reply over a 100-rune entry.
+const StepVersion = 2
 
 // systemPrompt is lexicon@v1's instructions. The per-book material and the
 // term cap go in the user message.
@@ -152,23 +154,26 @@ func schemaJSON() string {
 	return string(b)
 }
 
-// Reply bounds DecodeTerms enforces.
+// Reply bounds DecodeTerms enforces structurally (an entry's length is
+// CleanEntry's).
 const (
-	maxTermRunes    = 100
-	maxAliases      = 10
-	maxSoundsLike   = 5
-	maxVariantRunes = 100
+	maxAliases    = 10
+	maxSoundsLike = 5
 )
 
-// DecodeTerms parses a reply into at most maxTerms terms, failing closed:
+// DecodeTerms parses a reply into at most maxTerms terms and counts what the
+// sanitiser dropped. The reply's structure fails closed (ErrInvalidReply):
 // content that is not exactly the schema's object (unknown fields, trailing
-// data, a wrong type), a term outside its bounds (empty or over 100 runes, an
-// unknown kind or source, a confidence outside [0, 1], over 10 aliases or 5
-// sounds_like entries) is ErrInvalidReply; a reply with no terms is
-// ErrEmptyLexicon. Kept terms are trimmed; a repeated term (case-insensitive)
-// keeps its first entry; aliases and sounds_like drop blanks, repeats and the
-// term itself; the list is cut to maxTerms, in the model's order.
-func DecodeTerms(content string, maxTerms int) ([]Term, error) {
+// data, a wrong type), a term with an unknown kind or source, a confidence
+// outside [0, 1], or over 10 aliases or 5 sounds_like entries. Its text is
+// cleaned per entry instead (CleanEntry): a term that fails is dropped with
+// its aliases and sounds_like, an alias or sounds_like entry that fails is
+// dropped alone, and each drop is counted. A reply left with no terms is
+// ErrEmptyLexicon. A repeated term (case-insensitive) keeps its first entry;
+// aliases and sounds_like drop blanks, repeats and the term itself; the list
+// is cut to maxTerms in the model's order, and drops past the cut are not
+// counted.
+func DecodeTerms(content string, maxTerms int) ([]Term, Dropped, error) {
 	dec := json.NewDecoder(strings.NewReader(content))
 	dec.DisallowUnknownFields()
 	var reply struct {
@@ -182,72 +187,78 @@ func DecodeTerms(content string, maxTerms int) ([]Term, error) {
 		} `json:"terms"`
 	}
 	if err := dec.Decode(&reply); err != nil {
-		return nil, fmt.Errorf("%w: %w", ErrInvalidReply, err)
+		return nil, Dropped{}, fmt.Errorf("%w: %w", ErrInvalidReply, err)
 	}
 	if dec.More() {
-		return nil, fmt.Errorf("%w: trailing content after the JSON object", ErrInvalidReply)
+		return nil, Dropped{}, fmt.Errorf("%w: trailing content after the JSON object", ErrInvalidReply)
 	}
 	if reply.Terms == nil {
-		return nil, fmt.Errorf("%w: no terms array", ErrInvalidReply)
+		return nil, Dropped{}, fmt.Errorf("%w: no terms array", ErrInvalidReply)
 	}
 	var out []Term
+	var dropped Dropped
 	seen := map[string]bool{}
 	for i, t := range *reply.Terms {
 		if t.Term == nil || t.Kind == nil || t.Aliases == nil || t.SoundsLike == nil || t.Confidence == nil || t.Source == nil {
-			return nil, fmt.Errorf("%w: term %d lacks a required field", ErrInvalidReply, i)
+			return nil, Dropped{}, fmt.Errorf("%w: term %d lacks a required field", ErrInvalidReply, i)
 		}
-		term := oneLine(*t.Term)
 		switch {
-		case term == "" || len([]rune(term)) > maxTermRunes:
-			return nil, fmt.Errorf("%w: term %d is empty or over %d characters", ErrInvalidReply, i, maxTermRunes)
 		case !slices.Contains(Kinds, *t.Kind):
-			return nil, fmt.Errorf("%w: term %d has kind %q", ErrInvalidReply, i, *t.Kind)
+			return nil, Dropped{}, fmt.Errorf("%w: term %d has kind %q", ErrInvalidReply, i, *t.Kind)
 		case !slices.Contains(Sources, *t.Source):
-			return nil, fmt.Errorf("%w: term %d has source %q", ErrInvalidReply, i, *t.Source)
+			return nil, Dropped{}, fmt.Errorf("%w: term %d has source %q", ErrInvalidReply, i, *t.Source)
 		case !(*t.Confidence >= 0 && *t.Confidence <= 1): // NaN fails too
-			return nil, fmt.Errorf("%w: term %d has confidence %v", ErrInvalidReply, i, *t.Confidence)
+			return nil, Dropped{}, fmt.Errorf("%w: term %d has confidence %v", ErrInvalidReply, i, *t.Confidence)
 		case len(*t.Aliases) > maxAliases || len(*t.SoundsLike) > maxSoundsLike:
-			return nil, fmt.Errorf("%w: term %d has over %d aliases or %d sounds_like", ErrInvalidReply, i, maxAliases, maxSoundsLike)
+			return nil, Dropped{}, fmt.Errorf("%w: term %d has over %d aliases or %d sounds_like", ErrInvalidReply, i, maxAliases, maxSoundsLike)
 		}
-		aliases, err := variants(*t.Aliases, term)
-		if err != nil {
-			return nil, fmt.Errorf("%w: term %d aliases: %w", ErrInvalidReply, i, err)
+		if len(out) == maxTerms {
+			continue // past the cut: still validated above, never kept or counted
 		}
-		sounds, err := variants(*t.SoundsLike, term)
-		if err != nil {
-			return nil, fmt.Errorf("%w: term %d sounds_like: %w", ErrInvalidReply, i, err)
+		term, ok := CleanEntry(*t.Term)
+		if !ok {
+			dropped.Terms++
+			continue
 		}
 		key := strings.ToLower(term)
-		if seen[key] || len(out) == maxTerms {
+		if seen[key] {
 			continue
 		}
 		seen[key] = true
+		aliases, da := variants(*t.Aliases, term)
+		sounds, ds := variants(*t.SoundsLike, term)
+		dropped.Variants += da + ds
 		out = append(out, Term{Term: term, Kind: *t.Kind, Aliases: aliases, SoundsLike: sounds,
 			Confidence: *t.Confidence, Source: *t.Source})
 	}
 	if len(out) == 0 {
-		return nil, ErrEmptyLexicon
+		return nil, dropped, ErrEmptyLexicon
 	}
-	return out, nil
+	return out, dropped, nil
 }
 
-// variants cleans an aliases / sounds_like list: one-lined, blanks, repeats
-// and the term itself dropped (case-insensitive). An entry over the length
-// cap is an error. Never nil.
-func variants(in []string, term string) ([]string, error) {
+// variants cleans an aliases / sounds_like list: each entry through
+// CleanEntry (a failure is dropped and counted), blanks, repeats and the term
+// itself dropped uncounted (case-insensitive). Never nil.
+func variants(in []string, term string) ([]string, int) {
 	out := []string{}
+	dropped := 0
 	seen := map[string]bool{strings.ToLower(term): true}
 	for _, v := range in {
-		v = oneLine(v)
-		if len([]rune(v)) > maxVariantRunes {
-			return nil, fmt.Errorf("an entry is over %d characters", maxVariantRunes)
+		if strings.TrimSpace(v) == "" {
+			continue
+		}
+		v, ok := CleanEntry(v)
+		if !ok {
+			dropped++
+			continue
 		}
 		k := strings.ToLower(v)
-		if v == "" || seen[k] {
+		if seen[k] {
 			continue
 		}
 		seen[k] = true
 		out = append(out, v)
 	}
-	return out, nil
+	return out, dropped
 }

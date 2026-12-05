@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -20,7 +21,7 @@ import (
 	"github.com/jedwards1230/earmark/internal/recipe"
 )
 
-const fakeReply = `{"terms":[{"term":"Lord Juss","kind":"character","aliases":["Juss"],"sounds_like":["lord just"],"confidence":0.95,"source":"knowledge"}]}`
+const fakeReply = `{"terms":[{"term":"Lord Juss","kind":"character","aliases":["Juss","Juss (the lord)"],"sounds_like":["lord just"],"confidence":0.95,"source":"knowledge"}]}`
 
 // fakeLiteLLM serves /v1/chat/completions and records the last body and
 // Authorization header.
@@ -109,6 +110,8 @@ func TestDraftNeedsNoDatabase(t *testing.T) {
 	terms := got["terms"].([]any)
 	require.Len(t, terms, 1)
 	assert.Equal(t, "Lord Juss", terms[0].(map[string]any)["term"])
+	assert.Equal(t, map[string]any{"terms": float64(0), "variants": float64(1)}, got["dropped"], "the alias with parentheses is dropped")
+	assert.Equal(t, []any{"Lord Juss", "Juss"}, got["asr_terms"])
 }
 
 func TestDraftDescriptionFromStdin(t *testing.T) {
@@ -190,7 +193,7 @@ func TestGenerate(t *testing.T) {
 	t.Run("dry run by default", func(t *testing.T) {
 		s := &genStore{}
 		var out bytes.Buffer
-		require.NoError(t, Generate(context.Background(), &out, s, p, generateFlags{book: "B1"}, "cli:test"))
+		require.NoError(t, Generate(context.Background(), &out, s, p, generateFlags{book: "B1"}, "cli:test", nil))
 		assert.Empty(t, s.inserted)
 		var got map[string]any
 		require.NoError(t, json.Unmarshal(out.Bytes(), &got))
@@ -200,7 +203,7 @@ func TestGenerate(t *testing.T) {
 	t.Run("--yes stores", func(t *testing.T) {
 		s := &genStore{}
 		var out bytes.Buffer
-		require.NoError(t, Generate(context.Background(), &out, s, p, generateFlags{book: "/b/Worm", yes: true}, "cli:test"))
+		require.NoError(t, Generate(context.Background(), &out, s, p, generateFlags{book: "/b/Worm", yes: true}, "cli:test", nil))
 		require.Len(t, s.inserted, 1)
 		assert.Equal(t, "cli:test", s.inserted[0].CreatedBy)
 		var got map[string]any
@@ -210,7 +213,7 @@ func TestGenerate(t *testing.T) {
 		assert.Equal(t, "cli:test", got["created_by"])
 	})
 	t.Run("unknown book", func(t *testing.T) {
-		err := Generate(context.Background(), &bytes.Buffer{}, &genStore{}, p, generateFlags{book: "/b/None", yes: true}, "cli:test")
+		err := Generate(context.Background(), &bytes.Buffer{}, &genStore{}, p, generateFlags{book: "/b/None", yes: true}, "cli:test", nil)
 		require.ErrorIs(t, err, lex.ErrBookNotFound)
 	})
 }
@@ -220,4 +223,82 @@ func TestValidateGenerate(t *testing.T) {
 	require.Error(t, validateGenerate(generateFlags{book: " "}))
 	require.Error(t, validateGenerate(generateFlags{book: "B1", maxTerms: 501}))
 	require.Error(t, validateGenerate(generateFlags{book: "B1", retries: -1}))
+}
+
+// coverageStub serves a fixed coverage and records the read.
+type coverageStub struct {
+	c        db.LexiconCoverage
+	err      error
+	gotBook  string
+	gotLimit int
+}
+
+func (s *coverageStub) LexiconCoverage(_ context.Context, bookDir string, limit int) (db.LexiconCoverage, error) {
+	s.gotBook, s.gotLimit = bookDir, limit
+	return s.c, s.err
+}
+
+func TestStatus(t *testing.T) {
+	id := int64(4)
+	failedAt := time.Date(2026, 12, 2, 10, 0, 0, 0, time.UTC)
+	cov := db.LexiconCoverage{
+		Books: 5, WithLexicon: 2, NoLexicon: 2, RedoBooks: 1, RedoTranscripts: 22, FailedBooks: 1,
+		List: []db.LexiconBook{
+			{BookDir: "/b/Noise", Status: db.LexiconFailed, Transcripts: 1, FailedAt: &failedAt, FailureClass: "invalid_reply"},
+			{BookDir: "/b/Three-Body", Status: db.LexiconMissing, Transcripts: 14},
+			{BookDir: "/b/Dune", Status: db.LexiconRedo, Transcripts: 22, Stale: 22, LexiconID: &id},
+		},
+	}
+	t.Run("text lists the books needing work with their reason", func(t *testing.T) {
+		s := &coverageStub{c: cov}
+		var out bytes.Buffer
+		require.NoError(t, Status(context.Background(), &out, s, true, "lexicon: litellm-judge", statusFlags{limit: 50}))
+		assert.Equal(t, "", s.gotBook)
+		assert.Equal(t, 50, s.gotLimit)
+		txt := out.String()
+		for _, want := range []string{
+			"lexicon step: enabled (lexicon: litellm-judge)",
+			"books 5 · with a lexicon 2 · no lexicon 2 · redo 1 books (22 transcripts) · newest generation failed 1",
+			"newest generation failed (invalid_reply) 2026-12-02T10:00:00Z",
+			"transcribed without a lexicon; none stored",
+			"22 of 22 transcripts not made with lexicon #4",
+			"/b/Dune",
+		} {
+			assert.Contains(t, txt, want)
+		}
+		assert.NotContains(t, txt, "--limit for more")
+	})
+	t.Run("disabled shows, not vanishes", func(t *testing.T) {
+		var out bytes.Buffer
+		require.NoError(t, Status(context.Background(), &out, &coverageStub{c: db.LexiconCoverage{List: []db.LexiconBook{}}}, false, "off: no lexicon endpoint", statusFlags{limit: 50}))
+		assert.Contains(t, out.String(), "lexicon step: DISABLED (off: no lexicon endpoint)")
+	})
+	t.Run("json", func(t *testing.T) {
+		s := &coverageStub{c: cov}
+		var out bytes.Buffer
+		require.NoError(t, Status(context.Background(), &out, s, false, "off", statusFlags{book: " /b/Dune ", json: true, limit: 3}))
+		assert.Equal(t, "/b/Dune", s.gotBook)
+		var got map[string]any
+		require.NoError(t, json.Unmarshal(out.Bytes(), &got))
+		assert.Equal(t, false, got["enabled"])
+		assert.EqualValues(t, 22, got["redo_transcripts"])
+		assert.EqualValues(t, 1, got["failed_books"])
+		books := got["books_needing_work"].([]any)
+		require.Len(t, books, 3)
+		assert.Equal(t, "redo", books[2].(map[string]any)["status"])
+		assert.EqualValues(t, 4, books[2].(map[string]any)["lexicon_id"])
+	})
+	t.Run("a full page says so", func(t *testing.T) {
+		var out bytes.Buffer
+		require.NoError(t, Status(context.Background(), &out, &coverageStub{c: cov}, true, "x", statusFlags{limit: 3}))
+		assert.Contains(t, out.String(), "(the first 3 listed; --limit for more)")
+	})
+	t.Run("a read error is returned", func(t *testing.T) {
+		err := Status(context.Background(), &bytes.Buffer{}, &coverageStub{err: errors.New("db down")}, true, "x", statusFlags{limit: 1})
+		require.ErrorContains(t, err, "db down")
+	})
+	require.Error(t, validateStatus(statusFlags{limit: -1, timeout: time.Second}))
+	require.Error(t, validateStatus(statusFlags{limit: db.MaxLexiconCoverageBooks + 1, timeout: time.Second}))
+	require.Error(t, validateStatus(statusFlags{limit: 1}))
+	require.NoError(t, validateStatus(statusFlags{limit: 0, timeout: time.Second}))
 }

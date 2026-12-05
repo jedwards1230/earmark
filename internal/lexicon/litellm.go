@@ -115,6 +115,9 @@ func NewLiteLLM(cfg LiteLLMConfig) (*LiteLLM, error) {
 	return &LiteLLM{cfg: cfg, chat: chat}, nil
 }
 
+// Model is the model id this driver requests.
+func (p *LiteLLM) Model() string { return p.chat.Model() }
+
 // MaxTerms is the term cap this driver asks for and keeps.
 func (p *LiteLLM) MaxTerms() int { return p.cfg.MaxTerms }
 
@@ -163,12 +166,12 @@ func (p *LiteLLM) Generate(ctx context.Context, req Request) (Lexicon, error) {
 		}
 		return Lexicon{}, fmt.Errorf("lexicon call: %w", err)
 	}
-	terms, err := DecodeTerms(comp.Content, p.cfg.MaxTerms)
+	terms, dropped, err := DecodeTerms(comp.Content, p.cfg.MaxTerms)
 	if err != nil {
 		return Lexicon{}, err
 	}
 	lex := Lexicon{
-		Terms: terms, Provider: ProviderLiteLLM,
+		Terms: terms, Dropped: dropped, Provider: ProviderLiteLLM,
 		ModelAlias: p.chat.Model(), ModelResolved: comp.ResolvedModel,
 		WebSearch: p.cfg.WebSearch, PromptVersion: PromptVersion, PromptSHA256: PromptSHA256(),
 		Recipe: p.Recipe(),

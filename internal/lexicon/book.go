@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"time"
 	"unicode"
 
 	"github.com/jedwards1230/earmark/internal/db"
@@ -176,6 +177,11 @@ type GenerateOptions struct {
 	DryRun bool
 	// CreatedBy is the actor stored with the row ("api", "cli:<login>").
 	CreatedBy string
+	// Events, when set, records a failed generation that would have been
+	// stored (not a dry run's) as a pipeline_events row (FailureEvent), so
+	// `earmark lexicon status` and GET /api/v1/status can count the book as
+	// failed. Best-effort.
+	Events db.EventAppender
 }
 
 // GenerateForBook loads the book, asks p for its lexicon and, unless
@@ -189,8 +195,12 @@ func GenerateForBook(ctx context.Context, s Store, p Provider, o GenerateOptions
 	if err != nil {
 		return Result{}, err
 	}
+	start := time.Now()
 	lex, err := p.Generate(ctx, req)
 	if err != nil {
+		if !o.DryRun {
+			err = recordFailure(ctx, o.Events, req, p, o.CreatedBy, time.Since(start), err)
+		}
 		return Result{}, err
 	}
 	res := Result{Request: req, Lexicon: lex}
@@ -222,5 +232,6 @@ func ToWrite(lex Lexicon, req Request, createdBy string) (db.BookLexiconWrite, e
 		BookDir: req.BookDir, ASIN: req.ASIN, Provider: lex.Provider,
 		ModelAlias: lex.ModelAlias, ModelResolved: lex.ModelResolved, WebSearch: lex.WebSearch,
 		Terms: terms, TermCount: len(lex.Terms), CreatedBy: createdBy,
+		DroppedTerms: lex.Dropped.Terms, DroppedVariants: lex.Dropped.Variants,
 	}, nil
 }

@@ -40,6 +40,10 @@ type BookLexiconWrite struct {
 	Terms         json.RawMessage
 	TermCount     int
 	CreatedBy     string
+	// DroppedTerms / DroppedVariants count the reply's entries the sanitiser
+	// refused (CONTRACT §2.21 "Sanitising"; migration 25).
+	DroppedTerms    int
+	DroppedVariants int
 }
 
 // BookLexicon is one stored lexicon, with its recipe's prompt version and hash.
@@ -58,12 +62,16 @@ type BookLexicon struct {
 	TermCount     int
 	CreatedAt     time.Time
 	CreatedBy     string
+	// DroppedTerms / DroppedVariants: see BookLexiconWrite. 0 on rows stored
+	// before migration 25 (whose decoder refused a reply instead of dropping).
+	DroppedTerms    int
+	DroppedVariants int
 }
 
 const insertBookLexiconSQL = `
 	INSERT INTO book_lexicons (book_dir, asin, recipe_id, provider, model_alias, model_resolved,
-	                           web_search, terms, term_count, created_by)
-	VALUES ($1, NULLIF($2, ''), $3, $4, $5, NULLIF($6, ''), $7, $8::jsonb, $9, $10)
+	                           web_search, terms, term_count, created_by, dropped_terms, dropped_variants)
+	VALUES ($1, NULLIF($2, ''), $3, $4, $5, NULLIF($6, ''), $7, $8::jsonb, $9, $10, $11, $12)
 	RETURNING id, created_at`
 
 // InsertBookLexicon registers the lexicon's recipe and appends the lexicon, in
@@ -77,6 +85,9 @@ func (db *DB) InsertBookLexicon(ctx context.Context, r recipe.Recipe, w BookLexi
 	}
 	if w.TermCount < 1 || w.TermCount > MaxBookLexiconTerms {
 		return BookLexicon{}, fmt.Errorf("book lexicon: %d terms, want 1..%d", w.TermCount, MaxBookLexiconTerms)
+	}
+	if w.DroppedTerms < 0 || w.DroppedVariants < 0 {
+		return BookLexicon{}, errors.New("book lexicon: dropped counts must be >= 0")
 	}
 	tx, err := db.pool.Begin(ctx)
 	if err != nil {
@@ -93,9 +104,11 @@ func (db *DB) InsertBookLexicon(ctx context.Context, r recipe.Recipe, w BookLexi
 		ModelAlias: w.ModelAlias, ModelResolved: w.ModelResolved, WebSearch: w.WebSearch,
 		PromptVersion: r.PromptVersion, PromptSHA256: r.PromptSHA256,
 		Terms: w.Terms, TermCount: w.TermCount, CreatedBy: w.CreatedBy,
+		DroppedTerms: w.DroppedTerms, DroppedVariants: w.DroppedVariants,
 	}
 	if err := tx.QueryRow(ctx, insertBookLexiconSQL, w.BookDir, w.ASIN, id, w.Provider, w.ModelAlias,
-		w.ModelResolved, w.WebSearch, string(w.Terms), w.TermCount, w.CreatedBy).Scan(&out.ID, &out.CreatedAt); err != nil {
+		w.ModelResolved, w.WebSearch, string(w.Terms), w.TermCount, w.CreatedBy,
+		w.DroppedTerms, w.DroppedVariants).Scan(&out.ID, &out.CreatedAt); err != nil {
 		return BookLexicon{}, fmt.Errorf("book lexicon: insert: %w", err)
 	}
 	if err := tx.Commit(ctx); err != nil {
@@ -107,7 +120,8 @@ func (db *DB) InsertBookLexicon(ctx context.Context, r recipe.Recipe, w BookLexi
 const selectBookLexiconSQL = `
 	SELECT l.id, l.book_dir, COALESCE(l.asin, ''), l.recipe_id, l.provider, l.model_alias,
 	       COALESCE(l.model_resolved, ''), l.web_search, COALESCE(r.prompt_version, ''),
-	       COALESCE(r.prompt_sha256, ''), l.terms, l.term_count, l.created_at, l.created_by
+	       COALESCE(r.prompt_sha256, ''), l.terms, l.term_count, l.created_at, l.created_by,
+	       l.dropped_terms, l.dropped_variants
 	FROM book_lexicons l
 	JOIN recipes r ON r.recipe_id = l.recipe_id`
 
@@ -136,7 +150,8 @@ func (db *DB) CurrentBookLexicon(ctx context.Context, bookDir, asin string) (Boo
 	var terms []byte
 	err := db.pool.QueryRow(ctx, query, arg).Scan(
 		&l.ID, &l.BookDir, &l.ASIN, &l.RecipeID, &l.Provider, &l.ModelAlias, &l.ModelResolved,
-		&l.WebSearch, &l.PromptVersion, &l.PromptSHA256, &terms, &l.TermCount, &l.CreatedAt, &l.CreatedBy)
+		&l.WebSearch, &l.PromptVersion, &l.PromptSHA256, &terms, &l.TermCount, &l.CreatedAt, &l.CreatedBy,
+		&l.DroppedTerms, &l.DroppedVariants)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return BookLexicon{}, ErrBookLexiconNotFound
 	}

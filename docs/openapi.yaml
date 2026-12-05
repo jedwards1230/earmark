@@ -2029,6 +2029,14 @@ components:
           type:
             - string
             - "null"
+        asr_terms:
+          description: |
+            The biasing list the ASR runner reads (CONTRACT §2.21 "ASR terms"): the first 150 entries (`lexicon.MaxASRTerms`) that pass the sanitiser, each its term then its aliases, deduplicated case-insensitively, in the model's order. Never the `sounds_like` renderings. Re-sanitised on read, so rows stored before the sanitiser existed are safe too.
+          items:
+            type: string
+          type:
+            - array
+            - "null"
         book_dir:
           description: |
             The book directory (`book_metadata.book_dir`).
@@ -2045,6 +2053,18 @@ components:
           type:
             - string
             - "null"
+        dropped:
+          description: |
+            The reply's entries the sanitiser refused (CONTRACT §2.21 "Sanitising"): `terms` dropped with their aliases and sounds_like, and `variants` (aliases / sounds_like entries) dropped on their own. 0 on rows stored before migration 25.
+          properties:
+            terms:
+              type: integer
+            variants:
+              type: integer
+          required:
+            - terms
+            - variants
+          type: object
         id:
           description: |
             The `book_lexicons` id; null on a dry run. A book's current lexicon is its highest id.
@@ -2111,6 +2131,8 @@ components:
         - prompt_sha256
         - term_count
         - terms
+        - dropped
+        - asr_terms
         - created_at
         - created_by
       type: object
@@ -2786,6 +2808,45 @@ components:
           description: UTC RFC 3339 heartbeat timestamp. Omitted when never seen.
           format: date-time
           type: string
+        lexicons:
+          description: |
+            Book lexicon coverage (CONTRACT §2.21 "Coverage"). Always present: `enabled` is false when the lexicon step is off (no `AI_ROLES.lexicon`, no lexicon model setting), and the counts are still read. `books` has a transcript, a stored lexicon or a recorded failure; `withLexicon` has a stored lexicon; `noLexicon` has transcripts and none; `redoBooks` has a lexicon and transcripts made without it (`redoTranscripts` of them in all); `failedBooks` had its newest generation fail. The counters overlap. Every count is null when this server keeps no lexicons (the demo keeps a fixture) or the read failed.
+          properties:
+            books:
+              type:
+                - integer
+                - "null"
+            enabled:
+              type: boolean
+            failedBooks:
+              type:
+                - integer
+                - "null"
+            noLexicon:
+              type:
+                - integer
+                - "null"
+            redoBooks:
+              type:
+                - integer
+                - "null"
+            redoTranscripts:
+              type:
+                - integer
+                - "null"
+            withLexicon:
+              type:
+                - integer
+                - "null"
+          required:
+            - enabled
+            - books
+            - withLexicon
+            - noLexicon
+            - redoBooks
+            - redoTranscripts
+            - failedBooks
+          type: object
         paused:
           type: boolean
         pending:
@@ -2867,6 +2928,7 @@ components:
         - gateways
         - pipeline
         - runnerReports
+        - lexicons
       type: object
     StepRun:
       properties:

@@ -108,8 +108,21 @@ type apiLexicon struct {
 	PromptSHA256  string           `json:"prompt_sha256"`
 	TermCount     int              `json:"term_count"`
 	Terms         []apiLexiconTerm `json:"terms"`
-	CreatedAt     *string          `json:"created_at"`
-	CreatedBy     *string          `json:"created_by"`
+	// Dropped counts the reply's entries the sanitiser refused (CONTRACT
+	// §2.21 "Sanitising"); 0 on rows stored before it existed.
+	Dropped apiLexiconDropped `json:"dropped"`
+	// ASRTerms is the cleaned, capped biasing list the ASR runner reads
+	// (lexicon.ASRTerms, at most lexicon.MaxASRTerms entries): never the raw
+	// terms.
+	ASRTerms  []string `json:"asr_terms"`
+	CreatedAt *string  `json:"created_at"`
+	CreatedBy *string  `json:"created_by"`
+}
+
+// apiLexiconDropped is a lexicon's sanitiser drop counts.
+type apiLexiconDropped struct {
+	Terms    int `json:"terms"`
+	Variants int `json:"variants"`
 }
 
 // handleAPILexiconPost serves POST /api/v1/books/lexicon (control token).
@@ -153,9 +166,13 @@ func (s *MCPServer) handleAPILexiconPost(w http.ResponseWriter, r *http.Request)
 		}
 		return
 	}
-	res, err := lexicon.GenerateForBook(ctx, st, p, lexicon.GenerateOptions{
+	opts := lexicon.GenerateOptions{
 		BookDir: body.BookDir, ASIN: body.ASIN, Hints: body.Hints, DryRun: body.DryRun, CreatedBy: lexiconActor,
-	})
+	}
+	if ev, ok := s.db.(db.EventAppender); ok {
+		opts.Events = ev // a failed generation is counted by GET /api/v1/status
+	}
+	res, err := lexicon.GenerateForBook(ctx, st, p, opts)
 	if err != nil {
 		code, msg := lexiconErrorStatus(err)
 		if code >= 500 {
@@ -165,6 +182,7 @@ func (s *MCPServer) handleAPILexiconPost(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	s.logger.Info("api lexicon generated", "book_dir", res.Request.BookDir, "terms", len(res.Lexicon.Terms),
+		"dropped_terms", res.Lexicon.Dropped.Terms, "dropped_variants", res.Lexicon.Dropped.Variants,
 		"model", res.Lexicon.ModelAlias, "web_search", res.Lexicon.WebSearch, "stored", res.Stored != nil)
 	if res.Stored != nil {
 		writeJSON(w, http.StatusCreated, storedLexicon(*res.Stored, res.Lexicon.Terms))
@@ -270,6 +288,8 @@ func storedLexicon(l db.BookLexicon, terms []lexicon.Term) apiLexicon {
 		Provider: l.Provider, ModelAlias: l.ModelAlias, ModelResolved: nonEmpty(l.ModelResolved),
 		WebSearch: l.WebSearch, PromptVersion: l.PromptVersion, PromptSHA256: l.PromptSHA256,
 		TermCount: len(terms), Terms: apiTerms(terms), CreatedAt: &at, CreatedBy: &by,
+		Dropped:  apiLexiconDropped{Terms: l.DroppedTerms, Variants: l.DroppedVariants},
+		ASRTerms: lexicon.ASRTerms(terms, lexicon.MaxASRTerms),
 	}
 }
 
@@ -281,6 +301,8 @@ func dryRunLexicon(res lexicon.Result) apiLexicon {
 		Provider: lex.Provider, ModelAlias: lex.ModelAlias, ModelResolved: nonEmpty(lex.ModelResolved),
 		WebSearch: lex.WebSearch, PromptVersion: lex.PromptVersion, PromptSHA256: lex.PromptSHA256,
 		TermCount: len(lex.Terms), Terms: apiTerms(lex.Terms),
+		Dropped:  apiLexiconDropped(lex.Dropped),
+		ASRTerms: lexicon.ASRTerms(lex.Terms, lexicon.MaxASRTerms),
 	}
 }
 
@@ -297,4 +319,60 @@ func nonEmpty(s string) *string {
 		return nil
 	}
 	return &s
+}
+
+// lexiconStatusTimeout bounds GET /api/v1/status's coverage read.
+const lexiconStatusTimeout = 5 * time.Second
+
+// lexiconCoverageStore is the coverage read behind the status block (*db.DB
+// implements it, and the demo; the plain mocks do not, and then the counts
+// are null).
+type lexiconCoverageStore interface {
+	LexiconCoverage(ctx context.Context, bookDir string, limit int) (db.LexiconCoverage, error)
+}
+
+var _ lexiconCoverageStore = (*db.DB)(nil)
+
+// apiLexiconStatus is GET /api/v1/status's lexicons block (CONTRACT §2.21
+// "Coverage"). It is always present: enabled false says the lexicon step is
+// off (no lexicon endpoint, no model setting) — books still transcribed
+// without a lexicon are counted either way. The counts are null when this
+// server keeps no lexicons or the read failed.
+type apiLexiconStatus struct {
+	Enabled bool `json:"enabled"`
+	// Books has a transcript, a stored lexicon or a recorded failure.
+	Books *int64 `json:"books"`
+	// WithLexicon has a stored lexicon; NoLexicon has transcripts and none.
+	WithLexicon *int64 `json:"withLexicon"`
+	NoLexicon   *int64 `json:"noLexicon"`
+	// RedoBooks has a lexicon and transcripts made without it (RedoTranscripts
+	// of them in all): they need transcribing again.
+	RedoBooks       *int64 `json:"redoBooks"`
+	RedoTranscripts *int64 `json:"redoTranscripts"`
+	// FailedBooks had their newest generation fail.
+	FailedBooks *int64 `json:"failedBooks"`
+}
+
+// statusLexicons is the lexicons block: enabled from the effective config
+// (the lexicon model setting applied), the counts best-effort under their own
+// deadline (a read error is logged and leaves them null).
+func (s *MCPServer) statusLexicons(ctx context.Context, cfg *config.Config) apiLexiconStatus {
+	var out apiLexiconStatus
+	if cfg != nil {
+		_, out.Enabled = cfg.LexiconEndpoint()
+	}
+	st, ok := s.db.(lexiconCoverageStore)
+	if !ok {
+		return out
+	}
+	ctx, cancel := context.WithTimeout(ctx, lexiconStatusTimeout)
+	defer cancel()
+	c, err := st.LexiconCoverage(ctx, "", 0)
+	if err != nil {
+		s.logger.Warn("api status: lexicon coverage error; counts null", "error", err)
+		return out
+	}
+	out.Books, out.WithLexicon, out.NoLexicon = &c.Books, &c.WithLexicon, &c.NoLexicon
+	out.RedoBooks, out.RedoTranscripts, out.FailedBooks = &c.RedoBooks, &c.RedoTranscripts, &c.FailedBooks
+	return out
 }

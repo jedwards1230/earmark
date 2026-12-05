@@ -53,7 +53,11 @@ each book to its `#book-findings` section.
 - `lexicon.go` — the book lexicon API (`/api/v1/books/lexicon`, CONTRACT §2.21):
   `POST` generates a book's term list through `internal/lexicon` (one at a
   time, `429` otherwise) and stores it unless `dry_run`; `GET` reads the
-  current one; `503` on a database without the lexicon capability (the demo)
+  current one with its `asr_terms` (the cleaned, capped list the ASR reads) and
+  `dropped` counts; `503` on a database without the lexicon capability (the
+  demo). A stored-mode failure is recorded as a `lexicon` pipeline event, and
+  `statusLexicons` is `GET /api/v1/status`'s `lexicons` coverage block (the
+  demo serves `demo_lexicon.go`'s fixture)
 - `tools.go` — tool handlers (`ToolHandlers`, `DBInterface`)
 - `types.go` — shared result formatters
 - `demo.go` — in-memory fixture for `--demo` mode

@@ -44,8 +44,10 @@ confidence (CONTRACT §2.21). The ASR runner can bias toward that list.
             lexicon step (AI_ROLES.lexicon / earmark models set lexicon);
             a dry run unless --yes, which stores it in book_lexicons.
   draft     no database: the book and the endpoint come from flags.
+  status    which books need a lexicon, or a redo with theirs.
 
-Both print the lexicon as JSON on stdout; diagnostics go to stderr.`,
+generate and draft print the lexicon as JSON on stdout (with asr_terms, the
+cleaned list the ASR gets); diagnostics go to stderr.`,
 }
 
 // generateFlags are `lexicon generate`'s flags.
@@ -102,7 +104,8 @@ func init() {
 	_ = generateCmd.MarkFlagRequired("book")
 
 	initDraftFlags()
-	LexiconCmd.AddCommand(generateCmd, draftCmd)
+	initStatusFlags()
+	LexiconCmd.AddCommand(generateCmd, draftCmd, statusCmd)
 }
 
 // Output is what both subcommands print: the lexicon, flattened, plus where
@@ -117,6 +120,20 @@ type Output struct {
 	CreatedAt *string `json:"created_at"`
 	CreatedBy *string `json:"created_by"`
 	lex.Lexicon
+	// ASRTerms is the cleaned, capped biasing list the ASR gets
+	// (lex.ASRTerms, at most lex.MaxASRTerms entries).
+	ASRTerms []string `json:"asr_terms"`
+}
+
+// newOutput is the printed form of a lexicon.
+func newOutput(l lex.Lexicon, recipeID string) Output {
+	return Output{RecipeID: recipeID, Lexicon: l, ASRTerms: lex.ASRTerms(l.Terms, lex.MaxASRTerms)}
+}
+
+// reportDropped tells stderr what the sanitiser dropped from the reply.
+func reportDropped(l lex.Lexicon) {
+	fmt.Fprintf(os.Stderr, "lexicon: %d terms kept, %d dropped by the sanitiser (and %d aliases / sounds_like entries); %d ASR terms\n",
+		len(l.Terms), l.Dropped.Terms, l.Dropped.Variants, len(lex.ASRTerms(l.Terms, lex.MaxASRTerms)))
 }
 
 func runGenerate(cmd *cobra.Command, _ []string) {
@@ -143,7 +160,7 @@ func runGenerate(cmd *cobra.Command, _ []string) {
 	})
 	exitOn(err, 1)
 	fmt.Fprintf(os.Stderr, "lexicon: %s, web search %v, up to %d terms\n", eff.DescribeStep(recipe.StepLexicon), p.WebSearch(), p.MaxTerms())
-	exitOn(Generate(ctx, os.Stdout, database, p, f, models.Actor()), 1)
+	exitOn(Generate(ctx, os.Stdout, database, p, f, models.Actor(), database), 1)
 }
 
 func validateGenerate(f generateFlags) error {
@@ -169,17 +186,19 @@ func bookTarget(book string) (bookDir, asin string) {
 }
 
 // Generate runs one generation for a stored book and prints it: a dry run
-// unless f.yes.
-func Generate(ctx context.Context, out io.Writer, s lex.Store, p lex.Provider, f generateFlags, actor string) error {
+// unless f.yes. A failed generation that would have been stored is recorded
+// through ev (nil: not recorded), so `lexicon status` counts the book failed.
+func Generate(ctx context.Context, out io.Writer, s lex.Store, p lex.Provider, f generateFlags, actor string, ev db.EventAppender) error {
 	bookDir, asin := bookTarget(f.book)
 	res, err := lex.GenerateForBook(ctx, s, p, lex.GenerateOptions{
-		BookDir: bookDir, ASIN: asin, Hints: f.hints, DryRun: !f.yes, CreatedBy: actor,
+		BookDir: bookDir, ASIN: asin, Hints: f.hints, DryRun: !f.yes, CreatedBy: actor, Events: ev,
 	})
 	if err != nil {
 		return err
 	}
-	o := Output{BookDir: res.Request.BookDir, ASIN: res.Request.ASIN, Title: res.Request.Title,
-		RecipeID: res.RecipeID, Lexicon: res.Lexicon}
+	reportDropped(res.Lexicon)
+	o := newOutput(res.Lexicon, res.RecipeID)
+	o.BookDir, o.ASIN, o.Title = res.Request.BookDir, res.Request.ASIN, res.Request.Title
 	if res.Stored != nil {
 		id, at, by := res.Stored.ID, res.Stored.CreatedAt.UTC().Format(time.RFC3339), res.Stored.CreatedBy
 		o.ID, o.Stored, o.CreatedAt, o.CreatedBy = &id, true, &at, &by
@@ -315,7 +334,10 @@ func Draft(ctx context.Context, out io.Writer, stdin io.Reader, f draftFlags) er
 		return fmt.Errorf("lexicon recipe: %w", err)
 	}
 	norm, _ := req.Normalize() // Generate already succeeded with it
-	return writeJSON(out, Output{ASIN: norm.ASIN, Title: norm.Title, RecipeID: id, Lexicon: l})
+	reportDropped(l)
+	o := newOutput(l, id)
+	o.ASIN, o.Title = norm.ASIN, norm.Title
+	return writeJSON(out, o)
 }
 
 func draftRequest(f draftFlags, stdin io.Reader) (lex.Request, error) {
