@@ -1,0 +1,406 @@
+#!/usr/bin/env python3
+"""Gate 0: score ASR candidates on in-copyright books with weak labels.
+
+There is no reference text for these books, so the labels are what earmark
+already knows:
+
+* **fix sites** — every place the production transcript holds a spelling that an
+  *applied* judge correction replaced (``ergon`` -> ``eragon``). A candidate
+  passes a site when its words aligned to that spot contain the corrected words.
+  ``strict`` sites lie inside the finding's own span; ``book`` sites are every
+  other occurrence of the same misheard proper noun in the sampled tracks.
+* **name consistency** — how often each corrected name is written the one way,
+  against near-miss spellings of it (``eragon`` vs ``ergon``/``erugon``).
+* **content** — the candidate aligned to production: words dropped in a run
+  (skipped passages) and the word-count ratio.
+
+    # 1. tracks + labels + production words (bounded: one row per query)
+    python bench/asr/gate0.py fetch --tracks tracks.tsv --books gate0_books.toml \\
+        --work g0/ --psql "kubectl -n earmark exec -i earmark-pg-1 -c postgres -- psql -U postgres -d earmark"
+    # 2. 16 kHz WAVs + manifest for run.py
+    python bench/asr/gate0.py prepare --work g0/ --books-mount /mnt/tank-hdd/media/books
+    # 3. after run.py has written g0/results/<tag>/
+    python bench/asr/gate0.py score --work g0/ --arms nemotron+lex,nemotron
+
+``tracks.tsv`` is ``dir|file_path|n`` (the tracks to sample, from a bounded
+aggregate query). Stdlib only, like the rest of bench/asr.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import shlex
+import subprocess
+import sys
+import tomllib
+from collections import Counter, defaultdict
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+
+from align import DEL, INS, align, char_distance
+from prepare import cut, silences
+from textnorm import name_key, norm_words
+
+DB_PREFIX = "/books/"
+FINDINGS_SQL = (
+    "SELECT coalesce(json_agg(json_build_object('id', id, 'start', start_sec, 'end', end_sec, "
+    "'type', issue_type, 'orig', original_text, 'fix', suggested_correction)), '[]')::text "
+    "FROM (SELECT * FROM transcript_findings WHERE file_path = :'fp' AND patch_state = 'applied' "
+    "ORDER BY start_sec LIMIT 100) f;\n")
+WORDS_SQL = ("SELECT json_build_object('model', model_name, 'segments', segments)::text "
+             "FROM transcripts WHERE file_path = :'fp' LIMIT 1;\n")
+NAME_TYPES = {"misheard_proper_noun"}
+
+
+def psql(cmd: str, sql: str, fp: str) -> str:
+    res = subprocess.run(shlex.split(cmd) + ["-At", "-v", "ON_ERROR_STOP=1", "-v", f"fp={fp}"],
+                         input=sql, capture_output=True, text=True, check=True)
+    return res.stdout.strip()
+
+
+def clip_id(key: str, file_path: str) -> str:
+    import re
+    import zlib
+
+    m = re.search(r" - (\d+) - ", file_path)
+    return f"{key}-{m.group(1) if m else zlib.crc32(file_path.encode()) % 10_000}"
+
+
+# --------------------------------------------------------------------------- fetch
+def cmd_fetch(args: argparse.Namespace) -> int:
+    books = tomllib.loads(args.books.read_text(encoding="utf-8"))["books"]
+    work = args.work
+    for sub in ("prod", "findings"):
+        (work / sub).mkdir(parents=True, exist_ok=True)
+    clips = []
+    for line in args.tracks.read_text(encoding="utf-8").splitlines():
+        parts = line.split("|")
+        if len(parts) < 3 or not parts[1].startswith(DB_PREFIX):
+            continue
+        book_dir, fp = parts[0], parts[1]
+        key = next((k for k, b in books.items() if b["match"] in book_dir), None)
+        if key is None:
+            print(f"skip (no book entry): {book_dir}")
+            continue
+        cid = clip_id(key, fp)
+        clips.append({"id": cid, "book": key, "file": fp})
+        fdst, pdst = work / "findings" / f"{cid}.json", work / "prod" / f"{cid}.json"
+        if not fdst.exists():
+            fdst.write_text(psql(args.psql, FINDINGS_SQL, fp), encoding="utf-8")
+        if not pdst.exists():
+            row = json.loads(psql(args.psql, WORDS_SQL, fp))
+            words = [[w["word"], w["start"], w["end"]]
+                     for seg in row["segments"] for w in (seg.get("words") or [])]
+            pdst.write_text(json.dumps({"clip": cid, "model": row["model"],
+                                        "text": " ".join(w for w, _, _ in words), "words": words}),
+                            encoding="utf-8")
+        print(f"{cid}: {len(json.loads(fdst.read_text()))} applied findings")
+    (work / "clips.json").write_text(json.dumps({"books": books, "clips": clips}, indent=1),
+                                     encoding="utf-8")
+    return 0
+
+
+# ------------------------------------------------------------------------- prepare
+def cmd_prepare(args: argparse.Namespace) -> int:
+    work = args.work
+    spec = json.loads((work / "clips.json").read_text(encoding="utf-8"))
+    (work / "audio").mkdir(exist_ok=True)
+    man: dict = {"set": "gate0", "books": {k: {"title": b["title"], "names": [], "name_forms": []}
+                                           for k, b in spec["books"].items()}, "clips": []}
+    for c in spec["clips"]:
+        src = args.books_mount / c["file"].removeprefix(DB_PREFIX)
+        wav = work / "audio" / f"{c['id']}.wav"
+        if not wav.exists():
+            cut(src, wav)
+        import wave
+
+        with wave.open(str(wav)) as w:
+            dur = w.getnframes() / w.getframerate()
+        man["clips"].append({**c, "duration": round(dur, 3), "audio": f"audio/{c['id']}.wav",
+                             "silences": silences(wav)})
+        print(f"{c['id']}: {dur / 60:.1f} min")
+    (work / "manifest.json").write_text(json.dumps(man), encoding="utf-8")
+    hours = sum(c["duration"] for c in man["clips"]) / 3600
+    print(f"{len(man['clips'])} clips, {hours:.2f} h")
+    return 0
+
+
+# --------------------------------------------------------------------------- score
+def keys(text: str) -> list[str]:
+    return [name_key(w) for w in norm_words(text)]
+
+
+def timed_tokens(words: list[list]) -> tuple[list[str], list[float]]:
+    """Production words -> normalised tokens, each with its word's start time."""
+    toks, times = [], []
+    for w, s, _ in words:
+        for k in keys(w):
+            toks.append(k)
+            times.append(float(s))
+    return toks, times
+
+
+def find_seq(toks: list[str], seq: list[str], lo: int = 0, hi: int | None = None) -> list[int]:
+    hi = len(toks) if hi is None else hi
+    n = len(seq)
+    return [i for i in range(lo, max(lo, hi - n + 1)) if toks[i:i + n] == seq]
+
+
+def fix_rules(findings: list[dict]) -> list[dict]:
+    """Each applied finding as (orig tokens -> fix tokens, introduced / removed tokens)."""
+    rules = []
+    for f in findings:
+        o, x = keys(f["orig"] or ""), keys(f["fix"] or "")
+        if not o or not x or o == x:
+            continue
+        intro = list((Counter(x) - Counter(o)).elements())
+        gone = list((Counter(o) - Counter(x)).elements())
+        if not intro:
+            continue
+        rules.append({**f, "o": o, "x": x, "intro": intro, "gone": gone})
+    return rules
+
+
+def ref_to_hyp(ops) -> tuple[dict[int, int], dict[int, list[int]]]:
+    """Map each aligned production index to its candidate index, plus insertions after it."""
+    r2h: dict[int, int] = {}
+    ins_after: dict[int, list[int]] = defaultdict(list)
+    last_ref = -1
+    for op in ops:
+        if op.kind == INS:
+            ins_after[last_ref].append(op.hyp)
+            continue
+        if op.hyp is not None:
+            r2h[op.ref] = op.hyp
+        last_ref = op.ref
+    return r2h, ins_after
+
+
+def hyp_window(i: int, j: int, r2h: dict[int, int], ins_after: dict[int, list[int]],
+               pad: int = 1) -> list[int] | None:
+    """Candidate token indices covering production tokens [i, j), widened by ``pad``."""
+    idx: set[int] = set()
+    for r in range(i - pad, j + pad):
+        if r in r2h:
+            idx.add(r2h[r])
+        idx.update(ins_after.get(r, []))
+    if not any(r in r2h for r in range(i - pad - 3, j + pad + 3)):
+        return None  # outside the aligned run
+    if idx:
+        lo, hi = min(idx), max(idx)
+        return list(range(lo, hi + 1))
+    return []
+
+
+def near(a: str, b: str) -> bool:
+    return a != b and a[:1] == b[:1] and char_distance(a, b) <= max(1, len(b) // 4)
+
+
+def score_arm(work: Path, arm: str | None, spec: dict) -> dict:
+    """Score one arm (``None`` = production itself)."""
+    sites: dict[str, dict] = {}            # dedupe by clip + production index
+    per_book: dict[str, Counter] = defaultdict(Counter)
+    name_counts: dict[str, Counter] = defaultdict(Counter)  # book:name -> exact/near counts
+    content = {"tracks": 0, "prod_words": 0, "hyp_words": 0, "longest_del_run": 0,
+               "del_runs_ge20": 0, "ratio_out_of_band": [], "unaligned_frac": []}
+    misses: list[dict] = []
+    book_rules: dict[str, list[dict]] = defaultdict(list)
+    clip_rules: dict[str, list[dict]] = {}
+    for c in spec["clips"]:
+        rules = fix_rules(json.loads((work / "findings" / f"{c['id']}.json").read_text()))
+        clip_rules[c["id"]] = rules
+        book_rules[c["book"]].extend(r for r in rules if r["type"] in NAME_TYPES and len(r["o"]) <= 3)
+
+    for c in spec["clips"]:
+        prod = json.loads((work / "prod" / f"{c['id']}.json").read_text())
+        ptoks, ptimes = timed_tokens(prod["words"])
+        if arm is None:
+            htoks = ptoks
+        else:
+            hp = work / "results" / arm / f"{c['id']}.json"
+            if not hp.exists():
+                continue
+            htoks = keys(json.loads(hp.read_text())["text"])
+        al = align(ptoks, htoks)
+        r2h, ins_after = ref_to_hyp(al.ops)
+
+        # content: dropped runs and length ratio
+        content["tracks"] += 1
+        content["prod_words"] += len(ptoks)
+        content["hyp_words"] += len(htoks)
+        run = 0
+        for op in al.ops:
+            run = run + 1 if op.kind == DEL else 0
+            if run == 20:
+                content["del_runs_ge20"] += 1
+            content["longest_del_run"] = max(content["longest_del_run"], run)
+        ratio = len(htoks) / max(1, len(ptoks))
+        if not 0.95 <= ratio <= 1.05:
+            content["ratio_out_of_band"].append([c["id"], round(ratio, 3)])
+        cov = sum(1 for op in al.ops if op.ref is not None) / max(1, len(ptoks))
+        content["unaligned_frac"].append([c["id"], round(1 - cov, 3)])
+
+        # fix sites
+        def add_site(i: int, rule: dict, kind: str, c: dict = c, r2h: dict = r2h,
+                     ins_after: dict = ins_after, htoks: list = htoks) -> None:
+            key = f"{c['id']}:{i}"
+            if key in sites and sites[key]["kind"] == "strict":
+                return
+            win = hyp_window(i, i + len(rule["o"]), r2h, ins_after)
+            if win is None:
+                verdict, got = "unaligned", []
+            else:
+                got = [htoks[h] for h in win]
+                bag = Counter(got)
+                if not Counter(rule["intro"]) - bag:
+                    verdict = "fixed"
+                elif rule["gone"] and not Counter(rule["gone"]) - bag:
+                    verdict = "same_error"
+                elif any(near(g, t) for t in rule["intro"] for g in got):
+                    verdict = "near_miss"
+                else:
+                    verdict = "other"
+            sites[key] = {"kind": kind, "book": c["book"], "clip": c["id"], "verdict": verdict,
+                          "name": rule["type"] in NAME_TYPES, "orig": rule["orig"],
+                          "fix": rule["fix"], "got": " ".join(got)}
+
+        for rule in clip_rules[c["id"]]:
+            lo = next((k for k, t in enumerate(ptimes) if t >= rule["start"] - 1), len(ptimes))
+            hi = next((k for k, t in enumerate(ptimes) if t > rule["end"] + 1), len(ptimes))
+            for i in find_seq(ptoks, rule["o"], lo, hi):
+                add_site(i, rule, "strict")
+        for rule in book_rules[c["book"]]:
+            for i in find_seq(ptoks, rule["o"]):
+                add_site(i, rule, "book")
+
+        # name consistency over the corrected names of this book
+        targets = {t for r in book_rules[c["book"]] for t in r["intro"] if len(t) >= 4}
+        for tok in htoks:
+            for t in targets:
+                if tok == t:
+                    name_counts[f"{c['book']}:{t}"]["exact"] += 1
+                elif near(tok, t):
+                    name_counts[f"{c['book']}:{t}"]["near"] += 1
+
+    for s in sites.values():
+        b = per_book[s["book"]]
+        b[f"{s['kind']}_n"] += 1
+        b[f"{s['kind']}_{s['verdict']}"] += 1
+        if s["name"]:
+            b[f"{s['kind']}_name_n"] += 1
+            b[f"{s['kind']}_name_{s['verdict']}"] += 1
+        if s["verdict"] != "fixed" and len(misses) < 400:
+            misses.append(s)
+
+    def rate(c: Counter, kind: str, name: bool = False) -> float | None:
+        p = f"{kind}_name" if name else kind
+        return round(c[f"{p}_fixed"] / c[f"{p}_n"], 4) if c[f"{p}_n"] else None
+
+    total = Counter()
+    for b in per_book.values():
+        total.update(b)
+    cons = {}
+    for k, c in name_counts.items():
+        n = c["exact"] + c["near"]
+        if n >= 3:
+            cons[k] = {"exact": c["exact"], "near": c["near"], "consistency": round(c["exact"] / n, 4)}
+    tot_exact = sum(v["exact"] for v in cons.values())
+    tot_all = sum(v["exact"] + v["near"] for v in cons.values())
+    return {
+        "arm": arm or "production",
+        "sites": {kind: {"n": total[f"{kind}_n"], "fixed": rate(total, kind),
+                         "name_n": total[f"{kind}_name_n"], "name_fixed": rate(total, kind, True),
+                         "verdicts": {v: total[f"{kind}_{v}"] for v in
+                                      ("fixed", "same_error", "near_miss", "other", "unaligned")}}
+                  for kind in ("strict", "book")},
+        "per_book": {k: {"strict_n": b["strict_n"], "strict_fixed": rate(b, "strict"),
+                         "book_n": b["book_n"], "book_fixed": rate(b, "book")}
+                     for k, b in sorted(per_book.items())},
+        "consistency": {"pooled": round(tot_exact / tot_all, 4) if tot_all else None,
+                        "names": dict(sorted(cons.items()))},
+        "content": content,
+        "misses": misses,
+    }
+
+
+CRITERIA = """Gate 0 pass criteria (fixed before the run):
+  P1  strict fix sites fixed >= 80% pooled, and >= 60% in every book with >= 5 strict sites
+  P2  corrected-name consistency >= 90% pooled, and >= production's
+  P3  no skipped passages: no run of >= 20 production words missing, word-count ratio 0.95-1.05 per track"""
+
+
+def verdict(arm: dict, prod: dict) -> dict:
+    s = arm["sites"]["strict"]
+    books_ok = [k for k, b in arm["per_book"].items()
+                if b["strict_n"] >= 5 and (b["strict_fixed"] or 0) < 0.60]
+    p1 = (s["fixed"] or 0) >= 0.80 and not books_ok
+    pc, pp = arm["consistency"]["pooled"] or 0, prod["consistency"]["pooled"] or 0
+    p2 = pc >= 0.90 and pc >= pp
+    c = arm["content"]
+    p3 = c["del_runs_ge20"] == 0 and not c["ratio_out_of_band"]
+    return {"P1": p1, "P1_books_below_60": books_ok, "P2": p2, "P3": p3, "pass": p1 and p2 and p3}
+
+
+def cmd_score(args: argparse.Namespace) -> int:
+    work = args.work
+    spec = json.loads((work / "manifest.json").read_text(encoding="utf-8"))
+    out = work / "report"
+    out.mkdir(exist_ok=True)
+    prod = score_arm(work, None, spec)
+    arms = [score_arm(work, a, spec) for a in args.arms.split(",") if a]
+    for a in arms:
+        a["verdict"] = verdict(a, prod)
+    (out / "gate0.json").write_text(json.dumps({"criteria": CRITERIA, "production": prod,
+                                                "arms": arms}, indent=1), encoding="utf-8")
+
+    def pct(v: float | None) -> str:
+        return "-" if v is None else f"{100 * v:.1f}%"
+
+    lines = ["# Gate 0 — weak-label fantasy check", "", "```", CRITERIA, "```", "",
+             ("| Arm | Strict sites fixed | Name sites | Book-wide sites fixed | Name consistency "
+              "| Longest dropped run | Words vs prod | Verdict |"),
+             "|---|---|---|---|---|---|---|---|"]
+    for a in [prod, *arms]:
+        s, b, c = a["sites"]["strict"], a["sites"]["book"], a["content"]
+        v = a.get("verdict")
+        lines.append(
+            f"| {a['arm']} | {pct(s['fixed'])} of {s['n']} | {pct(s['name_fixed'])} of {s['name_n']} "
+            f"| {pct(b['fixed'])} of {b['n']} | {pct(a['consistency']['pooled'])} "
+            f"| {c['longest_del_run']} | {c['hyp_words'] / max(1, c['prod_words']):.3f} "
+            f"| {'-' if v is None else ('PASS' if v['pass'] else 'FAIL') + ' ' + ' '.join(k for k in ('P1', 'P2', 'P3') if v[k])} |")
+    for a in arms:
+        lines += ["", f"## {a['arm']} by book", "",
+                  "| Book | Strict fixed | Book-wide fixed | Production strict |", "|---|---|---|---|"]
+        for k, b in a["per_book"].items():
+            pb = prod["per_book"].get(k, {})
+            lines.append(f"| {k} | {pct(b['strict_fixed'])} of {b['strict_n']} "
+                         f"| {pct(b['book_fixed'])} of {b['book_n']} | {pct(pb.get('strict_fixed'))} |")
+        lines += ["", "Verdicts (strict): " + json.dumps(a["sites"]["strict"]["verdicts"])]
+    (out / "gate0.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    print("\n".join(lines))
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    f = sub.add_parser("fetch")
+    f.add_argument("--tracks", type=Path, required=True)
+    f.add_argument("--books", type=Path, default=HERE / "gate0_books.toml")
+    f.add_argument("--work", type=Path, required=True)
+    f.add_argument("--psql", required=True)
+    p = sub.add_parser("prepare")
+    p.add_argument("--work", type=Path, required=True)
+    p.add_argument("--books-mount", type=Path, required=True)
+    s = sub.add_parser("score")
+    s.add_argument("--work", type=Path, required=True)
+    s.add_argument("--arms", required=True, help="comma list of results/<tag> dirs")
+    args = ap.parse_args(argv)
+    return {"fetch": cmd_fetch, "prepare": cmd_prepare, "score": cmd_score}[args.cmd](args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
