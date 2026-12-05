@@ -390,15 +390,20 @@ class NemotronBackend(Backend):
                 reply = json.loads(r.read())
         except urllib.error.HTTPError as e:
             raise RuntimeError(f"nemo-speech {e.code}: {e.read()[:500]!r}") from e
-        if reply.get("transcription", {}).get("words"):
+        words = [[w["word"], w["start"], w["end"]]
+                 for w in reply.get("transcription", {}).get("words") or []
+                 if "start" in w and "end" in w]
+        if words:
             self.word_times += 1  # native CTC word timestamps came back
-        return reply["choices"][0]["message"]["content"].strip()
+        return reply["choices"][0]["message"]["content"].strip(), words
 
     def transcribe(self, audios: list[Any], terms: list[str]) -> list[str]:
         from concurrent.futures import ThreadPoolExecutor
 
         with ThreadPoolExecutor(max_workers=len(audios)) as pool:
-            return list(pool.map(lambda a: self._one(a, terms), audios))
+            got = list(pool.map(lambda a: self._one(a, terms), audios))
+        self.last_words = [w for _, w in got]  # window-relative [word, start, end]
+        return [t for t, _ in got]
 
     def sync(self) -> None:
         pass
@@ -479,13 +484,17 @@ def main(argv: list[str] | None = None) -> int:
         backend.sync()
         t = time.perf_counter()
         texts: list[str] = []
+        words: list[list[Any]] = []  # [word, start, end] in clip time, when the backend has them
         for i in range(0, len(chunks), args.batch):
             texts.extend(backend.transcribe(chunks[i:i + args.batch], terms))
+            for (a, _), ws in zip(wins[i:i + args.batch], getattr(backend, "last_words", [])):
+                words.extend([w, round(a + s, 3), round(a + e, 3)] for w, s, e in ws)
         backend.sync()
         wall = time.perf_counter() - t
         dst.write_text(json.dumps({
             "clip": clip["id"], "text": " ".join(texts), "audio_sec": round(dur, 3),
             "wall_sec": round(wall, 3), "windows": [[a, b, tx] for (a, b), tx in zip(wins, texts)],
+            **({"words": words} if words else {}),
         }), encoding="utf-8")
         print(f"{clip['id']}: {dur / 60:.1f} min in {wall:.1f} s ({dur / wall:.0f}x), "
               f"{len(wins)} windows", flush=True)
