@@ -410,15 +410,25 @@ var _ lexiconCoverageStore = (*db.DB)(nil)
 // server keeps no lexicons or the read failed.
 type apiLexiconStatus struct {
 	Enabled bool `json:"enabled"`
+	// RunnerApplies is the redo gate: a runner that applies lexicons
+	// (appliesLexicons on its self-report) reported within the last 7 days
+	// (db.LexiconRunnerWindow). While false, redoBooks and redoTranscripts are
+	// 0: the books whose transcripts predate their lexicon are notAppliedBooks,
+	// since a requeue would transcribe them without it again.
+	RunnerApplies *bool `json:"runnerAppliesLexicons"`
 	// Books has a transcript, a stored lexicon or a recorded failure.
 	Books *int64 `json:"books"`
 	// WithLexicon has a stored lexicon; NoLexicon has transcripts and none.
 	WithLexicon *int64 `json:"withLexicon"`
 	NoLexicon   *int64 `json:"noLexicon"`
 	// RedoBooks has a lexicon and transcripts made without it (RedoTranscripts
-	// of them in all): they need transcribing again.
+	// of them in all), and a runner applies lexicons: they need transcribing
+	// again.
 	RedoBooks       *int64 `json:"redoBooks"`
 	RedoTranscripts *int64 `json:"redoTranscripts"`
+	// NotAppliedBooks has a lexicon and transcripts made without it while no
+	// runner applies lexicons: nothing to requeue yet.
+	NotAppliedBooks *int64 `json:"notAppliedBooks"`
 	// FailedBooks had their newest generation fail.
 	FailedBooks *int64 `json:"failedBooks"`
 }
@@ -444,5 +454,6 @@ func (s *MCPServer) statusLexicons(ctx context.Context, cfg *config.Config) apiL
 	}
 	out.Books, out.WithLexicon, out.NoLexicon = &c.Books, &c.WithLexicon, &c.NoLexicon
 	out.RedoBooks, out.RedoTranscripts, out.FailedBooks = &c.RedoBooks, &c.RedoTranscripts, &c.FailedBooks
+	out.RunnerApplies, out.NotAppliedBooks = &c.RunnerApplies, &c.NotAppliedBooks
 	return out
 }

@@ -35,6 +35,9 @@ type RunnerReportWrite struct {
 	GPU       []byte
 	LastError []byte
 	LogTail   []byte
+	// AppliesLexicons is the runner's appliesLexicons capability (migration
+	// 28): nil when it did not say (an older runner).
+	AppliesLexicons *bool
 }
 
 // RunnerReport is one stored report. LogTail is set only by RunnerReport (the
@@ -49,8 +52,10 @@ type RunnerReport struct {
 	LastError    []byte
 	LogTail      []byte
 	LogTailCount int
-	ReportedAt   time.Time
-	AgeSeconds   float64
+	// AppliesLexicons: see RunnerReportWrite.
+	AppliesLexicons *bool
+	ReportedAt      time.Time
+	AgeSeconds      float64
 }
 
 // UpsertRunnerReport replaces the runner's row (reported_at = now()) and, in
@@ -65,8 +70,8 @@ func (db *DB) UpsertRunnerReport(ctx context.Context, r RunnerReportWrite) error
 
 	if _, err := tx.Exec(ctx, `
 		INSERT INTO runner_reports
-		    (runner, version, host, pid, started_at, gpu, last_error, log_tail, reported_at)
-		VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7::jsonb, COALESCE($8::jsonb, '[]'::jsonb), now())
+		    (runner, version, host, pid, started_at, gpu, last_error, log_tail, applies_lexicons, reported_at)
+		VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7::jsonb, COALESCE($8::jsonb, '[]'::jsonb), $9, now())
 		ON CONFLICT (runner) DO UPDATE SET
 		    version     = EXCLUDED.version,
 		    host        = EXCLUDED.host,
@@ -75,8 +80,9 @@ func (db *DB) UpsertRunnerReport(ctx context.Context, r RunnerReportWrite) error
 		    gpu         = EXCLUDED.gpu,
 		    last_error  = EXCLUDED.last_error,
 		    log_tail    = EXCLUDED.log_tail,
+		    applies_lexicons = EXCLUDED.applies_lexicons,
 		    reported_at = EXCLUDED.reported_at`,
-		r.Runner, r.Version, r.Host, r.PID, r.StartedAt, r.GPU, r.LastError, r.LogTail); err != nil {
+		r.Runner, r.Version, r.Host, r.PID, r.StartedAt, r.GPU, r.LastError, r.LogTail, r.AppliesLexicons); err != nil {
 		return fmt.Errorf("runner report: upsert: %w", err)
 	}
 	if _, err := tx.Exec(ctx, `
@@ -96,7 +102,7 @@ func (db *DB) UpsertRunnerReport(ctx context.Context, r RunnerReportWrite) error
 func (db *DB) RunnerReports(ctx context.Context, limit int) ([]RunnerReport, error) {
 	rows, err := db.pool.Query(ctx, `
 		SELECT runner, version, host, pid, started_at, gpu, last_error,
-		       jsonb_array_length(log_tail), reported_at,
+		       jsonb_array_length(log_tail), applies_lexicons, reported_at,
 		       EXTRACT(EPOCH FROM (now() - reported_at))::float8
 		  FROM runner_reports
 		 ORDER BY reported_at DESC, runner
@@ -107,7 +113,7 @@ func (db *DB) RunnerReports(ctx context.Context, limit int) ([]RunnerReport, err
 	out, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (RunnerReport, error) {
 		var r RunnerReport
 		err := row.Scan(&r.Runner, &r.Version, &r.Host, &r.PID, &r.StartedAt, &r.GPU, &r.LastError,
-			&r.LogTailCount, &r.ReportedAt, &r.AgeSeconds)
+			&r.LogTailCount, &r.AppliesLexicons, &r.ReportedAt, &r.AgeSeconds)
 		return r, err
 	})
 	if err != nil {
@@ -123,13 +129,13 @@ func (db *DB) RunnerReport(ctx context.Context, runner string) (RunnerReport, er
 	var r RunnerReport
 	err := db.pool.QueryRow(ctx, `
 		SELECT runner, version, host, pid, started_at, gpu, last_error, log_tail,
-		       jsonb_array_length(log_tail), reported_at,
+		       jsonb_array_length(log_tail), applies_lexicons, reported_at,
 		       EXTRACT(EPOCH FROM (now() - reported_at))::float8
 		  FROM runner_reports
 		 WHERE $1 = '' OR runner = $1
 		 ORDER BY reported_at DESC, runner
 		 LIMIT 1`, runner).Scan(&r.Runner, &r.Version, &r.Host, &r.PID, &r.StartedAt, &r.GPU,
-		&r.LastError, &r.LogTail, &r.LogTailCount, &r.ReportedAt, &r.AgeSeconds)
+		&r.LastError, &r.LogTail, &r.LogTailCount, &r.AppliesLexicons, &r.ReportedAt, &r.AgeSeconds)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return RunnerReport{}, ErrRunnerReportNotFound
 	}

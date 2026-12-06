@@ -58,8 +58,9 @@ each book to its `#book-findings` section.
   (`book_dir`, model, recipe, `dropped`) with the control token; an ASIN is
   resolved through `book_metadata` (`409` when ambiguous, as on the `POST`); `503` on a database without the lexicon capability (the
   demo). A stored-mode failure is recorded as a `lexicon` pipeline event, and
-  `statusLexicons` is `GET /api/v1/status`'s `lexicons` coverage block (the
-  demo serves `demo_lexicon.go`'s fixture)
+  `statusLexicons` is `GET /api/v1/status`'s `lexicons` coverage block, with
+  the `runnerAppliesLexicons` redo gate and `notAppliedBooks` (the demo serves
+  `demo_lexicon.go`'s fixture; `failed` shows the gate closed)
 - `tools.go` — tool handlers (`ToolHandlers`, `DBInterface`)
 - `types.go` — shared result formatters
 - `demo.go` — in-memory fixture for `--demo` mode

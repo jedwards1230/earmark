@@ -92,7 +92,9 @@ Environment variables (systemd EnvironmentFile on Linux, the service XML on Wind
     ASR_DIARIZE                 default: false (true enables NeMo Sortformer)
     ASR_COMPUTE_TYPE            default: bfloat16
     ASR_CHUNK_THRESHOLD_SECONDS default: 900 (single-pass below; chunked above)
-    ASR_BIASING_ENABLED         default: false (true applies NeMo boosting_tree word-boosting)
+    ASR_BIASING_ENABLED         default: false (true applies NeMo boosting_tree word-boosting with the
+                                book's lexicon asr_terms, else its bias_terms; and reports
+                                appliesLexicons, so the server counts lexicon redos)
     ASR_BIASING_ALPHA           default: 2.5 (boosting weight; 2–3 is typical, ≥6 injects terms)
     RUNNER_IDENTITY             default: earmark-runner-pid-<pid>
     RUNNER_POLL_INTERVAL_SECONDS  default: 30
@@ -341,6 +343,12 @@ ASR_COMPUTE_TYPE: str = os.environ.get("ASR_COMPUTE_TYPE", "bfloat16")
 # when not spoken. Default 2.5 is a conservative midpoint validated in practice.
 ASR_BIASING_ENABLED: bool = os.environ.get("ASR_BIASING_ENABLED", "false").lower() == "true"
 ASR_BIASING_ALPHA: float = float(os.environ.get("ASR_BIASING_ALPHA", "2.5"))
+
+# Where a job's boosting terms came from (_job_bias): the book's lexicon
+# (CONTRACT §2.21 "ASR terms") replaces its bias_terms when it has one. Named in
+# caps_skipped_reason; the lexicon's id is reported on complete.
+BIAS_SOURCE_LEXICON = "lexicon"
+BIAS_SOURCE_BIAS_TERMS = "bias_terms"
 
 RUNNER_IDENTITY: str = os.environ.get(
     "RUNNER_IDENTITY", f"earmark-runner-pid-{os.getpid()}"
@@ -864,6 +872,9 @@ class _ApiConn:
         # file_path → raw bias_terms from the last claim on this handle, read
         # back by _fetch_bias_terms (the claim response carries them).
         self.claim_bias_terms: dict[str, Any] = {}
+        # file_path → the raw lexicon block ({id, asrTerms} or None) from the
+        # last claim, read back by _fetch_lexicon.
+        self.claim_lexicons: dict[str, Any] = {}
         # ProxyHandler({}): ignore HTTP(S)_PROXY from the environment, so the
         # bearer token only ever goes straight to EARMARK_API_URL.
         self._opener = urllib.request.build_opener(
@@ -1448,7 +1459,8 @@ def _claim_job(conn: _ApiConn) -> dict[str, Any] | None:
     main loop (logged, retried next poll). Not retried in place: a claim whose
     response was lost is recovered by the server on the next poll (the job
     still claimed by this runner comes back with "resumed": true). The book's
-    raw bias_terms ride along and are stashed for _fetch_bias_terms.
+    raw bias_terms and current lexicon ride along and are stashed for
+    _fetch_bias_terms / _fetch_lexicon.
     """
     if BUSY_FLAG_PATH.exists():
         log.info("Busy flag present (%s) — skipping claim", BUSY_FLAG_PATH)
@@ -1478,6 +1490,7 @@ def _claim_job(conn: _ApiConn) -> dict[str, Any] | None:
         # checkpoint like any claim; the attempt counter moved on by one.
         log.info("resumed claim %s (still claimed by %s)", job["id"], conn.identity)
     conn.claim_bias_terms[file_path] = job.get("biasTerms")
+    conn.claim_lexicons[file_path] = job.get("lexicon")  # absent from an older server
     return {"id": job["id"], "file_path": file_path, "checksum": job.get("checksum")}
 
 
@@ -1816,6 +1829,9 @@ def _self_report() -> dict[str, Any]:
         "startedAt": RUNNER_STARTED_AT,
         "gpu": _gpu_stats(),
         "lastError": last_error,
+        # The lexicon coverage's redo gate (CONTRACT §2.21 "Coverage"): this
+        # runner boosts with the claim's lexicon terms.
+        "appliesLexicons": ASR_BIASING_ENABLED,
         "logTail": [],
     }
     budget = REPORT_MAX_BYTES - _report_size(report)
@@ -2182,6 +2198,61 @@ def _fetch_bias_terms(conn: _ApiConn, file_path: str) -> list[str] | None:
     return _clean_bias_terms(raw, book_dir)
 
 
+def _fetch_lexicon(conn: _ApiConn, file_path: str) -> tuple[int, list[str]] | None:
+    """
+    The book's current lexicon as the claim response carried it (CONTRACT
+    §2.21 "ASR terms"): (lexicon id, asr_terms stripped of blanks).
+
+    None when the claim carried none (the book has no lexicon, the server
+    could not read it, or the server predates lexicons), the block is
+    malformed, or no term is left — the job then falls back to the book's
+    bias_terms. Never raises.
+    """
+    book_dir = posixpath.dirname(file_path)
+    raw = conn.claim_lexicons.get(file_path)
+    if raw is None:
+        return None
+    lexicon_id = raw.get("id") if isinstance(raw, dict) else None
+    terms = raw.get("asrTerms") if isinstance(raw, dict) else None
+    if (not isinstance(lexicon_id, int) or isinstance(lexicon_id, bool)
+            or not isinstance(terms, list)):
+        log.warning("lexicon for book_dir=%r is malformed (falling back to bias_terms)", book_dir)
+        return None
+    cleaned = [t.strip() for t in terms if isinstance(t, str) and t.strip()]
+    if not cleaned:
+        return None
+    log.info("Loaded %d lexicon term(s) (lexicon #%d) for book_dir=%r",
+             len(cleaned), lexicon_id, book_dir)
+    return lexicon_id, cleaned
+
+
+def _job_bias(conn: _ApiConn, file_path: str) -> tuple[list[str] | None, int | None, str | None]:
+    """
+    The terms to boost this job with, the lexicon they came from and their
+    source: the claim's lexicon when it has one (its asr_terms replace the
+    bias_terms), else the book's bias_terms (lexicon None), else nothing.
+    Called only when boosting is on (ASR_BIASING_ENABLED, a provider with
+    "biasing").
+    """
+    lexicon = _fetch_lexicon(conn, file_path)
+    if lexicon is not None:
+        return lexicon[1], lexicon[0], BIAS_SOURCE_LEXICON
+    terms = _fetch_bias_terms(conn, file_path)
+    return terms, None, (BIAS_SOURCE_BIAS_TERMS if terms else None)
+
+
+def _applied_lexicon_id(result: dict[str, Any], lexicon_id: int | None) -> int | None:
+    """The complete body's lexiconId: the job's lexicon only when word-boosting
+    actually ran (caps_applied.context_biasing true) — with its terms, as
+    _job_bias chose them — else None."""
+    if lexicon_id is None:
+        return None
+    caps = result.get("caps_applied")
+    if not isinstance(caps, dict) or caps.get("context_biasing") is not True:
+        return None
+    return lexicon_id
+
+
 def _clean_bias_terms(raw: list[Any] | None, book_dir: str) -> list[str] | None:
     """Strip the terms and drop blanks; None when nothing is left."""
     if not raw:
@@ -2237,6 +2308,9 @@ def _mark_done(
         "asrRunnerVersion": _provenance_runner_version(),
         "asrParams": _asr_params(),
         "metrics": _api_metrics(result),
+        # The lexicon word-boosting ran with (main: _applied_lexicon_id), else
+        # null; an older server ignores the key.
+        "lexiconId": result.get("lexicon_id"),
     }
     status, doc = conn.request(
         "POST", _job_path(job_id, "complete"), body,
@@ -2988,9 +3062,11 @@ def _build_capability_descriptor(
         (_build_segments builds words[] with start/end); always requested
         (asr_model.transcribe(..., timestamps=True) on every path).
       - context_biasing   APPLIED iff word-boosting actually ran this job
-        (provider's ``active_terms`` = bias_terms present AND ASR_BIASING_ENABLED);
-        REQUESTED iff the book had non-empty bias_terms. requested-but-not-applied
-        → caps_skipped_reason (e.g. ASR_BIASING_ENABLED is off).
+        (provider's ``active_terms`` = terms present AND ASR_BIASING_ENABLED);
+        REQUESTED iff the job had non-empty terms — the book's lexicon asr_terms,
+        else its bias_terms (_job_bias). requested-but-not-applied →
+        caps_skipped_reason (e.g. ASR_BIASING_ENABLED is off), naming the
+        terms' source (_JobContext.bias_source).
       - diarization       APPLIED iff Sortformer ran AND produced speakers
         (speaker_count not None); REQUESTED iff ASR_DIARIZE.
       - confidence_scores APPLIED is always false — the TDT decoder emits no
@@ -3026,13 +3102,16 @@ def _build_capability_descriptor(
     # caps_skipped_reason: requested-but-not-applied keys → short reason.
     caps_skipped_reason: dict[str, str] = {}
     if requested_biasing and not applied_biasing:
+        # Name the terms' source (_job_bias): the lexicon's or the bias_terms.
+        source = _active_job.bias_source if _active_job is not None else None
+        terms = "lexicon terms" if source == BIAS_SOURCE_LEXICON else "bias terms"
         if not ASR_BIASING_ENABLED:
             caps_skipped_reason["context_biasing"] = (
-                "ASR_BIASING_ENABLED is off; bias terms present but boosting disabled"
+                f"ASR_BIASING_ENABLED is off; {terms} present but boosting disabled"
             )
         else:
             caps_skipped_reason["context_biasing"] = (
-                "bias terms could not be applied this run"
+                f"{terms} could not be applied this run"
             )
     if requested_diarization and not diarization_applied:
         caps_skipped_reason["diarization"] = (
@@ -3219,10 +3298,13 @@ class _JobContext:
         bias_terms: list[str] | None = None,
         should_yield: Any = None,
         checksum: str | None = None,
+        bias_source: str | None = None,
     ) -> None:
         self.job_id = job_id
         self.file_path = file_path
         self.bias_terms = bias_terms
+        # Where bias_terms came from (BIAS_SOURCE_*), for caps_skipped_reason.
+        self.bias_source = bias_source
         self.should_yield = should_yield
         # The job's content checksum (transcription_jobs.checksum): a same-size,
         # same-mtime replacement of the file still invalidates its checkpoint.
@@ -4389,6 +4471,25 @@ def _clear_boosting_config(model: Any) -> None:
         raise
 
 
+def _boosting_words(terms: list[str]) -> list[str]:
+    """
+    NeMo word boosting's view of a term list: each term split on whitespace
+    into single words, deduplicated ignoring case (the first spelling kept), in
+    order. Multi-word phrases in the boosting tree wreck Parakeet-TDT's WER —
+    the ASR bench measured 5.8 % with whole lexicon phrases vs 3.2 % split —
+    while the single name words keep the gain.
+    """
+    words: list[str] = []
+    seen: set[str] = set()
+    for term in terms:
+        for word in term.split():
+            key = word.casefold()
+            if key not in seen:
+                seen.add(key)
+                words.append(word)
+    return words
+
+
 class NeMoParakeetProvider(ASRProvider):
     """
     ASRProvider backed by NVIDIA NeMo Parakeet-TDT (the original implementation).
@@ -4491,7 +4592,8 @@ class NeMoParakeetProvider(ASRProvider):
 
         When ASR_BIASING_ENABLED is true and *bias_terms* is non-empty, applies
         the boosting_tree word-boosting recipe to the model before inference:
-          1. Writes bias_terms to a temp file (one term per line).
+          1. Writes the single words of bias_terms (_boosting_words) to a temp
+             file, one per line.
           2. Calls _apply_boosting_config() to mutate model.cfg.decoding.greedy
              and re-initialise the TDT decoder via change_decoding_strategy().
           3. Runs transcription (single-pass or chunked — model config is already
@@ -4507,7 +4609,9 @@ class NeMoParakeetProvider(ASRProvider):
                 "NeMoParakeetProvider.load() must be called before transcribe()"
             )
 
-        active_terms = bias_terms if (bias_terms and ASR_BIASING_ENABLED) else None
+        # Single name words, not phrases (_boosting_words) — in this NeMo path
+        # only, so a backend that reads phrases can take the terms whole.
+        active_terms = _boosting_words(bias_terms) if (bias_terms and ASR_BIASING_ENABLED) else None
 
         # Capability descriptor signals (CONTRACT §2.13):
         #   requested_biasing = the book had non-empty bias_terms (it asked for it),
@@ -4818,11 +4922,15 @@ def main() -> None:
         # covers the whole job. The next cycle re-evaluates once it finishes.
         _keep_awake.update(True, "job in flight")
 
-        # The book's bias_terms rode with the claim response. Best-effort:
+        # The book's lexicon and bias_terms rode with the claim response: the
+        # lexicon's asr_terms when it has one, else the bias_terms. Best-effort:
         # missing or unusable terms mean the job proceeds without biasing.
+        # With ASR_BIASING_ENABLED off nothing is read and lexicon_id stays None.
         bias_terms: list[str] | None = None
+        lexicon_id: int | None = None
+        bias_source: str | None = None
         if ASR_BIASING_ENABLED and "biasing" in provider.capabilities():
-            bias_terms = _fetch_bias_terms(conn, file_path)
+            bias_terms, lexicon_id, bias_source = _job_bias(conn, file_path)
 
         # Heartbeat thread with its OWN API handle (_heartbeat_loop).
         stop_hb = threading.Event()
@@ -4837,6 +4945,7 @@ def main() -> None:
             bias_terms=bias_terms,
             should_yield=lambda conn=conn: _mid_job_park_reason(conn),
             checksum=checksum,
+            bias_source=bias_source,
         )
         try:
             # Re-root the producer's BOOKS_DB_ROOT-relative file_path onto this
@@ -4847,6 +4956,8 @@ def main() -> None:
             audio_path = _with_retries("open audio", _require_audio, file_path)
 
             result = _transcribe_interruptibly(provider, audio_path, bias_terms)
+            if lexicon_id is not None:
+                result["lexicon_id"] = _applied_lexicon_id(result, lexicon_id)
             _mark_done_with_retry(conn, job_id, file_path, result)
             _delete_checkpoint(job_id)
             consecutive_transient, claim_not_before, hold_for_share = 0, 0.0, False

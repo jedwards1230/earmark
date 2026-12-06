@@ -577,7 +577,7 @@ func statusLexiconsBlock(t *testing.T, s *MCPServer) map[string]any {
 }
 
 func TestStatusLexicons(t *testing.T) {
-	cov := &db.LexiconCoverage{Books: 6, WithLexicon: 2, NoLexicon: 3, RedoBooks: 2, RedoTranscripts: 23, FailedBooks: 1}
+	cov := &db.LexiconCoverage{RunnerApplies: true, Books: 6, WithLexicon: 2, NoLexicon: 3, RedoBooks: 2, RedoTranscripts: 23, FailedBooks: 1}
 	enabledCfg := func() *config.Config {
 		return &config.Config{
 			AIEndpoints: []config.AIEndpoint{{ID: "lex", Type: config.AIEndpointTypeChat, Backend: config.AIBackendOpenAI,
@@ -589,8 +589,16 @@ func TestStatusLexicons(t *testing.T) {
 		store := newFakeLexiconDB()
 		store.coverage = cov
 		got := statusLexiconsBlock(t, NewMCPServer(store, enabledCfg()))
-		assert.Equal(t, map[string]any{"enabled": true, "books": 6.0, "withLexicon": 2.0, "noLexicon": 3.0,
-			"redoBooks": 2.0, "redoTranscripts": 23.0, "failedBooks": 1.0}, got)
+		assert.Equal(t, map[string]any{"enabled": true, "runnerAppliesLexicons": true, "books": 6.0, "withLexicon": 2.0,
+			"noLexicon": 3.0, "redoBooks": 2.0, "redoTranscripts": 23.0, "notAppliedBooks": 0.0, "failedBooks": 1.0}, got)
+	})
+	t.Run("no runner applies lexicons: not applied, no redo", func(t *testing.T) {
+		store := newFakeLexiconDB()
+		store.coverage = &db.LexiconCoverage{Books: 6, WithLexicon: 2, NoLexicon: 3, NotAppliedBooks: 2, FailedBooks: 1}
+		got := statusLexiconsBlock(t, NewMCPServer(store, enabledCfg()))
+		assert.Equal(t, false, got["runnerAppliesLexicons"])
+		assert.Equal(t, 0.0, got["redoBooks"])
+		assert.Equal(t, 2.0, got["notAppliedBooks"])
 	})
 	t.Run("disabled still shows, with counts", func(t *testing.T) {
 		store := newFakeLexiconDB()
@@ -604,7 +612,8 @@ func TestStatusLexicons(t *testing.T) {
 		store.covErr = errors.New("db down")
 		got := statusLexiconsBlock(t, NewMCPServer(store, enabledCfg()))
 		assert.Equal(t, true, got["enabled"])
-		for _, k := range []string{"books", "withLexicon", "noLexicon", "redoBooks", "redoTranscripts", "failedBooks"} {
+		for _, k := range []string{"runnerAppliesLexicons", "books", "withLexicon", "noLexicon", "redoBooks", "redoTranscripts",
+			"notAppliedBooks", "failedBooks"} {
 			v, ok := got[k]
 			assert.True(t, ok, k)
 			assert.Nil(t, v, k)
@@ -617,21 +626,33 @@ func TestStatusLexicons(t *testing.T) {
 	})
 }
 
-// The demo renders the block from its library: enabled with counts, and the
-// empty scenario disabled with zeros.
+// The demo renders the block from its library: enabled with counts (a redo
+// while a runner applies lexicons, not_applied in the failed scenario, where
+// none does), and the empty scenario disabled with zeros.
 func TestStatusLexiconsDemo(t *testing.T) {
 	got := statusLexiconsBlock(t, newDemoServer(":0", "failed"))
-	assert.Equal(t, map[string]any{"enabled": true, "books": 4.0, "withLexicon": 2.0, "noLexicon": 2.0,
-		"redoBooks": 1.0, "redoTranscripts": 22.0, "failedBooks": 1.0}, got)
+	assert.Equal(t, map[string]any{"enabled": true, "runnerAppliesLexicons": false, "books": 4.0, "withLexicon": 2.0,
+		"noLexicon": 2.0, "redoBooks": 0.0, "redoTranscripts": 0.0, "notAppliedBooks": 1.0, "failedBooks": 1.0}, got)
 	got = statusLexiconsBlock(t, newDemoServer(":0", "active"))
-	assert.Equal(t, 0.0, got["failedBooks"])
+	assert.Equal(t, map[string]any{"enabled": true, "runnerAppliesLexicons": true, "books": 4.0, "withLexicon": 2.0,
+		"noLexicon": 2.0, "redoBooks": 1.0, "redoTranscripts": 22.0, "notAppliedBooks": 0.0, "failedBooks": 0.0}, got)
 	got = statusLexiconsBlock(t, newDemoServer(":0", "empty"))
-	assert.Equal(t, map[string]any{"enabled": false, "books": 0.0, "withLexicon": 0.0, "noLexicon": 0.0,
-		"redoBooks": 0.0, "redoTranscripts": 0.0, "failedBooks": 0.0}, got)
+	assert.Equal(t, map[string]any{"enabled": false, "runnerAppliesLexicons": false, "books": 0.0, "withLexicon": 0.0,
+		"noLexicon": 0.0, "redoBooks": 0.0, "redoTranscripts": 0.0, "notAppliedBooks": 0.0, "failedBooks": 0.0}, got)
 
-	c, err := demoDB{scenario: "failed"}.LexiconCoverage(context.Background(), "", 10)
+	c, err := demoDB{scenario: "active"}.LexiconCoverage(context.Background(), "", 10)
 	require.NoError(t, err)
 	require.Len(t, c.List, 3, "ok books are not listed")
-	assert.Equal(t, []string{db.LexiconFailed, db.LexiconMissing, db.LexiconRedo},
+	assert.Equal(t, []string{db.LexiconMissing, db.LexiconMissing, db.LexiconRedo},
 		[]string{c.List[0].Status, c.List[1].Status, c.List[2].Status}, "worst first")
+
+	c, err = demoDB{scenario: "failed"}.LexiconCoverage(context.Background(), "", 10)
+	require.NoError(t, err)
+	require.Len(t, c.List, 2, "ok and not_applied books are not listed")
+	assert.Equal(t, []string{db.LexiconFailed, db.LexiconMissing}, []string{c.List[0].Status, c.List[1].Status})
+	assert.EqualValues(t, 2, c.NeedingWork)
+	dune, err := demoDB{scenario: "failed"}.LexiconCoverage(context.Background(), "/books/audio-libation/Frank Herbert/Dune [B0011UGNDG]", 10)
+	require.NoError(t, err)
+	require.Len(t, dune.List, 1)
+	assert.Equal(t, db.LexiconNotApplied, dune.List[0].Status, "one book is listed whatever its state")
 }

@@ -1133,3 +1133,23 @@ func TestLexiconCoverageIndexMigration(t *testing.T) {
 		t.Errorf("Down = %q\nwant %q", down, want)
 	}
 }
+
+// TestRunnerReportsAppliesLexiconsMigration pins 00028: one nullable column on
+// runner_reports (catalogue-only), and a Down that drops it.
+func TestRunnerReportsAppliesLexiconsMigration(t *testing.T) {
+	b, err := migrationFiles.ReadFile("migrations/00028_runner_reports_applies_lexicons.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawUp, rawDown, ok := strings.Cut(string(b), "-- +goose Down")
+	if !ok {
+		t.Fatal("no Down section")
+	}
+	up, down := norm(stripSQLComments(rawUp)), norm(stripSQLComments(rawDown))
+	if want := "SET LOCAL lock_timeout = '5s'; ALTER TABLE runner_reports ADD COLUMN applies_lexicons BOOLEAN;"; up != want {
+		t.Errorf("Up = %q\nwant %q", up, want)
+	}
+	if want := "SET LOCAL lock_timeout = '5s'; ALTER TABLE runner_reports DROP COLUMN applies_lexicons;"; down != want {
+		t.Errorf("Down = %q\nwant %q", down, want)
+	}
+}

@@ -316,6 +316,90 @@ func TestIntegrationRunnerClaimBiasTerms(t *testing.T) {
 	}
 }
 
+// TestIntegrationRunnerClaimLexicon: the claim carries the book's current
+// (newest) lexicon, its id and stored terms; none without one.
+func TestIntegrationRunnerClaimLexicon(t *testing.T) {
+	d := integrationDB(t, newTestDatabase(t))
+	ctx := context.Background()
+	_, p := seedJob(t, d, "pending", 0, nil, time.Hour)
+	dir := p[:strings.LastIndex(p, "/")]
+	storeLexicon(t, d, dir, "m1")
+	cur := storeLexicon(t, d, dir, "m2")
+	res, err := d.ClaimJob(ctx, "r1")
+	if err != nil || res.Job == nil {
+		t.Fatalf("claim: %+v, %v", res, err)
+	}
+	if l := res.Job.Lexicon; l == nil || l.ID != cur || !strings.Contains(string(l.Terms), "Juss") {
+		t.Fatalf("claim lexicon = %+v, want the current one (%d)", l, cur)
+	}
+	seedJob(t, d, "pending", 0, nil, 0)
+	if res, _ := d.ClaimJob(ctx, "r2"); res.Job == nil || res.Job.Lexicon != nil {
+		t.Fatalf("a book without a lexicon: %+v", res.Job)
+	}
+}
+
+// TestIntegrationRunnerCompleteLexicon: lexicon_id is stored when it is the
+// book's current lexicon, and NULL — never a refusal — when it is absent, an
+// older lexicon, another book's or unknown.
+func TestIntegrationRunnerCompleteLexicon(t *testing.T) {
+	d := integrationDB(t, newTestDatabase(t))
+	ctx := context.Background()
+	stored := func(id string) *int64 {
+		t.Helper()
+		var v *int64
+		if err := d.pool.QueryRow(ctx, `SELECT lexicon_id FROM transcripts WHERE job_id = $1`, id).Scan(&v); err != nil {
+			t.Fatal(err)
+		}
+		return v
+	}
+	seed := func() (string, string) {
+		t.Helper()
+		id, p := seedJob(t, d, "claimed", 1, ptr("r1"), 0)
+		return id, p[:strings.LastIndex(p, "/")]
+	}
+	other := storeLexicon(t, d, "/books/Other", "m")
+
+	for _, tc := range []struct {
+		name string
+		pick func(old, cur int64) *int64
+		want func(cur int64) *int64
+	}{
+		{"current", func(_, cur int64) *int64 { return &cur }, func(cur int64) *int64 { return &cur }},
+		{"absent", func(_, _ int64) *int64 { return nil }, func(int64) *int64 { return nil }},
+		{"an older lexicon", func(old, _ int64) *int64 { return &old }, func(int64) *int64 { return nil }},
+		{"another book's", func(_, _ int64) *int64 { return &other }, func(int64) *int64 { return nil }},
+		{"unknown", func(_, _ int64) *int64 { return ptr(int64(1 << 40)) }, func(int64) *int64 { return nil }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			id, dir := seed()
+			old := storeLexicon(t, d, dir, "m1")
+			cur := storeLexicon(t, d, dir, "m2")
+			r := sampleResult("r1")
+			r.LexiconID = tc.pick(old, cur)
+			if _, err := d.CompleteJob(ctx, id, r); err != nil {
+				t.Fatalf("complete: %v", err)
+			}
+			got, want := stored(id), tc.want(cur)
+			if (got == nil) != (want == nil) || (got != nil && *got != *want) {
+				t.Errorf("lexicon_id = %v, want %v", got, want)
+			}
+			if j := readJob(t, d, id); j.Status != "done" {
+				t.Errorf("job %+v, want done", j)
+			}
+		})
+	}
+	// A book with no lexicon at all: NULL.
+	id, _ := seed()
+	r := sampleResult("r1")
+	r.LexiconID = &other
+	if _, err := d.CompleteJob(ctx, id, r); err != nil {
+		t.Fatal(err)
+	}
+	if v := stored(id); v != nil {
+		t.Errorf("a book without a lexicon stored lexicon_id %d", *v)
+	}
+}
+
 func TestIntegrationRunnerJobHeartbeatGuard(t *testing.T) {
 	d := integrationDB(t, newTestDatabase(t))
 	ctx := context.Background()

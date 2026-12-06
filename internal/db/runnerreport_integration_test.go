@@ -25,9 +25,10 @@ func TestIntegrationRunnerReportUpsertAndRead(t *testing.T) {
 	started := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
 	first := RunnerReportWrite{
 		Runner: "gpu-1", Version: &v1, Host: &host, PID: &pid, StartedAt: &started,
-		GPU:       []byte(`{"name":"RTX 5090","vramUsedMb":5120,"vramTotalMb":32607,"utilPercent":null}`),
-		LastError: []byte(`{"message":"boom","at":"t","kind":"job_failed"}`),
-		LogTail:   []byte(`[{"at":"a","level":"WARNING","logger":"asr-runner","message":"w1"},{"at":"b","level":"ERROR","logger":"asr-runner","message":"e1"}]`),
+		GPU:             []byte(`{"name":"RTX 5090","vramUsedMb":5120,"vramTotalMb":32607,"utilPercent":null}`),
+		LastError:       []byte(`{"message":"boom","at":"t","kind":"job_failed"}`),
+		LogTail:         []byte(`[{"at":"a","level":"WARNING","logger":"asr-runner","message":"w1"},{"at":"b","level":"ERROR","logger":"asr-runner","message":"e1"}]`),
+		AppliesLexicons: ptr(true),
 	}
 	if err := d.UpsertRunnerReport(ctx, first); err != nil {
 		t.Fatal(err)
@@ -37,7 +38,8 @@ func TestIntegrationRunnerReportUpsertAndRead(t *testing.T) {
 		t.Fatal(err)
 	}
 	if r.Runner != "gpu-1" || *r.Version != "v1" || *r.Host != "gpu-host" || *r.PID != 4242 ||
-		!r.StartedAt.Equal(started) || r.LogTailCount != 2 || r.AgeSeconds < 0 || r.AgeSeconds > 60 {
+		!r.StartedAt.Equal(started) || r.LogTailCount != 2 || r.AgeSeconds < 0 || r.AgeSeconds > 60 ||
+		r.AppliesLexicons == nil || !*r.AppliesLexicons {
 		t.Errorf("read back %+v", r)
 	}
 	var logs []map[string]string
@@ -58,7 +60,7 @@ func TestIntegrationRunnerReportUpsertAndRead(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if *r2.Version != "v2" || r2.Host != nil || r2.GPU != nil || r2.LastError != nil ||
+	if *r2.Version != "v2" || r2.Host != nil || r2.GPU != nil || r2.LastError != nil || r2.AppliesLexicons != nil ||
 		string(r2.LogTail) != "[]" || r2.LogTailCount != 0 || r2.ReportedAt.Before(r.ReportedAt) {
 		t.Errorf("replaced row %+v (log %s)", r2, r2.LogTail)
 	}

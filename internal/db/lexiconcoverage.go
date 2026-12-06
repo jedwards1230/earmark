@@ -9,6 +9,10 @@ package db
 // one (book_dir, id, created_at) per row through book_lexicons_book_dir_idx,
 // the failure side the partial pipeline_events_lexicon_idx. No transcript
 // text, no terms, no event detail beyond its book_dir.
+//
+// A redo is only worth asking for while some runner applies lexicons
+// (runner_reports.applies_lexicons, migration 28): until then the same books
+// are not_applied, outside the redo counts and the worklist.
 
 import (
 	"context"
@@ -27,27 +31,45 @@ const (
 	// LexiconMissing: the book has transcripts and no stored lexicon.
 	LexiconMissing = "no_lexicon"
 	// LexiconRedo: the book has a current lexicon and at least one transcript
-	// made without it (lexicon_id NULL or another lexicon's id).
+	// made without it (lexicon_id NULL or another lexicon's id), and a runner
+	// that applies lexicons is reporting: a requeue would use it.
 	LexiconRedo = "redo"
+	// LexiconNotApplied: as LexiconRedo, but no runner applies lexicons, so a
+	// requeue would transcribe without it again. Not work.
+	LexiconNotApplied = "not_applied"
 	// LexiconOK: every transcript carries the current lexicon (or there are
 	// none yet).
 	LexiconOK = "ok"
 )
 
-// ClassifyLexiconBook is the per-book state: failed › no_lexicon › redo › ok.
-// stale counts the transcripts not made with the current lexicon (0 when the
-// book has none).
-func ClassifyLexiconBook(transcripts, stale int64, hasLexicon, failed bool) string {
+// ClassifyLexiconBook is the per-book state: failed › no_lexicon › redo (or
+// not_applied) › ok. stale counts the transcripts not made with the current
+// lexicon (0 when the book has none); applied says a runner that applies
+// lexicons is reporting (LexiconRunnerWindow).
+func ClassifyLexiconBook(transcripts, stale int64, hasLexicon, failed, applied bool) string {
 	switch {
 	case failed:
 		return LexiconFailed
 	case !hasLexicon && transcripts > 0:
 		return LexiconMissing
-	case hasLexicon && stale > 0:
+	case hasLexicon && stale > 0 && applied:
 		return LexiconRedo
+	case hasLexicon && stale > 0:
+		return LexiconNotApplied
 	}
 	return LexiconOK
 }
+
+// LexiconRunnerWindow is how recent a runner's appliesLexicons report must be
+// to turn the redo signal on: long enough that a GPU host asleep for a few
+// days still counts as configured, short enough that a retired one stops.
+const LexiconRunnerWindow = 7 * 24 * time.Hour
+
+// lexiconRunnerSQL is the redo gate: a runner applying lexicons reported
+// within $1 seconds. runner_reports holds at most RunnerReportsKeep rows.
+const lexiconRunnerSQL = `
+	SELECT EXISTS (SELECT 1 FROM runner_reports
+	                WHERE applies_lexicons AND reported_at > now() - $1::float8 * interval '1 second')`
 
 // MaxLexiconCoverageBooks caps the books LexiconCoverage lists.
 const MaxLexiconCoverageBooks = 500
@@ -76,17 +98,22 @@ type LexiconBook struct {
 // transcript, a stored lexicon or a recorded failure; the other counters are
 // subsets of it and overlap (a failed book can also need a redo).
 type LexiconCoverage struct {
+	// RunnerApplies is the redo gate: a runner that applies lexicons reported
+	// within LexiconRunnerWindow. While false, RedoBooks and RedoTranscripts
+	// are 0 and the books they would count are NotAppliedBooks.
+	RunnerApplies   bool  `json:"runner_applies_lexicons"`
 	Books           int64 `json:"books"`
 	WithLexicon     int64 `json:"with_lexicon"`
 	NoLexicon       int64 `json:"no_lexicon"`
 	RedoBooks       int64 `json:"redo_books"`
 	RedoTranscripts int64 `json:"redo_transcripts"`
+	NotAppliedBooks int64 `json:"not_applied_books"`
 	FailedBooks     int64 `json:"failed_books"`
-	// NeedingWork counts the books whose state is not ok: the length of the
-	// whole worklist, whatever limit cut List.
+	// NeedingWork counts the books that need work (neither ok nor
+	// not_applied): the length of the whole worklist, whatever limit cut List.
 	NeedingWork int64 `json:"needing_work"`
-	// List holds, worst first, the books whose state is not ok — or, for one
-	// book, that book whatever its state — at most the requested limit.
+	// List holds, worst first, the books that need work — or, for one book,
+	// that book whatever its state — at most the requested limit.
 	List []LexiconBook `json:"books_needing_work"`
 }
 
@@ -127,34 +154,36 @@ const lexiconCoverageCTE = `
 	      LEFT JOIN fail f USING (book_dir)
 	)`
 
-// lexiconNeedsWork is the SQL of a book whose state is not ok (the
-// ClassifyLexiconBook rule): the list's filter and the NeedingWork count.
-const lexiconNeedsWork = `failed OR (lexicon_id IS NULL AND transcripts > 0) OR stale > 0`
+// lexiconNeedsWork is the SQL of a book that needs work (the
+// ClassifyLexiconBook rule; $2 is the redo gate): the list's filter and the
+// NeedingWork count. A not_applied book is not work.
+const lexiconNeedsWork = `failed OR (lexicon_id IS NULL AND transcripts > 0) OR (stale > 0 AND $2::bool)`
 
-// lexiconCoverageCountsSQL is the summary row.
+// lexiconCoverageCountsSQL is the summary row; $2 is the redo gate.
 const lexiconCoverageCountsSQL = lexiconCoverageCTE + `
 	SELECT count(*),
 	       count(*) FILTER (WHERE lexicon_id IS NOT NULL),
 	       count(*) FILTER (WHERE lexicon_id IS NULL AND transcripts > 0),
-	       count(*) FILTER (WHERE lexicon_id IS NOT NULL AND stale > 0),
-	       COALESCE(sum(stale) FILTER (WHERE lexicon_id IS NOT NULL), 0)::bigint,
+	       count(*) FILTER (WHERE lexicon_id IS NOT NULL AND stale > 0 AND $2::bool),
+	       COALESCE(sum(stale) FILTER (WHERE lexicon_id IS NOT NULL AND $2::bool), 0)::bigint,
+	       count(*) FILTER (WHERE lexicon_id IS NOT NULL AND stale > 0 AND NOT $2::bool),
 	       count(*) FILTER (WHERE failed),
 	       count(*) FILTER (WHERE ` + lexiconNeedsWork + `)
 	  FROM books`
 
 // lexiconCoverageListSQL lists the books that need work (every book's row
-// when $1 names one), worst first, at most $2.
+// when $1 names one), worst first, at most $3; $2 is the redo gate.
 const lexiconCoverageListSQL = lexiconCoverageCTE + `
 	SELECT book_dir, transcripts, stale, lexicon_id, lexicon_at, failed_at, COALESCE(failure, ''), failed
 	  FROM books
 	 WHERE $1::text <> '' OR ` + lexiconNeedsWork + `
 	 ORDER BY failed DESC, (lexicon_id IS NULL) DESC, stale DESC, book_dir
-	 LIMIT $2`
+	 LIMIT $3`
 
 // LexiconCoverage classifies the library's books (or the one book bookDir
 // names) and lists, worst first, up to limit of those that need work (0: the
-// counts only; over MaxLexiconCoverageBooks: that). Both reads run in one
-// read-only snapshot, so the list agrees with the counts.
+// counts only; over MaxLexiconCoverageBooks: that). The redo gate and both
+// reads run in one read-only snapshot, so the list agrees with the counts.
 func (db *DB) LexiconCoverage(ctx context.Context, bookDir string, limit int) (LexiconCoverage, error) {
 	bookDir = strings.TrimSpace(bookDir)
 	limit = min(max(limit, 0), MaxLexiconCoverageBooks)
@@ -167,15 +196,19 @@ func (db *DB) LexiconCoverage(ctx context.Context, bookDir string, limit int) (L
 		return LexiconCoverage{}, fmt.Errorf("lexicon coverage: statement_timeout: %w", err)
 	}
 	var c LexiconCoverage
-	if err := tx.QueryRow(ctx, lexiconCoverageCountsSQL, bookDir).Scan(
-		&c.Books, &c.WithLexicon, &c.NoLexicon, &c.RedoBooks, &c.RedoTranscripts, &c.FailedBooks, &c.NeedingWork); err != nil {
+	if err := tx.QueryRow(ctx, lexiconRunnerSQL, LexiconRunnerWindow.Seconds()).Scan(&c.RunnerApplies); err != nil {
+		return LexiconCoverage{}, fmt.Errorf("lexicon coverage: runner gate: %w", err)
+	}
+	if err := tx.QueryRow(ctx, lexiconCoverageCountsSQL, bookDir, c.RunnerApplies).Scan(
+		&c.Books, &c.WithLexicon, &c.NoLexicon, &c.RedoBooks, &c.RedoTranscripts, &c.NotAppliedBooks,
+		&c.FailedBooks, &c.NeedingWork); err != nil {
 		return LexiconCoverage{}, fmt.Errorf("lexicon coverage: counts: %w", err)
 	}
 	c.List = []LexiconBook{}
 	if limit == 0 {
 		return c, nil
 	}
-	rows, err := tx.Query(ctx, lexiconCoverageListSQL, bookDir, limit)
+	rows, err := tx.Query(ctx, lexiconCoverageListSQL, bookDir, c.RunnerApplies, limit)
 	if err != nil {
 		return LexiconCoverage{}, fmt.Errorf("lexicon coverage: list: %w", err)
 	}
@@ -183,7 +216,7 @@ func (db *DB) LexiconCoverage(ctx context.Context, bookDir string, limit int) (L
 		var b LexiconBook
 		var failed bool
 		err := r.Scan(&b.BookDir, &b.Transcripts, &b.Stale, &b.LexiconID, &b.LexiconAt, &b.FailedAt, &b.FailureClass, &failed)
-		b.Status = ClassifyLexiconBook(b.Transcripts, b.Stale, b.LexiconID != nil, failed)
+		b.Status = ClassifyLexiconBook(b.Transcripts, b.Stale, b.LexiconID != nil, failed, c.RunnerApplies)
 		return b, err
 	})
 	if err != nil {

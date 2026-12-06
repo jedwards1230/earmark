@@ -39,12 +39,16 @@ var statusCmd = &cobra.Command{
   redo        the book has a lexicon, and transcripts made without it
               (transcripts.lexicon_id NULL or another lexicon's id): they
               need transcribing again for the lexicon to help
+  not_applied as redo, but no ASR runner applies lexicons (none reported
+              appliesLexicons in the last 7 days; ASR_BIASING_ENABLED is
+              off): a requeue would transcribe without it again, so it is
+              not listed as work
   ok          every transcript carries the current lexicon
 
-Until the ASR runner records the lexicon it used, every transcript reads as
-made without one, so every book with a lexicon is a redo. The counts are the
-same as GET /api/v1/status "lexicons". With --book, that one book is listed
-whatever its state. Read-only.
+The runner records the lexicon it boosted with (transcripts.lexicon_id) only
+when word-boosting ran with it. The counts are the same as GET /api/v1/status
+"lexicons". With --book, that one book is listed whatever its state.
+Read-only.
 
 Examples:
   earmark lexicon status
@@ -133,6 +137,12 @@ func Status(ctx context.Context, out io.Writer, s coverageReader, enabled bool, 
 	w.printf("lexicon step: %s (%s)\n", state, step)
 	w.printf("books %d · with a lexicon %d · no lexicon %d · redo %d books (%d transcripts) · newest generation failed %d\n",
 		c.Books, c.WithLexicon, c.NoLexicon, c.RedoBooks, c.RedoTranscripts, c.FailedBooks)
+	if c.RunnerApplies {
+		w.printf("asr runner: applies lexicons\n")
+	} else {
+		w.printf("asr runner: none applies lexicons (ASR_BIASING_ENABLED off) · not applied %d books: "+
+			"their lexicon exists but a requeue would not use it, so they are not listed as redo\n", c.NotAppliedBooks)
+	}
 	// The counts are scoped to --book, so they say whether the book has
 	// anything; the list may be empty only because --limit 0 asked for none.
 	if f.book != "" && c.Books == 0 {
@@ -196,6 +206,9 @@ func statusReason(b db.LexiconBook) string {
 		return "transcribed without a lexicon; none stored"
 	case db.LexiconRedo:
 		return fmt.Sprintf("%d of %d transcripts not made with lexicon #%d", b.Stale, b.Transcripts, *b.LexiconID)
+	case db.LexiconNotApplied:
+		return fmt.Sprintf("%d of %d transcripts not made with lexicon #%d; no runner applies lexicons yet",
+			b.Stale, b.Transcripts, *b.LexiconID)
 	}
 	if b.LexiconID != nil {
 		return fmt.Sprintf("every transcript made with lexicon #%d", *b.LexiconID)

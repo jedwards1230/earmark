@@ -67,6 +67,9 @@ type apiRunnerReport struct {
 	GPU          *runnerGPU       `json:"gpu"`
 	LastError    *runnerLastError `json:"lastError"`
 	LogTailCount int              `json:"logTailCount"`
+	// AppliesLexicons: see asrHeartbeatRequest; null when the runner did not
+	// say.
+	AppliesLexicons *bool `json:"appliesLexicons"`
 }
 
 // apiRunnerReportDetail is GET /api/v1/runner/report: the summary plus the
@@ -83,6 +86,8 @@ type apiRunnerReportDetail struct {
 	LastError    *runnerLastError `json:"lastError"`
 	LogTailCount int              `json:"logTailCount"`
 	LogTail      []runnerLogEntry `json:"logTail"`
+	// AppliesLexicons: see asrHeartbeatRequest.
+	AppliesLexicons *bool `json:"appliesLexicons"`
 }
 
 // parseHeartbeat splits a heartbeat body into the version (which decides the
@@ -130,6 +135,8 @@ func sanitizeRunnerReport(b asrHeartbeatRequest) (db.RunnerReportWrite, error) {
 		Version: clipPtr(&b.Version, reportMaxName),
 		Host:    clipPtr(b.Host, reportMaxHost),
 		PID:     b.PID,
+		// appliesLexicons is stored as sent (null when absent).
+		AppliesLexicons: b.AppliesLexicons,
 	}
 	if b.StartedAt != nil {
 		if t, err := time.Parse(time.RFC3339Nano, *b.StartedAt); err == nil {
@@ -229,12 +236,13 @@ func (s *MCPServer) statusRunnerReports(ctx context.Context) []apiRunnerReport {
 	for _, r := range reps {
 		out = append(out, apiRunnerReport{
 			Runner: r.Runner, Version: r.Version, Host: r.Host, PID: r.PID,
-			StartedAt:    rfc3339OrNil(r.StartedAt),
-			ReportedAt:   r.ReportedAt.UTC().Format(time.RFC3339),
-			AgeSeconds:   r.AgeSeconds,
-			GPU:          decodeReportJSON[runnerGPU](r.GPU),
-			LastError:    decodeReportJSON[runnerLastError](r.LastError),
-			LogTailCount: r.LogTailCount,
+			StartedAt:       rfc3339OrNil(r.StartedAt),
+			ReportedAt:      r.ReportedAt.UTC().Format(time.RFC3339),
+			AgeSeconds:      r.AgeSeconds,
+			GPU:             decodeReportJSON[runnerGPU](r.GPU),
+			LastError:       decodeReportJSON[runnerLastError](r.LastError),
+			LogTailCount:    r.LogTailCount,
+			AppliesLexicons: r.AppliesLexicons,
 		})
 	}
 	return out
@@ -306,12 +314,13 @@ func (s *MCPServer) handleAPIRunnerReport(w http.ResponseWriter, r *http.Request
 	}
 	writeJSON(w, http.StatusOK, apiRunnerReportDetail{
 		Runner: rep.Runner, Version: rep.Version, Host: rep.Host, PID: rep.PID,
-		StartedAt:    rfc3339OrNil(rep.StartedAt),
-		ReportedAt:   rep.ReportedAt.UTC().Format(time.RFC3339),
-		AgeSeconds:   rep.AgeSeconds,
-		GPU:          decodeReportJSON[runnerGPU](rep.GPU),
-		LastError:    decodeReportJSON[runnerLastError](rep.LastError),
-		LogTailCount: rep.LogTailCount,
-		LogTail:      logs,
+		StartedAt:       rfc3339OrNil(rep.StartedAt),
+		ReportedAt:      rep.ReportedAt.UTC().Format(time.RFC3339),
+		AgeSeconds:      rep.AgeSeconds,
+		GPU:             decodeReportJSON[runnerGPU](rep.GPU),
+		LastError:       decodeReportJSON[runnerLastError](rep.LastError),
+		LogTailCount:    rep.LogTailCount,
+		LogTail:         logs,
+		AppliesLexicons: rep.AppliesLexicons,
 	})
 }

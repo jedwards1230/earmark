@@ -307,7 +307,8 @@ func TestStatus(t *testing.T) {
 	id := int64(4)
 	failedAt := time.Date(2026, 12, 2, 10, 0, 0, 0, time.UTC)
 	cov := db.LexiconCoverage{
-		Books: 5, WithLexicon: 2, NoLexicon: 2, RedoBooks: 1, RedoTranscripts: 22, FailedBooks: 1, NeedingWork: 3,
+		RunnerApplies: true,
+		Books:         5, WithLexicon: 2, NoLexicon: 2, RedoBooks: 1, RedoTranscripts: 22, FailedBooks: 1, NeedingWork: 3,
 		List: []db.LexiconBook{
 			{BookDir: "/b/Noise", Status: db.LexiconFailed, Transcripts: 1, FailedAt: &failedAt, FailureClass: "invalid_reply"},
 			{BookDir: "/b/Three-Body", Status: db.LexiconMissing, Transcripts: 14},
@@ -328,10 +329,28 @@ func TestStatus(t *testing.T) {
 			"transcribed without a lexicon; none stored",
 			"22 of 22 transcripts not made with lexicon #4",
 			"/b/Dune",
+			"asr runner: applies lexicons",
 		} {
 			assert.Contains(t, txt, want)
 		}
 		assert.NotContains(t, txt, "--limit for more")
+	})
+	t.Run("no runner applies lexicons: not applied, never invited to requeue", func(t *testing.T) {
+		gated := db.LexiconCoverage{Books: 2, WithLexicon: 1, NoLexicon: 1, NotAppliedBooks: 1, NeedingWork: 1,
+			List: []db.LexiconBook{{BookDir: "/b/Three-Body", Status: db.LexiconMissing, Transcripts: 14}}}
+		var out bytes.Buffer
+		require.NoError(t, Status(context.Background(), &out, &coverageStub{c: gated}, true, "x", statusFlags{limit: 50}))
+		txt := out.String()
+		assert.Contains(t, txt, "redo 0 books (0 transcripts)")
+		assert.Contains(t, txt, "asr runner: none applies lexicons (ASR_BIASING_ENABLED off) · not applied 1 books")
+		assert.NotContains(t, txt, "/b/Dune")
+
+		dune := db.LexiconCoverage{Books: 1, WithLexicon: 1, NotAppliedBooks: 1,
+			List: []db.LexiconBook{{BookDir: "/b/Dune", Status: db.LexiconNotApplied, Transcripts: 22, Stale: 22, LexiconID: &id}}}
+		out.Reset()
+		require.NoError(t, Status(context.Background(), &out, &coverageStub{c: dune}, true, "x", statusFlags{book: "/b/Dune", limit: 50}))
+		assert.Contains(t, out.String(), "not_applied")
+		assert.Contains(t, out.String(), "22 of 22 transcripts not made with lexicon #4; no runner applies lexicons yet")
 	})
 	t.Run("disabled shows, not vanishes", func(t *testing.T) {
 		var out bytes.Buffer

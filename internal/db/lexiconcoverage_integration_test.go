@@ -91,12 +91,47 @@ func TestIntegrationLexiconCoverage(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// No runner applies lexicons: the three stale books are not_applied, not
+	// redo, and off the worklist (/b/Failed stays failed).
+	gated, err := d.LexiconCoverage(ctx, "", 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var gatedOrder []string
+	for _, b := range gated.List {
+		gatedOrder = append(gatedOrder, b.Status+" "+b.BookDir)
+	}
+	if gated.RunnerApplies || gated.RedoBooks != 0 || gated.RedoTranscripts != 0 || gated.NotAppliedBooks != 3 ||
+		gated.NeedingWork != 3 || strings.Join(gatedOrder, ",") != "failed /b/Fresh,failed /b/Failed,no_lexicon /b/None" {
+		t.Errorf("no runner applies lexicons: %+v (list %v)", gated, gatedOrder)
+	}
+	if one, err := d.LexiconCoverage(ctx, "/b/Redo", 50); err != nil || len(one.List) != 1 || one.List[0].Status != LexiconNotApplied {
+		t.Errorf("one gated book: %+v, %v", one, err)
+	}
+	// Neither a runner that does not apply them, nor one that has not reported
+	// within LexiconRunnerWindow, opens the gate.
+	if err := d.UpsertRunnerReport(ctx, RunnerReportWrite{Runner: "plain", AppliesLexicons: ptr(false)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.UpsertRunnerReport(ctx, RunnerReportWrite{Runner: "retired", AppliesLexicons: ptr(true)}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.pool.Exec(ctx, `UPDATE runner_reports SET reported_at = now() - interval '8 days' WHERE runner = 'retired'`); err != nil {
+		t.Fatal(err)
+	}
+	if g, err := d.LexiconCoverage(ctx, "", 0); err != nil || g.RunnerApplies || g.RedoBooks != 0 || g.NotAppliedBooks != 3 {
+		t.Errorf("a plain and a stale runner: %+v, %v", g, err)
+	}
+	if err := d.UpsertRunnerReport(ctx, RunnerReportWrite{Runner: "biasing", AppliesLexicons: ptr(true)}); err != nil {
+		t.Fatal(err)
+	}
+
 	c, err := d.LexiconCoverage(ctx, "", 50)
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := LexiconCoverage{Books: 7, WithLexicon: 5, NoLexicon: 1, RedoBooks: 3, RedoTranscripts: 3 + 1 + 1, FailedBooks: 2,
-		NeedingWork: 5}
+	want := LexiconCoverage{RunnerApplies: true, Books: 7, WithLexicon: 5, NoLexicon: 1, RedoBooks: 3, RedoTranscripts: 3 + 1 + 1,
+		FailedBooks: 2, NeedingWork: 5}
 	got := c
 	got.List = nil
 	if !reflect.DeepEqual(got, want) {
@@ -128,7 +163,7 @@ func TestIntegrationLexiconCoverage(t *testing.T) {
 	// The SQL's classification is the Go rule's.
 	for _, b := range c.List {
 		failed := b.FailedAt != nil && (b.LexiconID == nil || b.FailedAt.After(*b.LexiconAt))
-		if want := ClassifyLexiconBook(b.Transcripts, b.Stale, b.LexiconID != nil, failed); b.Status != want {
+		if want := ClassifyLexiconBook(b.Transcripts, b.Stale, b.LexiconID != nil, failed, true); b.Status != want {
 			t.Errorf("%s: status %s, the Go rule says %s", b.BookDir, b.Status, want)
 		}
 	}
@@ -262,6 +297,9 @@ func TestIntegrationLexiconCoverageOneBook(t *testing.T) {
 		seedBookTrack(t, d, p)
 	}
 	setLexicon(t, d, a, storeLexicon(t, d, "/b/Ok", "m"))
+	if err := d.UpsertRunnerReport(ctx, RunnerReportWrite{Runner: "biasing", AppliesLexicons: ptr(true)}); err != nil {
+		t.Fatal(err)
+	}
 
 	one, err := d.LexiconCoverage(ctx, "/b/Ok", 50)
 	if err != nil {
@@ -283,4 +321,3 @@ func TestIntegrationLexiconCoverageOneBook(t *testing.T) {
 		t.Errorf("library: %d books, want 6", all.Books)
 	}
 }
-
