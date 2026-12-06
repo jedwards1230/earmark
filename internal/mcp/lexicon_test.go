@@ -3,6 +3,7 @@ package mcp
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -33,6 +34,8 @@ type fakeLexiconDB struct {
 	asked    []string
 	writeErr error
 	events   []db.PipelineEvent
+	coverage *db.LexiconCoverage
+	covErr   error
 }
 
 func (f *fakeLexiconDB) AppendEvent(_ context.Context, e db.PipelineEvent) error {
@@ -42,9 +45,20 @@ func (f *fakeLexiconDB) AppendEvent(_ context.Context, e db.PipelineEvent) error
 	return nil
 }
 
+func (f *fakeLexiconDB) LexiconCoverage(context.Context, string, int) (db.LexiconCoverage, error) {
+	if f.covErr != nil {
+		return db.LexiconCoverage{}, f.covErr
+	}
+	if f.coverage == nil {
+		return db.LexiconCoverage{List: []db.LexiconBook{}}, nil
+	}
+	return *f.coverage, nil
+}
+
 var (
-	_ lexiconStore     = (*fakeLexiconDB)(nil)
-	_ db.EventAppender = (*fakeLexiconDB)(nil)
+	_ lexiconStore         = (*fakeLexiconDB)(nil)
+	_ lexiconCoverageStore = (*fakeLexiconDB)(nil)
+	_ db.EventAppender     = (*fakeLexiconDB)(nil)
 )
 
 func newFakeLexiconDB() *fakeLexiconDB {
@@ -513,7 +527,7 @@ func TestAPILexiconPostLiteLLM(t *testing.T) {
 }
 
 // A failed generation that would have been stored is a pipeline event naming
-// the book; a dry run's is not.
+// the book (counted failed by GET /api/v1/status); a dry run's is not.
 func TestAPILexiconPostRecordsFailure(t *testing.T) {
 	for _, tc := range []struct {
 		name, body string
@@ -545,4 +559,79 @@ func TestAPILexiconPostRecordsFailure(t *testing.T) {
 			assert.Equal(t, "/b/Worm", e.Detail["book_dir"])
 		})
 	}
+}
+
+// statusLexiconsBlock reads GET /api/v1/status's lexicons block.
+func statusLexiconsBlock(t *testing.T, s *MCPServer) map[string]any {
+	t.Helper()
+	w := httptest.NewRecorder()
+	s.buildMux().ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/v1/status", nil))
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	var body map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &body))
+	raw, ok := body["lexicons"]
+	require.True(t, ok, "the lexicons block is always present")
+	var block map[string]any
+	require.NoError(t, json.Unmarshal(raw, &block))
+	return block
+}
+
+func TestStatusLexicons(t *testing.T) {
+	cov := &db.LexiconCoverage{Books: 6, WithLexicon: 2, NoLexicon: 3, RedoBooks: 2, RedoTranscripts: 23, FailedBooks: 1}
+	enabledCfg := func() *config.Config {
+		return &config.Config{
+			AIEndpoints: []config.AIEndpoint{{ID: "lex", Type: config.AIEndpointTypeChat, Backend: config.AIBackendOpenAI,
+				BaseURL: "http://127.0.0.1:1/v1", Model: "m"}},
+			AIRoles: &config.AIRoles{Lexicon: "lex"},
+		}
+	}
+	t.Run("enabled, with counts", func(t *testing.T) {
+		store := newFakeLexiconDB()
+		store.coverage = cov
+		got := statusLexiconsBlock(t, NewMCPServer(store, enabledCfg()))
+		assert.Equal(t, map[string]any{"enabled": true, "books": 6.0, "withLexicon": 2.0, "noLexicon": 3.0,
+			"redoBooks": 2.0, "redoTranscripts": 23.0, "failedBooks": 1.0}, got)
+	})
+	t.Run("disabled still shows, with counts", func(t *testing.T) {
+		store := newFakeLexiconDB()
+		store.coverage = cov
+		got := statusLexiconsBlock(t, NewMCPServer(store, &config.Config{}))
+		assert.Equal(t, false, got["enabled"])
+		assert.Equal(t, 3.0, got["noLexicon"], "books transcribed without a lexicon are counted when the step is off too")
+	})
+	t.Run("a read error leaves the counts null", func(t *testing.T) {
+		store := newFakeLexiconDB()
+		store.covErr = errors.New("db down")
+		got := statusLexiconsBlock(t, NewMCPServer(store, enabledCfg()))
+		assert.Equal(t, true, got["enabled"])
+		for _, k := range []string{"books", "withLexicon", "noLexicon", "redoBooks", "redoTranscripts", "failedBooks"} {
+			v, ok := got[k]
+			assert.True(t, ok, k)
+			assert.Nil(t, v, k)
+		}
+	})
+	t.Run("a store without lexicons: disabled, null counts", func(t *testing.T) {
+		got := statusLexiconsBlock(t, NewMCPServer(&SimpleMockDB{}, &config.Config{}))
+		assert.Equal(t, false, got["enabled"])
+		assert.Nil(t, got["books"])
+	})
+}
+
+// The demo renders the block from its library: enabled with counts, and the
+// empty scenario disabled with zeros.
+func TestStatusLexiconsDemo(t *testing.T) {
+	got := statusLexiconsBlock(t, newDemoServer(":0", "failed"))
+	assert.Equal(t, map[string]any{"enabled": true, "books": 4.0, "withLexicon": 2.0, "noLexicon": 2.0,
+		"redoBooks": 1.0, "redoTranscripts": 22.0, "failedBooks": 1.0}, got)
+	got = statusLexiconsBlock(t, newDemoServer(":0", "active"))
+	assert.Equal(t, 0.0, got["failedBooks"])
+	got = statusLexiconsBlock(t, newDemoServer(":0", "empty"))
+	assert.Equal(t, map[string]any{"enabled": false, "books": 0.0, "withLexicon": 0.0, "noLexicon": 0.0,
+		"redoBooks": 0.0, "redoTranscripts": 0.0, "failedBooks": 0.0}, got)
+
+	c, err := demoDB{scenario: "failed"}.LexiconCoverage(context.Background(), "", 10)
+	require.NoError(t, err)
+	require.Len(t, c.List, 3, "ok books are not listed")
+	assert.Equal(t, []string{db.LexiconFailed, db.LexiconMissing, db.LexiconRedo},
+		[]string{c.List[0].Status, c.List[1].Status, c.List[2].Status}, "worst first")
 }

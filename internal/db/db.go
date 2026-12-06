@@ -4435,11 +4435,11 @@ const requeueLockTranscriptsSQL = `SELECT 1 FROM transcripts WHERE job_id = ANY(
 const requeueArchiveTranscriptsSQL = `INSERT INTO transcript_archive
 	       (transcript_id, job_id, file_path, checksum, language, duration_seconds,
 	        speaker_count, segments, raw_text, model_name, recipe_id, embedded_asin,
-	        asr_model_sha256, asr_runner_version, asr_params, run_metrics, created_at,
+	        asr_model_sha256, asr_runner_version, asr_params, lexicon_id, run_metrics, created_at,
 	        archived_reason, archived_by)
 	SELECT t.id, t.job_id, t.file_path, t.checksum, t.language, t.duration_seconds,
 	       t.speaker_count, t.segments, t.raw_text, t.model_name, t.recipe_id, t.embedded_asin,
-	       t.asr_model_sha256, t.asr_runner_version, t.asr_params,
+	       t.asr_model_sha256, t.asr_runner_version, t.asr_params, t.lexicon_id,
 	       CASE WHEN m.job_id IS NULL THEN NULL ELSE to_jsonb(m) END, t.created_at,
 	       'requeue', NULLIF(current_setting('earmark.actor', true), '')
 	FROM   transcripts t

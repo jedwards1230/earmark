@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -289,3 +290,87 @@ func TestResolveGenerateStepKeepsRunParams(t *testing.T) {
 	})
 }
 
+// coverageStub serves a fixed coverage and records the read.
+type coverageStub struct {
+	c        db.LexiconCoverage
+	err      error
+	gotBook  string
+	gotLimit int
+}
+
+func (s *coverageStub) LexiconCoverage(_ context.Context, bookDir string, limit int) (db.LexiconCoverage, error) {
+	s.gotBook, s.gotLimit = bookDir, limit
+	return s.c, s.err
+}
+
+func TestStatus(t *testing.T) {
+	id := int64(4)
+	failedAt := time.Date(2026, 12, 2, 10, 0, 0, 0, time.UTC)
+	cov := db.LexiconCoverage{
+		Books: 5, WithLexicon: 2, NoLexicon: 2, RedoBooks: 1, RedoTranscripts: 22, FailedBooks: 1, NeedingWork: 3,
+		List: []db.LexiconBook{
+			{BookDir: "/b/Noise", Status: db.LexiconFailed, Transcripts: 1, FailedAt: &failedAt, FailureClass: "invalid_reply"},
+			{BookDir: "/b/Three-Body", Status: db.LexiconMissing, Transcripts: 14},
+			{BookDir: "/b/Dune", Status: db.LexiconRedo, Transcripts: 22, Stale: 22, LexiconID: &id},
+		},
+	}
+	t.Run("text lists the books needing work with their reason", func(t *testing.T) {
+		s := &coverageStub{c: cov}
+		var out bytes.Buffer
+		require.NoError(t, Status(context.Background(), &out, s, true, "lexicon: litellm-judge", statusFlags{limit: 50}))
+		assert.Equal(t, "", s.gotBook)
+		assert.Equal(t, 50, s.gotLimit)
+		txt := out.String()
+		for _, want := range []string{
+			"lexicon step: enabled (lexicon: litellm-judge)",
+			"books 5 · with a lexicon 2 · no lexicon 2 · redo 1 books (22 transcripts) · newest generation failed 1",
+			"newest generation failed (invalid_reply) 2026-12-02T10:00:00Z",
+			"transcribed without a lexicon; none stored",
+			"22 of 22 transcripts not made with lexicon #4",
+			"/b/Dune",
+		} {
+			assert.Contains(t, txt, want)
+		}
+		assert.NotContains(t, txt, "--limit for more")
+	})
+	t.Run("disabled shows, not vanishes", func(t *testing.T) {
+		var out bytes.Buffer
+		require.NoError(t, Status(context.Background(), &out, &coverageStub{c: db.LexiconCoverage{List: []db.LexiconBook{}}}, false, "off: no lexicon endpoint", statusFlags{limit: 50}))
+		assert.Contains(t, out.String(), "lexicon step: DISABLED (off: no lexicon endpoint)")
+	})
+	t.Run("json", func(t *testing.T) {
+		s := &coverageStub{c: cov}
+		var out bytes.Buffer
+		require.NoError(t, Status(context.Background(), &out, s, false, "off", statusFlags{book: " /b/Dune ", json: true, limit: 3}))
+		assert.Equal(t, "/b/Dune", s.gotBook)
+		var got map[string]any
+		require.NoError(t, json.Unmarshal(out.Bytes(), &got))
+		assert.Equal(t, false, got["enabled"])
+		assert.EqualValues(t, 22, got["redo_transcripts"])
+		assert.EqualValues(t, 1, got["failed_books"])
+		books := got["books_needing_work"].([]any)
+		require.Len(t, books, 3)
+		assert.Equal(t, "redo", books[2].(map[string]any)["status"])
+		assert.EqualValues(t, 4, books[2].(map[string]any)["lexicon_id"])
+	})
+	t.Run("a full page that is the whole worklist says nothing more", func(t *testing.T) {
+		var out bytes.Buffer
+		require.NoError(t, Status(context.Background(), &out, &coverageStub{c: cov}, true, "x", statusFlags{limit: 3}))
+		assert.NotContains(t, out.String(), "--limit for more", "3 listed of 3 needing work: nothing was cut")
+	})
+	t.Run("a cut list says so, with the total", func(t *testing.T) {
+		cut := cov
+		cut.NeedingWork = 9
+		var out bytes.Buffer
+		require.NoError(t, Status(context.Background(), &out, &coverageStub{c: cut}, true, "x", statusFlags{limit: 3}))
+		assert.Contains(t, out.String(), "(the first 3 of 9 books needing work listed; --limit for more)")
+	})
+	t.Run("a read error is returned", func(t *testing.T) {
+		err := Status(context.Background(), &bytes.Buffer{}, &coverageStub{err: errors.New("db down")}, true, "x", statusFlags{limit: 1})
+		require.ErrorContains(t, err, "db down")
+	})
+	require.Error(t, validateStatus(statusFlags{limit: -1, timeout: time.Second}))
+	require.Error(t, validateStatus(statusFlags{limit: db.MaxLexiconCoverageBooks + 1, timeout: time.Second}))
+	require.Error(t, validateStatus(statusFlags{limit: 1}))
+	require.NoError(t, validateStatus(statusFlags{limit: 0, timeout: time.Second}))
+}

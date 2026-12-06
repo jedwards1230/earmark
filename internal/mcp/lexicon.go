@@ -199,7 +199,7 @@ func (s *MCPServer) handleAPILexiconPost(w http.ResponseWriter, r *http.Request)
 		BookDir: body.BookDir, ASIN: body.ASIN, Hints: body.Hints, DryRun: body.DryRun, CreatedBy: lexiconActor,
 	}
 	if ev, ok := s.db.(db.EventAppender); ok {
-		opts.Events = ev // a failed generation is recorded (CONTRACT §2.21 "Failures")
+		opts.Events = ev // a failed generation is counted by GET /api/v1/status
 	}
 	res, err := lexicon.GenerateForBook(ctx, st, p, opts)
 	if err != nil {
@@ -389,4 +389,60 @@ func nonEmpty(s string) *string {
 		return nil
 	}
 	return &s
+}
+
+// lexiconStatusTimeout bounds GET /api/v1/status's coverage read.
+const lexiconStatusTimeout = 5 * time.Second
+
+// lexiconCoverageStore is the coverage read behind the status block (*db.DB
+// implements it, and the demo; the plain mocks do not, and then the counts
+// are null).
+type lexiconCoverageStore interface {
+	LexiconCoverage(ctx context.Context, bookDir string, limit int) (db.LexiconCoverage, error)
+}
+
+var _ lexiconCoverageStore = (*db.DB)(nil)
+
+// apiLexiconStatus is GET /api/v1/status's lexicons block (CONTRACT §2.21
+// "Coverage"). It is always present: enabled false says the lexicon step is
+// off (no lexicon endpoint, no model setting) — books still transcribed
+// without a lexicon are counted either way. The counts are null when this
+// server keeps no lexicons or the read failed.
+type apiLexiconStatus struct {
+	Enabled bool `json:"enabled"`
+	// Books has a transcript, a stored lexicon or a recorded failure.
+	Books *int64 `json:"books"`
+	// WithLexicon has a stored lexicon; NoLexicon has transcripts and none.
+	WithLexicon *int64 `json:"withLexicon"`
+	NoLexicon   *int64 `json:"noLexicon"`
+	// RedoBooks has a lexicon and transcripts made without it (RedoTranscripts
+	// of them in all): they need transcribing again.
+	RedoBooks       *int64 `json:"redoBooks"`
+	RedoTranscripts *int64 `json:"redoTranscripts"`
+	// FailedBooks had their newest generation fail.
+	FailedBooks *int64 `json:"failedBooks"`
+}
+
+// statusLexicons is the lexicons block: enabled from the effective config
+// (the lexicon model setting applied), the counts best-effort under their own
+// deadline (a read error is logged and leaves them null).
+func (s *MCPServer) statusLexicons(ctx context.Context, cfg *config.Config) apiLexiconStatus {
+	var out apiLexiconStatus
+	if cfg != nil {
+		_, out.Enabled = cfg.LexiconEndpoint()
+	}
+	st, ok := s.db.(lexiconCoverageStore)
+	if !ok {
+		return out
+	}
+	ctx, cancel := context.WithTimeout(ctx, lexiconStatusTimeout)
+	defer cancel()
+	c, err := st.LexiconCoverage(ctx, "", 0)
+	if err != nil {
+		s.logger.Warn("api status: lexicon coverage error; counts null", "error", err)
+		return out
+	}
+	out.Books, out.WithLexicon, out.NoLexicon = &c.Books, &c.WithLexicon, &c.NoLexicon
+	out.RedoBooks, out.RedoTranscripts, out.FailedBooks = &c.RedoBooks, &c.RedoTranscripts, &c.FailedBooks
+	return out
 }

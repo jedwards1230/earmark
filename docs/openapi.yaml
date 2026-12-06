@@ -2876,6 +2876,45 @@ components:
           description: UTC RFC 3339 heartbeat timestamp. Omitted when never seen.
           format: date-time
           type: string
+        lexicons:
+          description: |
+            Book lexicon coverage (CONTRACT §2.21 "Coverage"). Always present: `enabled` is false when the lexicon step is off (no `AI_ROLES.lexicon`, no lexicon model setting), and the counts are still read. `books` has a transcript, a stored lexicon or a recorded failure; `withLexicon` has a stored lexicon; `noLexicon` has transcripts and none; `redoBooks` has a lexicon and transcripts made without it (`redoTranscripts` of them in all); `failedBooks` had its newest generation fail. The counters overlap. Every count is null when this server keeps no lexicons (the demo keeps a fixture) or the read failed.
+          properties:
+            books:
+              type:
+                - integer
+                - "null"
+            enabled:
+              type: boolean
+            failedBooks:
+              type:
+                - integer
+                - "null"
+            noLexicon:
+              type:
+                - integer
+                - "null"
+            redoBooks:
+              type:
+                - integer
+                - "null"
+            redoTranscripts:
+              type:
+                - integer
+                - "null"
+            withLexicon:
+              type:
+                - integer
+                - "null"
+          required:
+            - enabled
+            - books
+            - withLexicon
+            - noLexicon
+            - redoBooks
+            - redoTranscripts
+            - failedBooks
+          type: object
         paused:
           type: boolean
         pending:
@@ -2957,6 +2996,7 @@ components:
         - gateways
         - pipeline
         - runnerReports
+        - lexicons
       type: object
     StepRun:
       properties:
