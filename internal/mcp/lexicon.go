@@ -30,6 +30,12 @@ import (
 // lexiconReadTimeout bounds GET /api/v1/books/lexicon's one-row read.
 const lexiconReadTimeout = 5 * time.Second
 
+// lexiconGenerationTimeout bounds one API generation as a whole: the
+// driver's attempts (each bounded by its call policy) and the insert. The
+// generation runs detached from the request's cancellation, so this is its
+// only end besides finishing.
+const lexiconGenerationTimeout = 20 * time.Minute
+
 // lexiconActor is book_lexicons.created_by for an API generation.
 const lexiconActor = "api"
 
@@ -167,7 +173,12 @@ func (s *MCPServer) handleAPILexiconPost(w http.ResponseWriter, r *http.Request)
 	}
 	defer s.lexicon.inFlight.Store(false)
 
-	ctx := r.Context()
+	// The generation is detached from the request: once the provider is
+	// called it is billed, so a client disconnect or proxy timeout must not
+	// abandon the reply before it is stored. It has its own deadline instead
+	// and keeps the one-at-a-time slot until it ends.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), lexiconGenerationTimeout)
+	defer cancel()
 	build := s.lexicon.driver
 	if build == nil {
 		build = s.defaultLexiconDriver
@@ -303,6 +314,11 @@ func (s *MCPServer) handleAPILexiconGet(w http.ResponseWriter, r *http.Request) 
 			code, msg := lexiconErrorStatus(err)
 			if code >= 500 {
 				s.logger.Error("api lexicon read error", "error", err)
+			}
+			if errors.Is(err, lexicon.ErrAmbiguousASIN) && !full {
+				// The detailed message names the matched book directories —
+				// server paths the open shape never shows.
+				msg = "asin " + asin + " matches more than one book: give a book_dir"
 			}
 			writeJSONError(w, code, msg)
 			return

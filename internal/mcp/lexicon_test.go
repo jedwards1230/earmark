@@ -333,6 +333,30 @@ func TestAPILexiconNoStore(t *testing.T) {
 }
 
 // One generation at a time: a second POST while one runs is a 429.
+// A client that gives up after the provider was called (disconnect, proxy
+// timeout) does not lose the billed reply: the generation is detached from the
+// request and the lexicon is stored when the model answers.
+func TestAPILexiconPostSurvivesClientCancel(t *testing.T) {
+	store := newFakeLexiconDB()
+	f := &fakeEndpoint{block: make(chan struct{}), started: make(chan struct{})}
+	h := lexiconServer(store, testToken, f.driver(t, nil)).buildMux()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/books/lexicon", strings.NewReader(`{"book_dir":"/b/Worm"}`)).WithContext(ctx)
+	req.Header.Set("Authorization", "Bearer "+testToken)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		h.ServeHTTP(httptest.NewRecorder(), req)
+	}()
+	<-f.started // the provider has the (billed) call
+	cancel()    // the client gives up
+	close(f.block)
+	<-done
+	require.Len(t, store.rows, 1, "the reply that arrived after the client left is stored")
+	assert.Empty(t, store.events, "not recorded as a failure")
+}
+
 func TestAPILexiconOneAtATime(t *testing.T) {
 	store := newFakeLexiconDB()
 	f := &fakeEndpoint{block: make(chan struct{}), started: make(chan struct{})}
@@ -415,10 +439,14 @@ func TestAPILexiconGet(t *testing.T) {
 		before := len(store.asked)
 		w := doLexicon(t, h, http.MethodGet, "/api/v1/books/lexicon?asin=B2", "", "")
 		assert.Equal(t, http.StatusConflict, w.Code)
+		assert.Contains(t, w.Body.String(), "asin B2 matches more than one book: give a book_dir")
+		assert.NotContains(t, w.Body.String(), "/b/", "the open GET never names a book directory")
 		post := doLexicon(t, h, http.MethodPost, "/api/v1/books/lexicon", testToken, `{"asin":"B2","dry_run":true}`)
 		assert.Equal(t, http.StatusConflict, post.Code)
-		assert.JSONEq(t, post.Body.String(), w.Body.String(), "the same error body")
-		assert.Contains(t, w.Body.String(), "/b/A, /b/B")
+		full := doLexicon(t, h, http.MethodGet, "/api/v1/books/lexicon?asin=B2", testToken, "")
+		assert.Equal(t, http.StatusConflict, full.Code)
+		assert.JSONEq(t, post.Body.String(), full.Body.String(), "with the token: the POST's body, directories named")
+		assert.Contains(t, full.Body.String(), "/b/A, /b/B")
 		assert.Len(t, store.asked, before, "no lexicon read for an ambiguous ASIN")
 		w = doLexicon(t, h, http.MethodGet, "/api/v1/books/lexicon?book_dir=/b/A", "", "")
 		assert.Equal(t, http.StatusNotFound, w.Code, "a book_dir is never ambiguous")

@@ -1011,7 +1011,7 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
         "409":
-          description: The ASIN matches more than one book directory (they are named); give a `book_dir`. Same body as the POST's 409.
+          description: The ASIN matches more than one book directory; give a `book_dir`. Without a token the message names no directory; with the control token it is the POST's 409 body, which names them.
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
@@ -1036,7 +1036,9 @@ paths:
 
 
         **A paid, synchronous model call**: it can take minutes (longer with
-        web search), so give the client a generous timeout. One generation
+        web search), so give the client a generous timeout. A client that
+        gives up does not cancel it: the generation runs on (up to 20
+        minutes) and is stored when the model answers. One generation
         runs at a time; a second request while one is running is a 429. An
         unusable reply — not the term list's schema, no terms, truncated,
         refused — fails closed (502) and stores nothing. Provider error bodies
