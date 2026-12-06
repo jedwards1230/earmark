@@ -3052,6 +3052,7 @@ def _build_capability_descriptor(
     requested_biasing: bool,
     applied_biasing: bool,
     requested_diarization: bool,
+    bias_source: str | None = None,
 ) -> dict[str, Any]:
     """
     Derive the CONTRACT §2.13 backend descriptor (caps_applied, caps_requested,
@@ -3066,7 +3067,8 @@ def _build_capability_descriptor(
         REQUESTED iff the job had non-empty terms — the book's lexicon asr_terms,
         else its bias_terms (_job_bias). requested-but-not-applied →
         caps_skipped_reason (e.g. ASR_BIASING_ENABLED is off), naming the
-        terms' source (_JobContext.bias_source).
+        terms' source (``bias_source``, BIAS_SOURCE_*: "lexicon terms" or
+        "bias terms").
       - diarization       APPLIED iff Sortformer ran AND produced speakers
         (speaker_count not None); REQUESTED iff ASR_DIARIZE.
       - confidence_scores APPLIED is always false — the TDT decoder emits no
@@ -3103,8 +3105,7 @@ def _build_capability_descriptor(
     caps_skipped_reason: dict[str, str] = {}
     if requested_biasing and not applied_biasing:
         # Name the terms' source (_job_bias): the lexicon's or the bias_terms.
-        source = _active_job.bias_source if _active_job is not None else None
-        terms = "lexicon terms" if source == BIAS_SOURCE_LEXICON else "bias terms"
+        terms = "lexicon terms" if bias_source == BIAS_SOURCE_LEXICON else "bias terms"
         if not ASR_BIASING_ENABLED:
             caps_skipped_reason["context_biasing"] = (
                 f"ASR_BIASING_ENABLED is off; {terms} present but boosting disabled"
@@ -3137,6 +3138,7 @@ def _transcribe_file(
     *,
     requested_biasing: bool = False,
     applied_biasing: bool = False,
+    bias_source: str | None = None,
 ) -> dict[str, Any]:
     """
     Run NeMo Parakeet-TDT on one audio file.
@@ -3164,7 +3166,8 @@ def _transcribe_file(
     capability descriptor records what was asked for vs what actually ran:
     requested = the book had non-empty bias_terms; applied = boosting was actually
     applied to the model this job. They default false for the plain/back-compat
-    call path.
+    call path. ``bias_source`` (BIAS_SOURCE_*) only names the terms in
+    caps_skipped_reason.
     """
     log.info("Transcribing %s", audio_path)
 
@@ -3246,6 +3249,7 @@ def _transcribe_file(
         requested_biasing=requested_biasing,
         applied_biasing=applied_biasing,
         requested_diarization=ASR_DIARIZE,
+        bias_source=bias_source,
     )
 
     return {
@@ -3298,14 +3302,10 @@ class _JobContext:
         bias_terms: list[str] | None = None,
         should_yield: Any = None,
         checksum: str | None = None,
-        bias_source: str | None = None,
     ) -> None:
         self.job_id = job_id
         self.file_path = file_path
         self.bias_terms = bias_terms
-        # Where bias_terms came from (BIAS_SOURCE_*): caps_skipped_reason names
-        # it, and the NeMo path splits only a lexicon's terms into words.
-        self.bias_source = bias_source
         self.should_yield = should_yield
         # The job's content checksum (transcription_jobs.checksum): a same-size,
         # same-mtime replacement of the file still invalidates its checkpoint.
@@ -4334,6 +4334,7 @@ class ASRProvider(abc.ABC):
         self,
         audio_path: Path,
         bias_terms: list[str] | None = None,
+        bias_source: str | None = None,
     ) -> dict[str, Any]:
         """
         Transcribe *audio_path* and return a CONTRACT §1.2.1 result dict.
@@ -4348,6 +4349,11 @@ class ASRProvider(abc.ABC):
         ``bias_terms`` is a list of domain-specific phrases to boost (from
         book_metadata.bias_terms).  Backends that do not support biasing MUST
         accept the parameter and silently ignore it (do not raise).
+
+        ``bias_source`` says where ``bias_terms`` came from (BIAS_SOURCE_LEXICON:
+        the book lexicon's asrTerms; BIAS_SOURCE_BIAS_TERMS: book_metadata;
+        None: unknown, treated as bias_terms). A backend may shape the terms by
+        it — NeMo splits only a lexicon's terms into words — or ignore it.
         """
 
     @abc.abstractmethod
@@ -4587,6 +4593,7 @@ class NeMoParakeetProvider(ASRProvider):
         self,
         audio_path: Path,
         bias_terms: list[str] | None = None,
+        bias_source: str | None = None,
     ) -> dict[str, Any]:
         """
         Transcribe *audio_path* using NeMo Parakeet-TDT.
@@ -4595,7 +4602,7 @@ class NeMoParakeetProvider(ASRProvider):
         the boosting_tree word-boosting recipe to the model before inference:
           1. Writes bias_terms to a temp file, one per line — split into single
              words (_boosting_words) when they are the book lexicon's
-             (_active_job.bias_source), as given when they are bias_terms.
+             (bias_source == BIAS_SOURCE_LEXICON), as given otherwise.
           2. Calls _apply_boosting_config() to mutate model.cfg.decoding.greedy
              and re-initialise the TDT decoder via change_decoding_strategy().
           3. Runs transcription (single-pass or chunked — model config is already
@@ -4616,8 +4623,7 @@ class NeMoParakeetProvider(ASRProvider):
         # phrases can take them whole. bias_terms (no lexicon) go in as before.
         active_terms = None
         if bias_terms and ASR_BIASING_ENABLED:
-            source = _active_job.bias_source if _active_job is not None else None
-            active_terms = _boosting_words(bias_terms) if source == BIAS_SOURCE_LEXICON else bias_terms
+            active_terms = _boosting_words(bias_terms) if bias_source == BIAS_SOURCE_LEXICON else bias_terms
 
         # Capability descriptor signals (CONTRACT §2.13):
         #   requested_biasing = the book had non-empty bias_terms (it asked for it),
@@ -4635,6 +4641,7 @@ class NeMoParakeetProvider(ASRProvider):
                 self._diarize_model,
                 requested_biasing=requested_biasing,
                 applied_biasing=False,
+                bias_source=bias_source,
             )
 
         # Write bias terms to a temp file (one per line) and apply boosting config.
@@ -4674,6 +4681,7 @@ class NeMoParakeetProvider(ASRProvider):
                     self._diarize_model,
                     requested_biasing=requested_biasing,
                     applied_biasing=True,
+                    bias_source=bias_source,
                 )
             finally:
                 _clear_boosting_config(self._asr_model)
@@ -4753,7 +4761,10 @@ def _make_provider(backend: str) -> ASRProvider:
 
 
 def _transcribe_interruptibly(
-    provider: ASRProvider, audio_path: Path, bias_terms: list[str] | None
+    provider: ASRProvider,
+    audio_path: Path,
+    bias_terms: list[str] | None,
+    bias_source: str | None = None,
 ) -> Any:
     """Run provider.transcribe() with the stop-signal window open, so a
     SIGTERM/SIGINT/SIGBREAK aborts it with _ShutdownInterrupt (see
@@ -4766,7 +4777,7 @@ def _transcribe_interruptibly(
     try:
         if _shutdown.is_set():
             raise _ShutdownInterrupt(0)
-        return provider.transcribe(audio_path, bias_terms=bias_terms)
+        return provider.transcribe(audio_path, bias_terms=bias_terms, bias_source=bias_source)
     finally:
         _transcribe_interruptible = False
 
@@ -4957,7 +4968,6 @@ def main() -> None:
             bias_terms=bias_terms,
             should_yield=lambda conn=conn: _mid_job_park_reason(conn),
             checksum=checksum,
-            bias_source=bias_source,
         )
         try:
             # Re-root the producer's BOOKS_DB_ROOT-relative file_path onto this
@@ -4967,7 +4977,7 @@ def main() -> None:
             # file is retried only while the share itself is unreachable.
             audio_path = _with_retries("open audio", _require_audio, file_path)
 
-            result = _transcribe_interruptibly(provider, audio_path, bias_terms)
+            result = _transcribe_interruptibly(provider, audio_path, bias_terms, bias_source)
             if lexicon_id is not None:
                 result["lexicon_id"] = _applied_lexicon_id(result, lexicon_id)
             _mark_done_with_retry(conn, job_id, file_path, result)

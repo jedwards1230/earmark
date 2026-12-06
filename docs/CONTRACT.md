@@ -7508,10 +7508,12 @@ with its result.
 With `ASR_BIASING_ENABLED` on and a provider that biases, the runner boosts
 with `asrTerms` when the claim has a lexicon and falls back to
 `book_metadata.bias_terms` only when it has none — the lexicon replaces the
-bias terms, never merges with them. NeMo word boosting splits the strings
-into single words, deduplicated case-insensitively in first-seen order (the
-bench: raw phrases 5.8 % WER, split words 3.2 %); the split is the NeMo
-provider's, not the list's. The run's caps (`capsApplied.context_biasing`,
+bias terms, never merges with them. NeMo word boosting splits the lexicon's
+`asrTerms` into single words, deduplicated case-insensitively in first-seen
+order (the bench: raw phrases 5.8 % WER, split words 3.2 %); `bias_terms`
+fallback terms are sent whole, as before. The split is the NeMo provider's,
+not the list's, and it keys off the terms' source passed with them
+(`transcribe(audio, bias_terms, bias_source)`). The run's caps (`capsApplied.context_biasing`,
 `capsSkippedReason` naming "lexicon terms" or "bias terms") say which source
 was used. The runner sends `lexiconId` on complete only when
 `context_biasing` was applied with the lexicon's terms; with biasing off

@@ -1846,24 +1846,30 @@ class BiasConfigTests(unittest.TestCase):
         self.assertEqual(file_lines, terms)
 
         # A lexicon's multi-word terms reach the boosting tree as single words,
-        # deduplicated ignoring case (_boosting_words); bias_terms (no lexicon,
-        # no active job) go in whole, as they always did.
+        # deduplicated ignoring case (_boosting_words); bias_terms, or terms of
+        # no stated source, go in whole, as they always did. The source is the
+        # argument, not the module's _active_job: a job context that says
+        # otherwise changes nothing.
         phrases = ["Kwisatz Haderach", "kwisatz", "Usul"]
+        stray = runner._JobContext("j", "/b/x.m4b", bias_terms=phrases)
         for source, want in (
             (runner.BIAS_SOURCE_LEXICON, ["Kwisatz", "Haderach", "Usul"]),
             (runner.BIAS_SOURCE_BIAS_TERMS, phrases),
             (None, phrases),
         ):
-            written_content.clear()
-            ctx = None if source is None else runner._JobContext("j", "/b/x.m4b", bias_terms=phrases, bias_source=source)
-            with mock.patch.object(runner, "_active_job", ctx), \
-                 mock.patch.object(runner, "_audio_probe", return_value=self._fake_probe()), \
-                 mock.patch.object(runner, "_to_mono_wav", return_value=mono_path), \
-                 mock.patch.object(runner.Path, "unlink"), \
-                 mock.patch.object(runner, "_apply_boosting_config", side_effect=capture_apply), \
-                 mock.patch.object(runner, "_clear_boosting_config"):
-                provider.transcribe(Path("/fake/file.wav"), bias_terms=phrases)
-            self.assertEqual([ln for ln in written_content[0].splitlines() if ln], want, source)
+            for ctx in (None, stray):
+                written_content.clear()
+                with mock.patch.object(runner, "_active_job", ctx), \
+                     mock.patch.object(runner, "_audio_probe", return_value=self._fake_probe()), \
+                     mock.patch.object(runner, "_to_mono_wav", return_value=mono_path), \
+                     mock.patch.object(runner.Path, "unlink"), \
+                     mock.patch.object(runner, "_apply_boosting_config", side_effect=capture_apply), \
+                     mock.patch.object(runner, "_clear_boosting_config"):
+                    if source is None:
+                        provider.transcribe(Path("/fake/file.wav"), bias_terms=phrases)
+                    else:
+                        provider.transcribe(Path("/fake/file.wav"), bias_terms=phrases, bias_source=source)
+                self.assertEqual([ln for ln in written_content[0].splitlines() if ln], want, (source, ctx))
 
         # Boosting config must always be cleared afterward.
         mock_clear.assert_called_once()
@@ -2198,14 +2204,13 @@ class CapabilityDescriptorTests(unittest.TestCase):
         self.assertIn("context_biasing", d["caps_skipped_reason"])
         self.assertIn("bias terms", d["caps_skipped_reason"]["context_biasing"])
 
-        # The reason names the terms' source: the job's lexicon.
-        ctx = runner._JobContext("j", "/b/x.m4b", bias_terms=["x"], bias_source=runner.BIAS_SOURCE_LEXICON)
+        # The reason names the terms' source, passed in: the book's lexicon.
         runner.ASR_BIASING_ENABLED = True
-        with mock.patch.object(runner, "_active_job", ctx):
-            d = runner._build_capability_descriptor(
-                self._segments_with_words(), speaker_count=None,
-                requested_biasing=True, applied_biasing=False, requested_diarization=False,
-            )
+        d = runner._build_capability_descriptor(
+            self._segments_with_words(), speaker_count=None,
+            requested_biasing=True, applied_biasing=False, requested_diarization=False,
+            bias_source=runner.BIAS_SOURCE_LEXICON,
+        )
         self.assertEqual(d["caps_skipped_reason"]["context_biasing"], "lexicon terms could not be applied this run")
 
     def test_descriptor_diarization_applied(self) -> None:
@@ -3090,7 +3095,7 @@ class _LoopProvider:
     def capabilities(self) -> set[str]:
         return set()
 
-    def transcribe(self, _audio_path: Any, bias_terms: Any = None) -> Any:
+    def transcribe(self, _audio_path: Any, bias_terms: Any = None, bias_source: Any = None) -> Any:
         self.transcribed += 1
         if self.on_transcribe is not None:
             self.on_transcribe()
@@ -5342,6 +5347,7 @@ class LexiconMainLoopTests(unittest.TestCase):
     def test_boosts_with_the_lexicon_and_reports_it(self) -> None:
         tr, body = self._run(enabled=True, applied=True)
         self.assertEqual(tr.call_args.args[2], ["Kwisatz Haderach"], "the lexicon replaces the bias_terms")
+        self.assertEqual(tr.call_args.args[3], runner.BIAS_SOURCE_LEXICON, "the source rides with the terms")
         self.assertEqual(body["lexiconId"], 12)
 
     def test_lexicon_not_reported_when_boosting_did_not_run(self) -> None:

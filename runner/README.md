@@ -103,9 +103,13 @@ from the claim (CONTRACT §2.21 "How the runner uses it"):
   (`{id, asrTerms}`, the book's current lexicon) the runner boosts with its
   `asrTerms`; `book_metadata.bias_terms` (`job.biasTerms`) is the fallback
   only when there is no lexicon. The two are never merged.
-- **NeMo word boosting gets single words.** The NeMo provider splits the
-  strings on whitespace and deduplicates them case-insensitively, keeping the
-  first spelling (the bench: phrases 5.8 % WER, split words 3.2 %).
+- **NeMo splits the lexicon's terms, not `bias_terms`.** The NeMo provider
+  splits the lexicon's `asrTerms` into single words, deduplicated
+  case-insensitively and keeping the first spelling (the bench: phrases
+  5.8 % WER, split words 3.2 %). `bias_terms` fallback terms are sent whole,
+  exactly as before the lexicon existed. The provider decides from the
+  terms' source, which `transcribe(…, bias_terms, bias_source)` receives
+  with the terms.
 - **Provenance.** `capsSkippedReason` names the source when boosting is
   skipped ("lexicon terms" / "bias terms"). `complete` carries `lexiconId` —
   the claim's lexicon id — only when `capsApplied.context_biasing` is true and
