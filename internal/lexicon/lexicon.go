@@ -2,20 +2,18 @@
 // invented words a listener hears in one book — for biasing the ASR toward
 // their spellings (CONTRACT §2.21 "Book lexicon").
 //
-// The package is the provider seam and its first driver. A Provider turns
-// what earmark knows about a book (Request) into a Lexicon; LiteLLM is the
-// driver that asks a chat model through the AI endpoint registry
-// (AI_ROLES.lexicon), reusing the judge's chat client (internal/eval) for the
-// request rules, retries and fail-closed reply checks. Another driver (a
-// webhook to an asynchronous agent, CONTRACT §2.21 "Planned: webhook driver")
-// implements the same interface.
+// LiteLLM turns what earmark knows about a book (Request) into a Lexicon by
+// asking a chat model through the AI endpoint registry (AI_ROLES.lexicon),
+// reusing the judge's chat client (internal/eval) for the request rules,
+// retries and fail-closed reply checks. It is the only driver, called
+// directly: an interface comes with a second one (CONTRACT §2.21 "Planned:
+// webhook driver").
 //
 // Nothing here touches the database: callers load the book through the
 // BookStore seam and store the result themselves (GenerateForBook).
 package lexicon
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"strings"
@@ -23,12 +21,6 @@ import (
 
 	"github.com/jedwards1230/earmark/internal/recipe"
 )
-
-// Provider generates a book's lexicon. Implementations fail closed: an
-// unusable answer is an error, never an empty or partial Lexicon.
-type Provider interface {
-	Generate(ctx context.Context, req Request) (Lexicon, error)
-}
 
 // Term kinds (Term.Kind), a closed set.
 const (
@@ -77,7 +69,7 @@ type Usage struct {
 	CostUSD      *float64 `json:"cost_usd,omitempty"`
 }
 
-// Lexicon is a provider's answer for one book, with its provenance.
+// Lexicon is the model's answer for one book, with its provenance.
 type Lexicon struct {
 	// Terms, most important first; at least one.
 	Terms []Term `json:"terms"`
@@ -117,7 +109,7 @@ var (
 	ErrInvalidRequest = errors.New("invalid lexicon request")
 )
 
-// Request is what earmark knows about a book, the input of every provider.
+// Request is what earmark knows about a book, the input of a generation.
 type Request struct {
 	BookDir string `json:"book_dir,omitempty"`
 	ASIN    string `json:"asin,omitempty"`

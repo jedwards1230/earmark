@@ -59,17 +59,9 @@ func LoadBook(ctx context.Context, s BookStore, bookDir, asin string) (db.BookRe
 	case bookDir == "" && asin == "":
 		return db.BookRecord{}, fmt.Errorf("%w: a book_dir or an asin is required", ErrInvalidRequest)
 	case bookDir == "":
-		dirs, err := s.BookDirsForASIN(ctx, asin)
-		if err != nil {
+		var err error
+		if bookDir, err = ResolveASIN(ctx, s, asin); err != nil {
 			return db.BookRecord{}, err
-		}
-		switch len(dirs) {
-		case 0:
-			return db.BookRecord{}, fmt.Errorf("%w: no book has asin %s", ErrBookNotFound, asin)
-		case 1:
-			bookDir = dirs[0]
-		default:
-			return db.BookRecord{}, &AmbiguousASINError{ASIN: asin, Dirs: dirs}
 		}
 	}
 	recs, err := s.GetBookRecords(ctx, []string{bookDir})
@@ -81,6 +73,24 @@ func LoadBook(ctx context.Context, s BookStore, bookDir, asin string) (db.BookRe
 		return db.BookRecord{}, fmt.Errorf("%w: no book_metadata row for %s", ErrBookNotFound, bookDir)
 	}
 	return rec, nil
+}
+
+// ResolveASIN returns the one book directory whose book_metadata row carries
+// asin: ErrBookNotFound when none does, an *AmbiguousASINError
+// (ErrAmbiguousASIN) when several do. The lexicon API's POST and GET resolve
+// an ASIN through it, so both refuse an ambiguous one the same way.
+func ResolveASIN(ctx context.Context, s BookStore, asin string) (string, error) {
+	dirs, err := s.BookDirsForASIN(ctx, asin)
+	if err != nil {
+		return "", err
+	}
+	switch len(dirs) {
+	case 0:
+		return "", fmt.Errorf("%w: no book has asin %s", ErrBookNotFound, asin)
+	case 1:
+		return dirs[0], nil
+	}
+	return "", &AmbiguousASINError{ASIN: asin, Dirs: dirs}
 }
 
 // RequestFromRecord builds a Request from a book's catalogue record: authors
@@ -183,9 +193,15 @@ type GenerateOptions struct {
 	Events db.EventAppender
 }
 
+// storeTimeout bounds the insert of a generated lexicon. It runs on a context
+// detached from the caller's cancellation: the lexicon is a paid answer, and a
+// client that gives up after the model replied must not lose it.
+const storeTimeout = 10 * time.Second
+
 // GenerateForBook loads the book, asks p for its lexicon and, unless
-// o.DryRun, appends it to book_lexicons with its recipe.
-func GenerateForBook(ctx context.Context, s Store, p Provider, o GenerateOptions) (Result, error) {
+// o.DryRun, appends it to book_lexicons with its recipe (the insert detached
+// from ctx's cancellation, under storeTimeout).
+func GenerateForBook(ctx context.Context, s Store, p *LiteLLM, o GenerateOptions) (Result, error) {
 	rec, err := LoadBook(ctx, s, o.BookDir, o.ASIN)
 	if err != nil {
 		return Result{}, err
@@ -198,7 +214,7 @@ func GenerateForBook(ctx context.Context, s Store, p Provider, o GenerateOptions
 	lex, err := p.Generate(ctx, req)
 	if err != nil {
 		if !o.DryRun {
-			err = recordFailure(ctx, o.Events, req, p, o.CreatedBy, time.Since(start), err)
+			err = recordFailure(ctx, o.Events, req, p.Model(), o.CreatedBy, time.Since(start), err)
 		}
 		return Result{}, err
 	}
@@ -213,7 +229,9 @@ func GenerateForBook(ctx context.Context, s Store, p Provider, o GenerateOptions
 	if err != nil {
 		return Result{}, err
 	}
-	stored, err := s.InsertBookLexicon(ctx, lex.Recipe, w)
+	sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), storeTimeout)
+	defer cancel()
+	stored, err := s.InsertBookLexicon(sctx, lex.Recipe, w)
 	if err != nil {
 		return Result{}, fmt.Errorf("store lexicon: %w", err)
 	}

@@ -969,9 +969,17 @@ paths:
       summary: A book's current lexicon
       description: >
         The newest stored lexicon (CONTRACT §2.21) of the book named by
-        `book_dir`, or the newest stored under `asin`. Exactly one of the two
-        parameters; any other parameter is a 400. One indexed row; the terms
-        are bounded (≤ 500). Unauthenticated like the other reads.
+        `book_dir`, or by `asin` — resolved through `book_metadata` to its one
+        book directory, as the POST resolves it (409 when it names several,
+        404 when none). Exactly one of the two parameters; any other parameter
+        is a 400. One indexed row; the terms are bounded (≤ 500).
+
+
+        Open like the other reads: without an Authorization header the answer
+        is `LexiconPublic` (the terms, `asr_terms` and the row id; no
+        `book_dir`, model or recipe). With the control token it is the full
+        `Lexicon`; any other bearer token is a 401, never a downgrade. (The
+        route is open, so `security` is empty; the token is optional.)
       security: []
       parameters:
         - name: book_dir
@@ -986,13 +994,24 @@ paths:
           schema: { type: string, minLength: 1 }
       responses:
         "200":
-          description: The current lexicon.
+          description: >
+            The current lexicon: `LexiconPublic` without an Authorization
+            header, `Lexicon` with the control token.
           content:
             application/json:
-              schema: { $ref: "#/components/schemas/Lexicon" }
+              schema:
+                oneOf:
+                  - { $ref: "#/components/schemas/LexiconPublic" }
+                  - { $ref: "#/components/schemas/Lexicon" }
         "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
         "404":
-          description: The book has no stored lexicon.
+          description: The book has no stored lexicon, or no book has the ASIN.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "409":
+          description: The ASIN matches more than one book directory (they are named); give a `book_dir`. Same body as the POST's 409.
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
@@ -1066,8 +1085,9 @@ paths:
         "502":
           description: >
             The provider failed or its reply was unusable (`invalid_reply`,
-            empty, truncated, refused, an error status, unreachable). Nothing
-            stored.
+            empty, truncated, refused, an error status, a garbled answer —
+            `malformed_response`, unreachable). Nothing stored; unless
+            `dry_run`, the failure is recorded as a `lexicon` pipeline event.
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
@@ -2021,7 +2041,7 @@ components:
       type: object
     Lexicon:
       description: |
-        A book lexicon (CONTRACT §2.21): a stored `book_lexicons` row, or a dry run's answer (then `id`, `created_at` and `created_by` are null and `stored` is false).
+        A book lexicon (CONTRACT §2.21) as the control token sees it: a stored `book_lexicons` row (the POST's answer, or the GET with the control token), or a dry run's answer (then `id`, `created_at` and `created_by` are null and `stored` is false).
       properties:
         asin:
           description: |
@@ -2031,7 +2051,7 @@ components:
             - "null"
         asr_terms:
           description: |
-            The biasing list the ASR runner reads (CONTRACT §2.21 "ASR terms"): the first 150 entries (`lexicon.MaxASRTerms`) that pass the sanitiser, each its term then its aliases, deduplicated case-insensitively, in the model's order. Never the `sounds_like` renderings. Re-sanitised on read, so rows stored before the sanitiser existed are safe too.
+            The biasing list the ASR runner reads (CONTRACT §2.21 "ASR terms"): at most 150 strings (`lexicon.MaxASRTerms`), terms and aliases counted alike. In rank order, each term that passes the sanitiser, then its aliases that pass; a case-insensitive repeat is skipped and not counted; the list stops at the first string past the cap, so a term may come with only some of its aliases. Never the `sounds_like` renderings. Re-sanitised on read, so rows stored before the sanitiser existed are safe too.
           items:
             type: string
           type:
@@ -2135,6 +2155,52 @@ components:
         - asr_terms
         - created_at
         - created_by
+      type: object
+    LexiconPublic:
+      description: |
+        A book's current lexicon as `GET /api/v1/books/lexicon` answers it without an Authorization header (CONTRACT §2.21): what a consumer needs to bias an ASR, and none of the host or model metadata (no `book_dir`, provider, model, recipe or actor — send the control token for the full `Lexicon`).
+      properties:
+        asin:
+          description: |
+            The book's ASIN; null when the book has none.
+          type:
+            - string
+            - "null"
+        asr_terms:
+          description: |
+            The biasing list the ASR runner reads; see `Lexicon.asr_terms`.
+          items:
+            type: string
+          type:
+            - array
+            - "null"
+        created_at:
+          description: |
+            When the row was stored (RFC 3339, UTC).
+          type: string
+        id:
+          description: |
+            The `book_lexicons` id: what a transcript made with this lexicon names.
+          type: integer
+        term_count:
+          description: |
+            The number of terms, 1–500.
+          type: integer
+        terms:
+          description: |
+            The terms, most important first.
+          items:
+            $ref: '#/components/schemas/LexiconTerm'
+          type:
+            - array
+            - "null"
+      required:
+        - id
+        - asin
+        - term_count
+        - terms
+        - asr_terms
+        - created_at
       type: object
     LexiconRequest:
       additionalProperties: false

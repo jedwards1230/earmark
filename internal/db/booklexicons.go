@@ -124,30 +124,22 @@ const selectBookLexiconSQL = `
 	FROM book_lexicons l
 	JOIN recipes r ON r.recipe_id = l.recipe_id`
 
-// The two current-lexicon reads: one row each, by index
-// (book_lexicons_book_dir_idx / book_lexicons_asin_idx).
-const (
-	currentBookLexiconByDirSQL  = selectBookLexiconSQL + ` WHERE l.book_dir = $1 ORDER BY l.id DESC LIMIT 1`
-	currentBookLexiconByASINSQL = selectBookLexiconSQL + ` WHERE l.asin = $1 ORDER BY l.id DESC LIMIT 1`
-)
+// currentBookLexiconSQL is the current-lexicon read: one row, by index
+// (book_lexicons_book_dir_idx).
+const currentBookLexiconSQL = selectBookLexiconSQL + ` WHERE l.book_dir = $1 ORDER BY l.id DESC LIMIT 1`
 
-// CurrentBookLexicon returns a book's newest lexicon, by book directory or,
-// when bookDir is "", by ASIN (the newest row stored under that ASIN, whatever
-// its directory). Exactly one of the two must be set. ErrBookLexiconNotFound
-// when there is none.
-func (db *DB) CurrentBookLexicon(ctx context.Context, bookDir, asin string) (BookLexicon, error) {
-	query, arg := currentBookLexiconByDirSQL, bookDir
-	switch {
-	case bookDir != "" && asin != "":
-		return BookLexicon{}, errors.New("book lexicon: give a book_dir or an asin, not both")
-	case bookDir == "" && asin == "":
-		return BookLexicon{}, errors.New("book lexicon: a book_dir or an asin is required")
-	case bookDir == "":
-		query, arg = currentBookLexiconByASINSQL, asin
+// CurrentBookLexicon returns a book's newest lexicon by its book directory;
+// ErrBookLexiconNotFound when there is none. There is no read by ASIN: an
+// ASIN can name several directories, so a caller resolves it to one first
+// (lexicon.ResolveASIN, through book_metadata) and never gets another book's
+// lexicon.
+func (db *DB) CurrentBookLexicon(ctx context.Context, bookDir string) (BookLexicon, error) {
+	if bookDir == "" {
+		return BookLexicon{}, errors.New("book lexicon: a book_dir is required")
 	}
 	var l BookLexicon
 	var terms []byte
-	err := db.pool.QueryRow(ctx, query, arg).Scan(
+	err := db.pool.QueryRow(ctx, currentBookLexiconSQL, bookDir).Scan(
 		&l.ID, &l.BookDir, &l.ASIN, &l.RecipeID, &l.Provider, &l.ModelAlias, &l.ModelResolved,
 		&l.WebSearch, &l.PromptVersion, &l.PromptSHA256, &terms, &l.TermCount, &l.CreatedAt, &l.CreatedBy,
 		&l.DroppedTerms, &l.DroppedVariants)

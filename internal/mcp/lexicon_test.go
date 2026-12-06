@@ -3,6 +3,7 @@ package mcp
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -29,7 +30,7 @@ type fakeLexiconDB struct {
 	rows     []db.BookLexicon
 	recipes  []recipe.Recipe
 	readErr  error
-	asked    [][2]string
+	asked    []string
 	writeErr error
 	events   []db.PipelineEvent
 }
@@ -89,71 +90,116 @@ func (f *fakeLexiconDB) InsertBookLexicon(_ context.Context, r recipe.Recipe, w 
 	return row, nil
 }
 
-func (f *fakeLexiconDB) CurrentBookLexicon(_ context.Context, bookDir, asin string) (db.BookLexicon, error) {
+func (f *fakeLexiconDB) CurrentBookLexicon(_ context.Context, bookDir string) (db.BookLexicon, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.asked = append(f.asked, [2]string{bookDir, asin})
+	f.asked = append(f.asked, bookDir)
 	if f.readErr != nil {
 		return db.BookLexicon{}, f.readErr
 	}
 	for i := len(f.rows) - 1; i >= 0; i-- {
-		r := f.rows[i]
-		if (bookDir != "" && r.BookDir == bookDir) || (asin != "" && r.ASIN == asin) {
+		if r := f.rows[i]; r.BookDir == bookDir {
 			return r, nil
 		}
 	}
 	return db.BookLexicon{}, db.ErrBookLexiconNotFound
 }
 
-// stubLexProvider answers with a fixed lexicon or error.
-type stubLexProvider struct {
-	lex     lexicon.Lexicon
-	err     error
-	block   chan struct{} // when set, Generate waits for it
-	started chan struct{}
+// goodReply is a lexicon reply the sanitiser trims: one term kept with one
+// alias and one sounds_like (a bad alias and a bad sounds_like dropped alone),
+// and one bad term dropped — Dropped{Terms: 1, Variants: 2}.
+const goodReply = `{"terms":[{"term":"Lord Juss","kind":"character","aliases":["Juss","Bad!"],` +
+	`"sounds_like":["lord just","x<y"],"confidence":0.95,"source":"knowledge"},` +
+	`{"term":"Brisingr!","kind":"thing","aliases":[],"sounds_like":[],"confidence":0.5,"source":"web"}]}`
+
+// fakeEndpoint is an OpenAI-compatible chat endpoint for the lexicon driver.
+// The zero value answers goodReply.
+type fakeEndpoint struct {
+	status  int           // non-zero: that status, body "secret echo"
+	content string        // the reply content ("" → goodReply)
+	finish  string        // finish_reason ("" → stop)
+	raw     string        // when set, the whole 200 body (a garbled answer)
+	delay   time.Duration // hold the reply back (until the request is cancelled)
+	timeout time.Duration // the driver's call timeout (0 → 5s)
+	block   chan struct{} // when set, the reply waits for it
+	started chan struct{} // when set, closed on the first request
+
+	mu    sync.Mutex
+	once  sync.Once
+	calls int
 }
 
-func (p *stubLexProvider) Generate(ctx context.Context, _ lexicon.Request) (lexicon.Lexicon, error) {
-	if p.started != nil {
-		close(p.started)
+func (f *fakeEndpoint) handle(w http.ResponseWriter, r *http.Request) {
+	// Read the body first: only then does the server watch the connection
+	// and cancel r.Context() when the client gives up.
+	_, _ = io.Copy(io.Discard, r.Body)
+	f.mu.Lock()
+	f.calls++
+	f.mu.Unlock()
+	if f.started != nil {
+		f.once.Do(func() { close(f.started) })
 	}
-	if p.block != nil {
+	var wait <-chan time.Time
+	if f.delay > 0 {
+		wait = time.After(f.delay)
+	}
+	if f.block != nil || wait != nil {
 		select {
-		case <-p.block:
-		case <-ctx.Done():
-			return lexicon.Lexicon{}, ctx.Err()
+		case <-f.block:
+		case <-wait:
+		case <-r.Context().Done():
+			return
 		}
 	}
-	return p.lex, p.err
-}
-
-func goodLexicon() lexicon.Lexicon {
-	return lexicon.Lexicon{
-		Terms: []lexicon.Term{{Term: "Lord Juss", Kind: "character", Aliases: []string{"Juss"}, SoundsLike: []string{"lord just"},
-			Confidence: 0.95, Source: "knowledge"}},
-		Dropped:  lexicon.Dropped{Terms: 1, Variants: 2},
-		Provider: "litellm", ModelAlias: "anthropic/x", ModelResolved: "anthropic/x-2026", WebSearch: true,
-		PromptVersion: lexicon.PromptVersion, PromptSHA256: lexicon.PromptSHA256(),
-		Recipe: recipe.Recipe{Step: recipe.StepLexicon, StepVersion: lexicon.StepVersion, CodeVersion: "test", ModelAlias: "anthropic/x",
-			PromptVersion: lexicon.PromptVersion, PromptSHA256: lexicon.PromptSHA256()},
+	switch {
+	case f.raw != "":
+		_, _ = io.WriteString(w, f.raw)
+		return
+	case f.status != 0:
+		http.Error(w, "secret echo", f.status)
+		return
 	}
+	content, finish := f.content, f.finish
+	if content == "" {
+		content = goodReply
+	}
+	if finish == "" {
+		finish = "stop"
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"model":   "anthropic/x-2026",
+		"choices": []map[string]any{{"message": map[string]any{"role": "assistant", "content": content}, "finish_reason": finish}},
+	})
 }
 
-// lexiconServer is a server with a control token whose provider builder is
-// build (recording the web-search override it was given).
-func lexiconServer(store DBInterface, token string, build lexiconProviderFunc) *MCPServer {
-	s := NewMCPServer(store, &config.Config{ControlAPIToken: token})
-	s.lexicon.provider = build
-	return s
-}
-
-func fixedProvider(p lexicon.Provider, gotWeb **bool) lexiconProviderFunc {
-	return func(_ context.Context, ws *bool) (lexicon.Provider, error) {
+// driver serves f and returns a driver builder on it (no retries) that
+// records the web-search override it is given in gotWeb (when non-nil).
+func (f *fakeEndpoint) driver(t *testing.T, gotWeb **bool) lexiconDriverFunc {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(f.handle))
+	t.Cleanup(srv.Close)
+	timeout := f.timeout
+	if timeout == 0 {
+		timeout = 5 * time.Second
+	}
+	return func(_ context.Context, ws *bool) (*lexicon.LiteLLM, error) {
 		if gotWeb != nil {
 			*gotWeb = ws
 		}
-		return p, nil
+		return lexicon.NewLiteLLM(lexicon.LiteLLMConfig{
+			BaseURL: srv.URL + "/v1", Model: "anthropic/x", WebSearch: ws != nil && *ws,
+			Policy: eval.CallPolicy{Timeout: timeout},
+		})
 	}
+}
+
+// lexiconServer is a server with a control token whose driver builder is
+// build.
+func lexiconServer(store DBInterface, token string, build lexiconDriverFunc) *MCPServer {
+	s := NewMCPServer(store, &config.Config{ControlAPIToken: token})
+	s.lexicon.driver = build
+	return s
 }
 
 func doLexicon(t *testing.T, h http.Handler, method, target, token, body string) *httptest.ResponseRecorder {
@@ -169,55 +215,61 @@ func doLexicon(t *testing.T, h http.Handler, method, target, token, body string)
 
 func TestAPILexiconPostAuth(t *testing.T) {
 	store := newFakeLexiconDB()
-	p := &stubLexProvider{lex: goodLexicon()}
+	f := &fakeEndpoint{}
 	t.Run("fails closed without a configured token", func(t *testing.T) {
-		h := lexiconServer(store, "", fixedProvider(p, nil)).buildMux()
+		h := lexiconServer(store, "", f.driver(t, nil)).buildMux()
 		w := doLexicon(t, h, http.MethodPost, "/api/v1/books/lexicon", "anything", `{"book_dir":"/b/Worm"}`)
 		assert.Equal(t, http.StatusServiceUnavailable, w.Code)
 	})
 	t.Run("wrong token", func(t *testing.T) {
-		h := lexiconServer(store, testToken, fixedProvider(p, nil)).buildMux()
+		h := lexiconServer(store, testToken, f.driver(t, nil)).buildMux()
 		w := doLexicon(t, h, http.MethodPost, "/api/v1/books/lexicon", "nope", `{"book_dir":"/b/Worm"}`)
 		assert.Equal(t, http.StatusUnauthorized, w.Code)
 		w = doLexicon(t, h, http.MethodPost, "/api/v1/books/lexicon", "", `{"book_dir":"/b/Worm"}`)
 		assert.Equal(t, http.StatusUnauthorized, w.Code)
 	})
 	assert.Empty(t, store.rows, "no generation without auth")
+	assert.Zero(t, f.calls, "no model call without auth")
 }
 
 func TestAPILexiconPost(t *testing.T) {
 	tests := []struct {
 		name       string
 		body       string
-		provider   lexicon.Provider
+		endpoint   *fakeEndpoint // nil: the request never reaches the model
 		buildErr   error
 		wantCode   int
 		wantStored int
 		wantErr    string
 	}{
-		{name: "dry run stores nothing", body: `{"book_dir":"/b/Worm","dry_run":true}`, provider: &stubLexProvider{lex: goodLexicon()}, wantCode: 200},
-		{name: "stores by book_dir", body: `{"book_dir":"/b/Worm"}`, provider: &stubLexProvider{lex: goodLexicon()}, wantCode: 201, wantStored: 1},
-		{name: "stores by asin", body: `{"asin":"B1","web_search":true,"hints":["h"]}`, provider: &stubLexProvider{lex: goodLexicon()}, wantCode: 201, wantStored: 1},
+		{name: "dry run stores nothing", body: `{"book_dir":"/b/Worm","dry_run":true}`, endpoint: &fakeEndpoint{}, wantCode: 200},
+		{name: "stores by book_dir", body: `{"book_dir":"/b/Worm"}`, endpoint: &fakeEndpoint{}, wantCode: 201, wantStored: 1},
+		{name: "stores by asin", body: `{"asin":"B1","web_search":true,"hints":["h"]}`, endpoint: &fakeEndpoint{}, wantCode: 201, wantStored: 1},
 		{name: "neither", body: `{"dry_run":true}`, wantCode: 400, wantErr: "exactly one"},
 		{name: "both", body: `{"book_dir":"/b/Worm","asin":"B1"}`, wantCode: 400, wantErr: "exactly one"},
 		{name: "unknown field", body: `{"book_dir":"/b/Worm","model":"x"}`, wantCode: 400},
 		{name: "malformed", body: `{"book_dir":`, wantCode: 400},
-		{name: "unknown book", body: `{"book_dir":"/b/None"}`, provider: &stubLexProvider{lex: goodLexicon()}, wantCode: 404},
-		{name: "ambiguous asin", body: `{"asin":"B2"}`, provider: &stubLexProvider{lex: goodLexicon()}, wantCode: 409, wantErr: "/b/A, /b/B"},
+		{name: "unknown book", body: `{"book_dir":"/b/None"}`, endpoint: &fakeEndpoint{}, wantCode: 404},
+		{name: "ambiguous asin", body: `{"asin":"B2"}`, endpoint: &fakeEndpoint{}, wantCode: 409, wantErr: "/b/A, /b/B"},
 		{name: "not configured", body: `{"book_dir":"/b/Worm"}`, buildErr: lexicon.ErrNotConfigured, wantCode: 503, wantErr: "AI_ROLES.lexicon"},
-		{name: "invalid reply", body: `{"book_dir":"/b/Worm"}`, provider: &stubLexProvider{err: lexicon.ErrInvalidReply}, wantCode: 502, wantErr: "invalid_reply"},
-		{name: "empty", body: `{"book_dir":"/b/Worm"}`, provider: &stubLexProvider{err: lexicon.ErrEmptyLexicon}, wantCode: 502},
-		{name: "truncated", body: `{"book_dir":"/b/Worm"}`, provider: &stubLexProvider{err: eval.ErrTruncatedResponse}, wantCode: 502, wantErr: "max_tokens"},
-		{name: "upstream status, body not echoed", body: `{"book_dir":"/b/Worm"}`, provider: &stubLexProvider{err: &eval.StatusError{Code: 401, Body: "secret echo"}}, wantCode: 502, wantErr: "answered 401"},
-		{name: "timeout", body: `{"book_dir":"/b/Worm"}`, provider: &stubLexProvider{err: context.DeadlineExceeded}, wantCode: 504},
+		{name: "invalid reply", body: `{"book_dir":"/b/Worm"}`, endpoint: &fakeEndpoint{content: "Juss, Spitfire"}, wantCode: 502, wantErr: "invalid_reply"},
+		{name: "empty", body: `{"book_dir":"/b/Worm"}`, endpoint: &fakeEndpoint{content: `{"terms":[]}`}, wantCode: 502},
+		{name: "truncated", body: `{"book_dir":"/b/Worm"}`, endpoint: &fakeEndpoint{content: `{"terms":[`, finish: "length"}, wantCode: 502, wantErr: "max_tokens"},
+		{name: "upstream status, body not echoed", body: `{"book_dir":"/b/Worm"}`, endpoint: &fakeEndpoint{status: 401}, wantCode: 502, wantErr: "answered 401"},
+		{name: "garbled answer", body: `{"book_dir":"/b/Worm"}`, endpoint: &fakeEndpoint{raw: "<html>secret echo</html>"}, wantCode: 502, wantErr: "malformed_response"},
+		{name: "timeout", body: `{"book_dir":"/b/Worm"}`, endpoint: &fakeEndpoint{delay: time.Minute, timeout: 50 * time.Millisecond}, wantCode: 504},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			store := newFakeLexiconDB()
 			var gotWeb *bool
-			build := fixedProvider(tc.provider, &gotWeb)
+			ep := tc.endpoint
+			if ep == nil {
+				ep = &fakeEndpoint{}
+			}
+			build := ep.driver(t, &gotWeb)
 			if tc.buildErr != nil {
-				build = func(context.Context, *bool) (lexicon.Provider, error) { return nil, tc.buildErr }
+				build = func(context.Context, *bool) (*lexicon.LiteLLM, error) { return nil, tc.buildErr }
 			}
 			h := lexiconServer(store, testToken, build).buildMux()
 			w := doLexicon(t, h, http.MethodPost, "/api/v1/books/lexicon", testToken, tc.body)
@@ -227,6 +279,9 @@ func TestAPILexiconPost(t *testing.T) {
 				assert.Contains(t, w.Body.String(), tc.wantErr)
 			}
 			assert.NotContains(t, w.Body.String(), "secret echo")
+			if tc.endpoint == nil {
+				assert.Zero(t, ep.calls, "refused before any model call")
+			}
 			if w.Code >= 300 {
 				return
 			}
@@ -240,6 +295,8 @@ func TestAPILexiconPost(t *testing.T) {
 			assert.Equal(t, []string{"lord just"}, got.Terms[0].SoundsLike)
 			assert.Len(t, got.RecipeID, 64)
 			assert.Equal(t, lexicon.PromptVersion, got.PromptVersion)
+			require.NotNil(t, got.ModelResolved)
+			assert.Equal(t, "anthropic/x-2026", *got.ModelResolved)
 			assert.Equal(t, apiLexiconDropped{Terms: 1, Variants: 2}, got.Dropped)
 			assert.Equal(t, []string{"Lord Juss", "Juss"}, got.ASRTerms)
 			assert.Empty(t, store.events, "a success records no failure")
@@ -257,7 +314,8 @@ func TestAPILexiconPost(t *testing.T) {
 			assert.Equal(t, got.RecipeID, store.rows[0].RecipeID)
 			if strings.Contains(tc.body, `"web_search":true`) {
 				require.NotNil(t, gotWeb)
-				assert.True(t, *gotWeb, "the body's web_search reaches the provider builder")
+				assert.True(t, *gotWeb, "the body's web_search reaches the driver builder")
+				assert.True(t, got.WebSearch)
 			} else {
 				assert.Nil(t, gotWeb, "no override when the body omits web_search")
 			}
@@ -267,7 +325,7 @@ func TestAPILexiconPost(t *testing.T) {
 
 // The demo and plain mocks keep no lexicons: 503, not a panic.
 func TestAPILexiconNoStore(t *testing.T) {
-	h := lexiconServer(&SimpleMockDB{}, testToken, fixedProvider(&stubLexProvider{lex: goodLexicon()}, nil)).buildMux()
+	h := lexiconServer(&SimpleMockDB{}, testToken, (&fakeEndpoint{}).driver(t, nil)).buildMux()
 	w := doLexicon(t, h, http.MethodPost, "/api/v1/books/lexicon", testToken, `{"book_dir":"/b/Worm"}`)
 	assert.Equal(t, http.StatusServiceUnavailable, w.Code)
 	w = doLexicon(t, h, http.MethodGet, "/api/v1/books/lexicon?book_dir=/b/Worm", "", "")
@@ -277,31 +335,29 @@ func TestAPILexiconNoStore(t *testing.T) {
 // One generation at a time: a second POST while one runs is a 429.
 func TestAPILexiconOneAtATime(t *testing.T) {
 	store := newFakeLexiconDB()
-	p := &stubLexProvider{lex: goodLexicon(), block: make(chan struct{}), started: make(chan struct{})}
-	h := lexiconServer(store, testToken, fixedProvider(p, nil)).buildMux()
+	f := &fakeEndpoint{block: make(chan struct{}), started: make(chan struct{})}
+	h := lexiconServer(store, testToken, f.driver(t, nil)).buildMux()
 
 	done := make(chan int)
 	go func() {
 		w := doLexicon(t, h, http.MethodPost, "/api/v1/books/lexicon", testToken, `{"book_dir":"/b/Worm"}`)
 		done <- w.Code
 	}()
-	<-p.started
+	<-f.started
 	w := doLexicon(t, h, http.MethodPost, "/api/v1/books/lexicon", testToken, `{"book_dir":"/b/Worm","dry_run":true}`)
 	assert.Equal(t, http.StatusTooManyRequests, w.Code)
 	assert.NotEmpty(t, w.Header().Get("Retry-After"))
-	close(p.block)
+	close(f.block)
 	assert.Equal(t, http.StatusCreated, <-done)
 
 	// The slot is free again.
-	p2 := &stubLexProvider{lex: goodLexicon()}
-	s := lexiconServer(store, testToken, fixedProvider(p2, nil))
-	w = doLexicon(t, s.buildMux(), http.MethodPost, "/api/v1/books/lexicon", testToken, `{"book_dir":"/b/Worm","dry_run":true}`)
+	w = doLexicon(t, h, http.MethodPost, "/api/v1/books/lexicon", testToken, `{"book_dir":"/b/Worm","dry_run":true}`)
 	assert.Equal(t, http.StatusOK, w.Code)
 }
 
 func TestAPILexiconGet(t *testing.T) {
 	store := newFakeLexiconDB()
-	h := lexiconServer(store, testToken, fixedProvider(&stubLexProvider{lex: goodLexicon()}, nil)).buildMux()
+	h := lexiconServer(store, testToken, (&fakeEndpoint{}).driver(t, nil)).buildMux()
 
 	w := doLexicon(t, h, http.MethodGet, "/api/v1/books/lexicon?book_dir=/b/Worm", "", "")
 	assert.Equal(t, http.StatusNotFound, w.Code)
@@ -312,19 +368,65 @@ func TestAPILexiconGet(t *testing.T) {
 		require.Equal(t, http.StatusCreated, w.Code)
 	}
 	for _, target := range []string{"/api/v1/books/lexicon?book_dir=/b/Worm", "/api/v1/books/lexicon?asin=B1"} {
-		w = doLexicon(t, h, http.MethodGet, target, "", "") // reads need no token
-		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
-		var got apiLexicon
-		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &got))
-		require.NotNil(t, got.ID)
-		assert.Equal(t, int64(2), *got.ID, "newest row")
-		assert.True(t, got.Stored)
-		assert.Equal(t, "Lord Juss", got.Terms[0].Term)
-		assert.Equal(t, "2026-12-01T12:00:00Z", *got.CreatedAt)
-		assert.Equal(t, apiLexiconDropped{Terms: 1, Variants: 2}, got.Dropped, "the stored drop counts")
-		assert.Equal(t, []string{"Lord Juss", "Juss"}, got.ASRTerms)
+		t.Run("open: terms only "+target, func(t *testing.T) {
+			w := doLexicon(t, h, http.MethodGet, target, "", "") // reads need no token
+			require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+			var raw map[string]json.RawMessage
+			require.NoError(t, json.Unmarshal(w.Body.Bytes(), &raw))
+			keys := make([]string, 0, len(raw))
+			for k := range raw {
+				keys = append(keys, k)
+			}
+			assert.ElementsMatch(t, []string{"id", "asin", "term_count", "terms", "asr_terms", "created_at"}, keys,
+				"no book_dir (a server path), model, provider, recipe or actor without the token")
+			var got apiPublicLexicon
+			require.NoError(t, json.Unmarshal(w.Body.Bytes(), &got))
+			assert.Equal(t, int64(2), got.ID, "newest row")
+			assert.Equal(t, "Lord Juss", got.Terms[0].Term)
+			assert.Equal(t, "2026-12-01T12:00:00Z", got.CreatedAt)
+			assert.Equal(t, []string{"Lord Juss", "Juss"}, got.ASRTerms)
+			assert.NotContains(t, w.Body.String(), "/b/Worm")
+		})
+		t.Run("control token: the full row "+target, func(t *testing.T) {
+			w := doLexicon(t, h, http.MethodGet, target, testToken, "")
+			require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+			var got apiLexicon
+			require.NoError(t, json.Unmarshal(w.Body.Bytes(), &got))
+			require.NotNil(t, got.ID)
+			assert.Equal(t, int64(2), *got.ID)
+			assert.True(t, got.Stored)
+			assert.Equal(t, "/b/Worm", got.BookDir)
+			assert.Equal(t, "anthropic/x", got.ModelAlias)
+			assert.Equal(t, apiLexiconDropped{Terms: 1, Variants: 2}, got.Dropped, "the stored drop counts")
+			assert.Equal(t, []string{"Lord Juss", "Juss"}, got.ASRTerms)
+		})
 	}
-	assert.Equal(t, [][2]string{{"/b/Worm", ""}, {"/b/Worm", ""}, {"", "B1"}}, store.asked)
+	assert.Equal(t, []string{"/b/Worm", "/b/Worm", "/b/Worm", "/b/Worm", "/b/Worm"}, store.asked, "an ASIN reads by its one directory")
+
+	t.Run("a wrong token is refused, not downgraded", func(t *testing.T) {
+		w := doLexicon(t, h, http.MethodGet, "/api/v1/books/lexicon?book_dir=/b/Worm", "nope", "")
+		assert.Equal(t, http.StatusUnauthorized, w.Code)
+		assert.Equal(t, "Bearer", w.Header().Get("WWW-Authenticate"))
+		unset := lexiconServer(store, "", nil).buildMux()
+		w = doLexicon(t, unset, http.MethodGet, "/api/v1/books/lexicon?book_dir=/b/Worm", "anything", "")
+		assert.Equal(t, http.StatusUnauthorized, w.Code, "no token configured: a bearer can never match")
+	})
+	t.Run("an ambiguous ASIN is a 409, as on the POST", func(t *testing.T) {
+		before := len(store.asked)
+		w := doLexicon(t, h, http.MethodGet, "/api/v1/books/lexicon?asin=B2", "", "")
+		assert.Equal(t, http.StatusConflict, w.Code)
+		post := doLexicon(t, h, http.MethodPost, "/api/v1/books/lexicon", testToken, `{"asin":"B2","dry_run":true}`)
+		assert.Equal(t, http.StatusConflict, post.Code)
+		assert.JSONEq(t, post.Body.String(), w.Body.String(), "the same error body")
+		assert.Contains(t, w.Body.String(), "/b/A, /b/B")
+		assert.Len(t, store.asked, before, "no lexicon read for an ambiguous ASIN")
+		w = doLexicon(t, h, http.MethodGet, "/api/v1/books/lexicon?book_dir=/b/A", "", "")
+		assert.Equal(t, http.StatusNotFound, w.Code, "a book_dir is never ambiguous")
+	})
+	t.Run("an unknown ASIN is a 404", func(t *testing.T) {
+		w := doLexicon(t, h, http.MethodGet, "/api/v1/books/lexicon?asin=B9", "", "")
+		assert.Equal(t, http.StatusNotFound, w.Code)
+	})
 
 	for _, target := range []string{
 		"/api/v1/books/lexicon",
@@ -383,22 +485,23 @@ func TestAPILexiconPostLiteLLM(t *testing.T) {
 }
 
 // A failed generation that would have been stored is a pipeline event naming
-// the book (counted failed by GET /api/v1/status); a dry run's is not.
+// the book; a dry run's is not.
 func TestAPILexiconPostRecordsFailure(t *testing.T) {
 	for _, tc := range []struct {
 		name, body string
-		err        error
+		endpoint   *fakeEndpoint
 		wantEvents int
 		wantClass  string
 	}{
-		{name: "invalid reply", body: `{"book_dir":"/b/Worm"}`, err: lexicon.ErrInvalidReply, wantEvents: 1, wantClass: "invalid_reply"},
-		{name: "provider status", body: `{"asin":"B1"}`, err: &eval.StatusError{Code: 503}, wantEvents: 1, wantClass: "http_503"},
-		{name: "timeout", body: `{"book_dir":"/b/Worm"}`, err: context.DeadlineExceeded, wantEvents: 1, wantClass: "timeout"},
-		{name: "dry run", body: `{"book_dir":"/b/Worm","dry_run":true}`, err: lexicon.ErrEmptyLexicon},
+		{name: "invalid reply", body: `{"book_dir":"/b/Worm"}`, endpoint: &fakeEndpoint{content: "no"}, wantEvents: 1, wantClass: "invalid_reply"},
+		{name: "provider status", body: `{"asin":"B1"}`, endpoint: &fakeEndpoint{status: 503}, wantEvents: 1, wantClass: "http_503"},
+		{name: "garbled answer", body: `{"book_dir":"/b/Worm"}`, endpoint: &fakeEndpoint{raw: "<html>"}, wantEvents: 1, wantClass: "malformed_response"},
+		{name: "timeout", body: `{"book_dir":"/b/Worm"}`, endpoint: &fakeEndpoint{delay: time.Minute, timeout: 50 * time.Millisecond}, wantEvents: 1, wantClass: "timeout"},
+		{name: "dry run", body: `{"book_dir":"/b/Worm","dry_run":true}`, endpoint: &fakeEndpoint{content: `{"terms":[]}`}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			store := newFakeLexiconDB()
-			h := lexiconServer(store, testToken, fixedProvider(&stubLexProvider{err: tc.err}, nil)).buildMux()
+			h := lexiconServer(store, testToken, tc.endpoint.driver(t, nil)).buildMux()
 			w := doLexicon(t, h, http.MethodPost, "/api/v1/books/lexicon", testToken, tc.body)
 			require.GreaterOrEqual(t, w.Code, 500, w.Body.String())
 			require.Len(t, store.events, tc.wantEvents)
@@ -410,6 +513,7 @@ func TestAPILexiconPostRecordsFailure(t *testing.T) {
 			assert.Equal(t, db.EventError, e.Event)
 			assert.Equal(t, tc.wantClass, e.Reason)
 			assert.Equal(t, "api", e.RunnerHost)
+			assert.Equal(t, "anthropic/x", e.Model)
 			assert.Equal(t, "/b/Worm", e.Detail["book_dir"])
 		})
 	}

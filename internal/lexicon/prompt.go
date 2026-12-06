@@ -189,7 +189,10 @@ func DecodeTerms(content string, maxTerms int) ([]Term, Dropped, error) {
 	if err := dec.Decode(&reply); err != nil {
 		return nil, Dropped{}, fmt.Errorf("%w: %w", ErrInvalidReply, err)
 	}
-	if dec.More() {
+	// Anything but JSON whitespace after the object is refused. dec.More()
+	// would miss a stray "}" or "]": it reports false before a closing
+	// delimiter.
+	if strings.TrimLeft(content[dec.InputOffset():], " \t\r\n") != "" {
 		return nil, Dropped{}, fmt.Errorf("%w: trailing content after the JSON object", ErrInvalidReply)
 	}
 	if reply.Terms == nil {

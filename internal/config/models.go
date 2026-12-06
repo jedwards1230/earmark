@@ -367,6 +367,11 @@ const (
 	MaxLexiconTerms = 500
 )
 
+// LexiconRunParams are the lexicon params that shape the request rather than
+// say which model answers: a per-run --endpoint/--model override keeps the
+// configured ones (CarryPinParams) while it replaces the pin.
+var LexiconRunParams = []string{ParamWebSearch, ParamWebSearchContextSize, ParamMaxTerms}
+
 // WebSearchContextSizeParam reads a web_search_context_size value: "low",
 // "medium" or "high", any case, returned lower-cased.
 func WebSearchContextSizeParam(v any) (string, error) {

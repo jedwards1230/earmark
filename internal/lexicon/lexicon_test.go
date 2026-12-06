@@ -5,9 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/url"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -144,6 +146,12 @@ func termJSON(term string) string {
 	return `{"term":` + jsonString(term) + `,"kind":"character","aliases":[],"sounds_like":[],"confidence":0.9,"source":"knowledge"}`
 }
 
+// withAliases is termJSON with aliases.
+func withAliases(term string, aliases ...string) string {
+	b, _ := json.Marshal(aliases)
+	return strings.Replace(termJSON(term), `"aliases":[]`, `"aliases":`+string(b), 1)
+}
+
 func jsonString(s string) string {
 	b, _ := json.Marshal(s)
 	return string(b)
@@ -153,10 +161,6 @@ func TestDecodeTerms(t *testing.T) {
 	valid := `{"terms":[{"term":" Lord  Juss ","kind":"character","aliases":["Juss","juss","Lord Juss",""],"sounds_like":["lord just"],"confidence":0.95,"source":"knowledge"},` +
 		`{"term":"Demonland","kind":"place","aliases":[],"sounds_like":["demon land"],"confidence":1,"source":"web"},` +
 		`{"term":"lord juss","kind":"character","aliases":[],"sounds_like":[],"confidence":0.5,"source":"knowledge"}]}`
-	withAliases := func(term string, aliases ...string) string {
-		b, _ := json.Marshal(aliases)
-		return strings.Replace(termJSON(term), `"aliases":[]`, `"aliases":`+string(b), 1)
-	}
 	tests := []struct {
 		name        string
 		content     string
@@ -208,6 +212,10 @@ func TestDecodeTerms(t *testing.T) {
 		{name: "truncated JSON", content: `{"terms":[` + termJSON("Juss"), maxTerms: 10, wantErr: ErrInvalidReply},
 		{name: "trailing content", content: `{"terms":[` + termJSON("Juss") + `]} and more`, maxTerms: 10, wantErr: ErrInvalidReply},
 		{name: "two objects", content: `{"terms":[]}{"terms":[]}`, maxTerms: 10, wantErr: ErrInvalidReply},
+		{name: "a trailing brace", content: `{"terms":[` + termJSON("Juss") + `]}}`, maxTerms: 10, wantErr: ErrInvalidReply},
+		{name: "a trailing bracket", content: `{"terms":[` + termJSON("Juss") + `]}` + "\n]", maxTerms: 10, wantErr: ErrInvalidReply},
+		{name: "trailing JSON whitespace is fine", content: `{"terms":[` + termJSON("Juss") + `]}` + " \t\r\n",
+			maxTerms: 10, want: []Term{{Term: "Juss", Kind: "character", Aliases: []string{}, SoundsLike: []string{}, Confidence: 0.9, Source: "knowledge"}}},
 		{name: "unknown top-level field", content: `{"terms":[],"note":"x"}`, maxTerms: 10, wantErr: ErrInvalidReply},
 		{name: "unknown term field", content: `{"terms":[{"term":"A","kind":"place","aliases":[],"sounds_like":[],"confidence":1,"source":"web","why":"x"}]}`, maxTerms: 10, wantErr: ErrInvalidReply},
 		{name: "no terms array", content: `{}`, maxTerms: 10, wantErr: ErrInvalidReply},
@@ -304,38 +312,59 @@ func TestASRTerms(t *testing.T) {
 		got := ASRTerms([]Term{
 			term("Lord Juss", "Juss", "juss"),
 			term("Demonland"),
-			term("juss"),                         // repeats an alias: one entry spent, nothing added
+			term("juss"),                         // repeats an alias: skipped, not counted
 			term("Brisingr!", "Brisingr"),        // a bad term (a pre-sanitiser row) drops its aliases too
 			term("Eragon", "Brisingr!", "Shade"), // a bad alias drops alone
 		}, 0)
 		assert.Equal(t, []string{"Lord Juss", "Juss", "Demonland", "Eragon", "Shade"}, got)
 	})
-	t.Run("the cap counts entries, not strings", func(t *testing.T) {
-		got := ASRTerms([]Term{term("A1", "a-one"), term("B1"), term("C1")}, 2)
-		assert.Equal(t, []string{"A1", "a-one", "B1"}, got)
+	for _, tc := range []struct {
+		name  string
+		terms []Term
+		limit int
+		want  []string
+	}{
+		{name: "aliases count toward the cap", terms: []Term{term("A1", "a-one"), term("B1"), term("C1")}, limit: 2,
+			want: []string{"A1", "a-one"}},
+		{name: "a term keeps only the aliases that fit", terms: []Term{term("A1"), term("B1", "b-one", "b-two", "b-three")}, limit: 3,
+			want: []string{"A1", "B1", "b-one"}},
+		{name: "nothing after the cap, even a fitting later term", terms: []Term{term("A1", "a-one", "a-two"), term("B1")}, limit: 2,
+			want: []string{"A1", "a-one"}},
+		{name: "a repeat is free", terms: []Term{term("A1", "a1", "A1"), term("a1"), term("B1")}, limit: 2,
+			want: []string{"A1", "B1"}},
+		{name: "a repeat at the cap does not end the list early", terms: []Term{term("A1", "B1"), term("B1"), term("C1")}, limit: 2,
+			want: []string{"A1", "B1"}},
+		{name: "skipped bad terms do not spend the cap", terms: []Term{term("1984", "Nineteen"), term("A"), term("B")}, limit: 2,
+			want: []string{"A", "B"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, ASRTerms(tc.terms, tc.limit))
+		})
+	}
+	t.Run("1,000 aliases never pass the cap", func(t *testing.T) {
+		var aliases []string
+		for i := range 1000 {
+			aliases = append(aliases, fmt.Sprintf("Alias%d", i+1))
+		}
+		got := ASRTerms([]Term{term("Lord Juss", aliases...), term("Demonland")}, 0)
+		require.Len(t, got, MaxASRTerms)
+		assert.Equal(t, "Lord Juss", got[0])
+		assert.Equal(t, "Alias149", got[MaxASRTerms-1])
+		assert.NotContains(t, got, "Demonland", "nothing after the cap")
 	})
-	t.Run("a long list keeps terms 61-150 and cuts at 150", func(t *testing.T) {
+	t.Run("many terms with aliases: 150 strings in rank order", func(t *testing.T) {
 		var terms []Term
 		for i := range 200 {
-			terms = append(terms, term(fmt.Sprintf("Name%d", i+1)))
+			terms = append(terms, term(fmt.Sprintf("Name%d", i+1), fmt.Sprintf("Nick%d", i+1), fmt.Sprintf("Nom%d", i+1)))
 		}
 		got := ASRTerms(terms, MaxASRTerms)
 		require.Len(t, got, 150)
-		assert.Equal(t, "Name1", got[0])
-		assert.Contains(t, got, "Name61")
-		assert.Contains(t, got, "Name71")
-		assert.Equal(t, "Name150", got[149])
-		assert.NotContains(t, got, "Name151")
-	})
-	t.Run("skipped bad terms do not spend the cap", func(t *testing.T) {
-		got := ASRTerms([]Term{term("1984"), term("A"), term("B")}, 2)
-		assert.Equal(t, []string{"A", "B"}, got)
+		assert.Equal(t, []string{"Name1", "Nick1", "Nom1", "Name2"}, got[:4])
+		assert.Equal(t, "Nom50", got[149], "50 terms × 3 strings")
+		assert.NotContains(t, got, "Name51")
 	})
 	t.Run("never nil", func(t *testing.T) {
 		assert.Equal(t, []string{}, ASRTerms(nil, 0))
-	})
-	t.Run("the ASR cap is the stored default", func(t *testing.T) {
-		assert.Equal(t, DefaultMaxTerms, MaxASRTerms, "nothing a default lexicon stores may be cut before the ASR")
 	})
 }
 
@@ -397,6 +426,9 @@ type fakeStore struct {
 	inserted []db.BookLexiconWrite
 	recipes  []recipe.Recipe
 	readErr  error
+	// onInsert, when set, sees the insert's context first; its error fails
+	// the insert.
+	onInsert func(context.Context) error
 }
 
 func (f *fakeStore) GetBookRecords(_ context.Context, dirs []string) (map[string]db.BookRecord, error) {
@@ -416,7 +448,12 @@ func (f *fakeStore) BookDirsForASIN(_ context.Context, asin string) ([]string, e
 	return f.asins[asin], f.readErr
 }
 
-func (f *fakeStore) InsertBookLexicon(_ context.Context, r recipe.Recipe, w db.BookLexiconWrite) (db.BookLexicon, error) {
+func (f *fakeStore) InsertBookLexicon(ctx context.Context, r recipe.Recipe, w db.BookLexiconWrite) (db.BookLexicon, error) {
+	if f.onInsert != nil {
+		if err := f.onInsert(ctx); err != nil {
+			return db.BookLexicon{}, err
+		}
+	}
 	f.inserted = append(f.inserted, w)
 	f.recipes = append(f.recipes, r)
 	return db.BookLexicon{ID: int64(len(f.inserted)), BookDir: w.BookDir, TermCount: w.TermCount, CreatedBy: w.CreatedBy}, nil
@@ -464,75 +501,102 @@ func TestLoadBook(t *testing.T) {
 	assert.Equal(t, []string{"/b/Dup1", "/b/Dup2"}, amb.Dirs)
 }
 
-// stubProvider answers with a fixed lexicon or error and records the request.
-type stubProvider struct {
-	lex  Lexicon
-	err  error
-	got  []Request
-	call int
+// generateDriver is the LiteLLM driver against a fake endpoint answering
+// replies in turn (goodContent once replies run out), with no retries.
+func generateDriver(t *testing.T, replies ...fakeReply) (*LiteLLM, *fakeLiteLLM) {
+	t.Helper()
+	f := &fakeLiteLLM{replies: replies}
+	return newDriver(t, f.server(t), func(c *LiteLLMConfig) { c.Policy.Retries = 0 }), f
 }
 
-func (p *stubProvider) Generate(_ context.Context, req Request) (Lexicon, error) {
-	p.call++
-	p.got = append(p.got, req)
-	return p.lex, p.err
-}
-
-func stubLexicon() Lexicon {
-	return Lexicon{
-		Terms:    []Term{{Term: "Juss", Kind: KindCharacter, Aliases: []string{}, SoundsLike: []string{"just"}, Confidence: 0.9, Source: SourceKnowledge}},
-		Provider: "stub", ModelAlias: "m", ModelResolved: "m-2026", PromptVersion: PromptVersion, PromptSHA256: PromptSHA256(),
-		Recipe: recipe.Recipe{Step: recipe.StepLexicon, StepVersion: StepVersion, CodeVersion: "test", ModelAlias: "m"},
-	}
+// userPrompt is the user message of the i-th request the fake received.
+func (f *fakeLiteLLM) userPrompt(i int) string {
+	return f.body(i)["messages"].([]any)[1].(map[string]any)["content"].(string)
 }
 
 func TestGenerateForBook(t *testing.T) {
 	ctx := context.Background()
 	t.Run("dry run stores nothing", func(t *testing.T) {
-		s, p := newFakeStore(), &stubProvider{lex: stubLexicon()}
+		s := newFakeStore()
+		p, f := generateDriver(t)
 		res, err := GenerateForBook(ctx, s, p, GenerateOptions{ASIN: "B1", DryRun: true, CreatedBy: "cli:x"})
 		require.NoError(t, err)
 		assert.Nil(t, res.Stored)
 		assert.Empty(t, s.inserted)
 		assert.Len(t, res.RecipeID, 64)
-		require.Len(t, p.got, 1)
-		assert.Equal(t, "The Worm Ouroboros", p.got[0].Title)
-		assert.Equal(t, []string{"E. R. Eddison"}, p.got[0].Authors)
+		require.Equal(t, 1, f.calls())
+		assert.Contains(t, f.userPrompt(0), "Book: The Worm Ouroboros\n")
+		assert.Contains(t, f.userPrompt(0), "Author: E. R. Eddison\n")
 	})
 	t.Run("stores the lexicon with its recipe", func(t *testing.T) {
-		s, p := newFakeStore(), &stubProvider{lex: stubLexicon()}
-		res, err := GenerateForBook(ctx, s, p, GenerateOptions{BookDir: "/b/Worm", Hints: []string{"h"}, CreatedBy: "api"})
+		s := newFakeStore()
+		p, f := generateDriver(t)
+		res, err := GenerateForBook(ctx, s, p, GenerateOptions{BookDir: "/b/Worm", Hints: []string{"Demonland is a country"}, CreatedBy: "api"})
 		require.NoError(t, err)
 		require.NotNil(t, res.Stored)
 		require.Len(t, s.inserted, 1)
 		w := s.inserted[0]
 		assert.Equal(t, "/b/Worm", w.BookDir)
 		assert.Equal(t, "B1", w.ASIN)
-		assert.Equal(t, "stub", w.Provider)
-		assert.Equal(t, "m-2026", w.ModelResolved)
-		assert.Equal(t, 1, w.TermCount)
+		assert.Equal(t, ProviderLiteLLM, w.Provider)
+		assert.Equal(t, "anthropic/claude-test", w.ModelAlias)
+		assert.Equal(t, "anthropic/claude-test-20261101", w.ModelResolved)
+		assert.Equal(t, 2, w.TermCount)
 		assert.Equal(t, "api", w.CreatedBy)
-		assert.JSONEq(t, `[{"term":"Juss","kind":"character","aliases":[],"sounds_like":["just"],"confidence":0.9,"source":"knowledge"}]`, string(w.Terms))
+		var terms []Term
+		require.NoError(t, json.Unmarshal(w.Terms, &terms))
+		assert.Equal(t, "Lord Juss", terms[0].Term)
 		assert.Equal(t, recipe.StepLexicon, s.recipes[0].Step)
-		assert.Equal(t, []string{"h"}, p.got[0].Hints)
+		assert.Contains(t, f.userPrompt(0), "- Demonland is a country\n")
 	})
 	t.Run("a provider failure stores nothing", func(t *testing.T) {
-		s, p := newFakeStore(), &stubProvider{err: ErrInvalidReply}
+		s := newFakeStore()
+		p, _ := generateDriver(t, fakeReply{status: 200, content: "Juss, Spitfire", finish: "stop"})
 		_, err := GenerateForBook(ctx, s, p, GenerateOptions{BookDir: "/b/Worm", CreatedBy: "api"})
 		require.ErrorIs(t, err, ErrInvalidReply)
 		assert.Empty(t, s.inserted)
 	})
 	t.Run("an unknown book never calls the provider", func(t *testing.T) {
-		s, p := newFakeStore(), &stubProvider{lex: stubLexicon()}
-		_, err := GenerateForBook(ctx, s, p, GenerateOptions{BookDir: "/b/None", CreatedBy: "api"})
+		p, f := generateDriver(t)
+		_, err := GenerateForBook(ctx, newFakeStore(), p, GenerateOptions{BookDir: "/b/None", CreatedBy: "api"})
 		require.ErrorIs(t, err, ErrBookNotFound)
-		assert.Zero(t, p.call)
+		assert.Zero(t, f.calls())
 	})
 	t.Run("a read error is returned", func(t *testing.T) {
 		s := newFakeStore()
 		s.readErr = errors.New("db down")
-		_, err := GenerateForBook(ctx, s, &stubProvider{}, GenerateOptions{BookDir: "/b/Worm", CreatedBy: "api"})
+		p, _ := generateDriver(t)
+		_, err := GenerateForBook(ctx, s, p, GenerateOptions{BookDir: "/b/Worm", CreatedBy: "api"})
 		require.ErrorContains(t, err, "db down")
+	})
+	t.Run("the stored row carries the drop counts", func(t *testing.T) {
+		s := newFakeStore()
+		content := `{"terms":[` + withAliases("Juss", "Lord Juss", "<b>x</b>", "Spit:fire") + `,` + termJSON("Brisingr!") + `]}`
+		p, _ := generateDriver(t, fakeReply{status: 200, content: content, finish: "stop", model: "m"})
+		_, err := GenerateForBook(ctx, s, p, GenerateOptions{BookDir: "/b/Worm", CreatedBy: "api"})
+		require.NoError(t, err)
+		require.Len(t, s.inserted, 1)
+		assert.Equal(t, 1, s.inserted[0].DroppedTerms)
+		assert.Equal(t, 2, s.inserted[0].DroppedVariants)
+	})
+	t.Run("the insert outlives the caller giving up", func(t *testing.T) {
+		cctx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		s := newFakeStore()
+		s.onInsert = func(ictx context.Context) error {
+			cancel() // the client gives up after the model answered
+			if err := ictx.Err(); err != nil {
+				return fmt.Errorf("insert context: %w", err)
+			}
+			if dl, ok := ictx.Deadline(); !ok || time.Until(dl) > storeTimeout {
+				return fmt.Errorf("insert deadline %v (set %v), want within %v", dl, ok, storeTimeout)
+			}
+			return nil
+		}
+		p, _ := generateDriver(t)
+		res, err := GenerateForBook(cctx, s, p, GenerateOptions{BookDir: "/b/Worm", CreatedBy: "api"})
+		require.NoError(t, err)
+		require.NotNil(t, res.Stored, "a paid lexicon is stored even when the caller cancelled")
 	})
 }
 
@@ -547,16 +611,11 @@ func (f *fakeEvents) AppendEvent(_ context.Context, e db.PipelineEvent) error {
 	return f.err
 }
 
-// modelProvider is a stubProvider that names its model, like the LiteLLM driver.
-type modelProvider struct{ stubProvider }
-
-func (*modelProvider) Model() string { return "anthropic/x" }
-
 func TestGenerateForBookRecordsFailures(t *testing.T) {
 	ctx := context.Background()
 	t.Run("a stored generation's failure is an event naming the book", func(t *testing.T) {
 		ev := &fakeEvents{}
-		p := &modelProvider{stubProvider{err: fmt.Errorf("lexicon call: %w", ErrInvalidReply)}}
+		p, _ := generateDriver(t, fakeReply{status: 200, content: "not a term list", finish: "stop"})
 		_, err := GenerateForBook(ctx, newFakeStore(), p, GenerateOptions{BookDir: "/b/Worm", CreatedBy: "cli:x", Events: ev})
 		require.ErrorIs(t, err, ErrInvalidReply)
 		require.Len(t, ev.got, 1)
@@ -565,52 +624,60 @@ func TestGenerateForBookRecordsFailures(t *testing.T) {
 		assert.Equal(t, db.EventError, e.Event)
 		assert.Equal(t, ClassInvalidReply, e.Reason)
 		assert.Equal(t, "cli:x", e.RunnerHost)
-		assert.Equal(t, "anthropic/x", e.Model)
+		assert.Equal(t, "anthropic/claude-test", e.Model)
 		assert.Empty(t, e.JobID)
 		assert.Empty(t, e.FilePath)
 		require.NotNil(t, e.DurationMS)
 		assert.Equal(t, map[string]any{"book_dir": "/b/Worm", "asin": "B1", "error_class": ClassInvalidReply}, e.Detail)
 	})
+	t.Run("a garbled answer is recorded like any provider failure", func(t *testing.T) {
+		ev := &fakeEvents{}
+		p, _ := generateDriver(t, fakeReply{raw: "<html>502 Bad Gateway</html>"})
+		_, err := GenerateForBook(ctx, newFakeStore(), p, GenerateOptions{BookDir: "/b/Worm", CreatedBy: "api", Events: ev})
+		var me *eval.MalformedResponseError
+		require.ErrorAs(t, err, &me)
+		require.Len(t, ev.got, 1)
+		assert.Equal(t, ClassMalformed, ev.got[0].Reason)
+	})
 	t.Run("a dry run's failure is not recorded", func(t *testing.T) {
 		ev := &fakeEvents{}
-		_, err := GenerateForBook(ctx, newFakeStore(), &stubProvider{err: ErrEmptyLexicon}, GenerateOptions{BookDir: "/b/Worm", DryRun: true, Events: ev})
+		p, _ := generateDriver(t, fakeReply{status: 200, content: `{"terms":[]}`, finish: "stop"})
+		_, err := GenerateForBook(ctx, newFakeStore(), p, GenerateOptions{BookDir: "/b/Worm", DryRun: true, Events: ev})
 		require.ErrorIs(t, err, ErrEmptyLexicon)
 		assert.Empty(t, ev.got)
 	})
 	t.Run("a cancelled generation is not recorded", func(t *testing.T) {
 		ev := &fakeEvents{}
-		_, err := GenerateForBook(ctx, newFakeStore(), &stubProvider{err: context.Canceled}, GenerateOptions{BookDir: "/b/Worm", Events: ev})
+		cctx, cancel := context.WithCancel(ctx)
+		cancel()
+		p, _ := generateDriver(t)
+		_, err := GenerateForBook(cctx, newFakeStore(), p, GenerateOptions{BookDir: "/b/Worm", Events: ev})
 		require.ErrorIs(t, err, context.Canceled)
 		assert.Empty(t, ev.got)
 	})
 	t.Run("a success records nothing", func(t *testing.T) {
 		ev := &fakeEvents{}
-		_, err := GenerateForBook(ctx, newFakeStore(), &stubProvider{lex: stubLexicon()}, GenerateOptions{BookDir: "/b/Worm", CreatedBy: "api", Events: ev})
+		p, _ := generateDriver(t)
+		_, err := GenerateForBook(ctx, newFakeStore(), p, GenerateOptions{BookDir: "/b/Worm", CreatedBy: "api", Events: ev})
 		require.NoError(t, err)
 		assert.Empty(t, ev.got)
 	})
 	t.Run("an unknown book never records a failure", func(t *testing.T) {
 		ev := &fakeEvents{}
-		_, err := GenerateForBook(ctx, newFakeStore(), &stubProvider{}, GenerateOptions{BookDir: "/b/None", Events: ev})
+		p, _ := generateDriver(t)
+		_, err := GenerateForBook(ctx, newFakeStore(), p, GenerateOptions{BookDir: "/b/None", Events: ev})
 		require.ErrorIs(t, err, ErrBookNotFound)
 		assert.Empty(t, ev.got)
 	})
 	t.Run("a failed append keeps the generation's error", func(t *testing.T) {
 		ev := &fakeEvents{err: errors.New("db down")}
-		_, err := GenerateForBook(ctx, newFakeStore(), &stubProvider{err: context.DeadlineExceeded}, GenerateOptions{BookDir: "/b/Worm", Events: ev})
+		f := &fakeLiteLLM{replies: []fakeReply{{delay: time.Minute}}}
+		p := newDriver(t, f.server(t), func(c *LiteLLMConfig) { c.Policy.Retries, c.Policy.Timeout = 0, 50*time.Millisecond })
+		_, err := GenerateForBook(ctx, newFakeStore(), p, GenerateOptions{BookDir: "/b/Worm", Events: ev})
 		require.ErrorIs(t, err, context.DeadlineExceeded)
 		assert.ErrorContains(t, err, "recording the failure also failed: db down")
 		require.Len(t, ev.got, 1)
 		assert.Equal(t, ClassTimeout, ev.got[0].Reason)
-	})
-	t.Run("the stored row carries the drop counts", func(t *testing.T) {
-		s, lex := newFakeStore(), stubLexicon()
-		lex.Dropped = Dropped{Terms: 2, Variants: 3}
-		_, err := GenerateForBook(ctx, s, &stubProvider{lex: lex}, GenerateOptions{BookDir: "/b/Worm", CreatedBy: "api"})
-		require.NoError(t, err)
-		require.Len(t, s.inserted, 1)
-		assert.Equal(t, 2, s.inserted[0].DroppedTerms)
-		assert.Equal(t, 3, s.inserted[0].DroppedVariants)
 	})
 }
 
@@ -629,6 +696,8 @@ func TestErrorClass(t *testing.T) {
 		{fmt.Errorf("lexicon call: %w", &eval.StatusError{Code: 503}), "http_503"},
 		{fmt.Errorf("lexicon call: %w", context.DeadlineExceeded), ClassTimeout},
 		{context.Canceled, ClassCancelled},
+		{fmt.Errorf("lexicon call: %w", &eval.MalformedResponseError{Err: errors.New("unmarshal chat response: x")}), ClassMalformed},
+		{&eval.BodyReadError{Err: io.ErrUnexpectedEOF}, ClassBodyRead},
 		{&url.Error{Op: "Post", URL: "http://x", Err: errors.New("refused")}, ClassUnreachable},
 		{errors.New("something else"), ClassError},
 	} {

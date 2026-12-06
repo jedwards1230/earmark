@@ -19,6 +19,11 @@ const (
 	ClassTruncated      = "truncated"
 	ClassRefused        = "refused"
 	ClassEmptyReply     = "empty_reply"
+	// ClassMalformed: the endpoint answered 200 with a body that is not a
+	// chat completion (not JSON, no choices).
+	ClassMalformed = "malformed_response"
+	// ClassBodyRead: the endpoint answered but its body could not be read.
+	ClassBodyRead = "body_read"
 	ClassHTTP           = "http_" // + the status code, e.g. http_503
 	ClassTimeout        = "timeout"
 	ClassCancelled      = "cancelled"
@@ -31,6 +36,8 @@ const (
 // a provider body (it can echo the prompt).
 func ErrorClass(err error) string {
 	var se *eval.StatusError
+	var me *eval.MalformedResponseError
+	var be *eval.BodyReadError
 	var ue *url.Error
 	switch {
 	case errors.Is(err, ErrInvalidRequest):
@@ -47,6 +54,10 @@ func ErrorClass(err error) string {
 		return ClassEmptyReply
 	case errors.As(err, &se):
 		return fmt.Sprintf("%s%d", ClassHTTP, se.Code)
+	case errors.As(err, &me):
+		return ClassMalformed
+	case errors.As(err, &be):
+		return ClassBodyRead
 	case errors.Is(err, context.DeadlineExceeded):
 		return ClassTimeout
 	case errors.Is(err, context.Canceled):
@@ -80,13 +91,9 @@ func FailureEvent(req Request, model, actor string, took time.Duration, err erro
 // message (never in its chain, so errors.Is still classifies the failure).
 // A cancelled generation is not recorded: the caller gave up, the provider
 // did not fail.
-func recordFailure(ctx context.Context, ev db.EventAppender, req Request, p Provider, actor string, took time.Duration, err error) error {
+func recordFailure(ctx context.Context, ev db.EventAppender, req Request, model, actor string, took time.Duration, err error) error {
 	if ev == nil || errors.Is(err, context.Canceled) {
 		return err
-	}
-	var model string
-	if m, ok := p.(interface{ Model() string }); ok {
-		model = m.Model()
 	}
 	actx, cancel := context.WithTimeout(context.WithoutCancel(ctx), failureEventTimeout)
 	defer cancel()

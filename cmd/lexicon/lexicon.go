@@ -150,7 +150,7 @@ func runGenerate(cmd *cobra.Command, _ []string) {
 	defer database.Close()
 
 	ctx := cmd.Context()
-	eff, err := db.ResolveStep(ctx, database, cfg, recipe.StepLexicon, f.endpoint, f.model)
+	eff, err := resolveGenerateStep(ctx, database, cfg, f.endpoint, f.model)
 	exitOn(err, 1)
 	p, err := lex.FromConfig(eff, lex.RunOptions{
 		WebSearch: ws, MaxTerms: f.maxTerms,
@@ -159,6 +159,29 @@ func runGenerate(cmd *cobra.Command, _ []string) {
 	exitOn(err, 1)
 	fmt.Fprintf(os.Stderr, "lexicon: %s, web search %v, up to %d terms\n", eff.DescribeStep(recipe.StepLexicon), p.WebSearch(), p.MaxTerms())
 	exitOn(Generate(ctx, os.Stdout, database, p, f, models.Actor(), database), 1)
+}
+
+// resolveGenerateStep is the lexicon step's effective config for one generate
+// run: base, the lexicon model setting, then --endpoint/--model (db.ResolveStep).
+// An override that changes the model replaces the step's pin wholesale
+// (CONTRACT §2.20), which would drop the setting's web_search,
+// web_search_context_size and max_terms: those shape the request, not the
+// model, so they are carried over (config.LexiconRunParams). The run's own
+// flags still outrank them (lex.RunOptions).
+func resolveGenerateStep(ctx context.Context, r db.SettingsReader, base *config.Config, endpoint, model string) (*config.Config, error) {
+	cfg, err := db.EffectiveConfig(ctx, r, base, recipe.StepLexicon)
+	if err != nil {
+		return nil, err
+	}
+	ov, ok, err := cfg.OverrideSetting(recipe.StepLexicon, endpoint, model)
+	if err != nil || !ok {
+		return cfg, err
+	}
+	eff, err := cfg.WithStepSettings(ov)
+	if err != nil {
+		return nil, err
+	}
+	return eff.CarryPinParams(cfg, recipe.StepLexicon, config.LexiconRunParams...), nil
 }
 
 func validateGenerate(f generateFlags) error {
@@ -186,7 +209,7 @@ func bookTarget(book string) (bookDir, asin string) {
 // Generate runs one generation for a stored book and prints it: a dry run
 // unless f.yes. A failed generation that would have been stored is recorded
 // through ev (nil: not recorded) as a lexicon pipeline event.
-func Generate(ctx context.Context, out io.Writer, s lex.Store, p lex.Provider, f generateFlags, actor string, ev db.EventAppender) error {
+func Generate(ctx context.Context, out io.Writer, s lex.Store, p *lex.LiteLLM, f generateFlags, actor string, ev db.EventAppender) error {
 	bookDir, asin := bookTarget(f.book)
 	res, err := lex.GenerateForBook(ctx, s, p, lex.GenerateOptions{
 		BookDir: bookDir, ASIN: asin, Hints: f.hints, DryRun: !f.yes, CreatedBy: actor, Events: ev,

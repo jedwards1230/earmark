@@ -1455,7 +1455,7 @@ performed the startup walk, so it waits for the first tick.
 | `requeue` / `retry` | Go: operator requeue + stale-claim recovery (reset-to-pending) | **Go-emitted** |
 | `fail` / `error` | Go: stale-claim recovery hitting the attempt cap | **Go-emitted** |
 | `runner_availability` / `state` | Go batch coordinator (gpu-arbiter poll, on transition) | **Go-emitted** (Phase 3, §1.4) |
-| `lexicon` / `error` | Go: a failed book lexicon generation that would have been stored (`POST /api/v1/books/lexicon`, `earmark lexicon generate --yes`; not a dry run, not a cancelled one) | **Go-emitted** (migration 24, §2.21 "Failures"): no `job_id`/`file_path`; `runner_host` the actor (`api`, `cli:<login>`), `model` the requested model, `duration_ms`, `reason` the error class (`invalid_reply`, `empty`, `truncated`, `refused`, `empty_reply`, `http_<code>`, `timeout`, `unreachable`, `error`), `detail` `{book_dir, asin?, error_class}`; indexed by `pipeline_events_lexicon_idx ((detail ->> 'book_dir'), id DESC) WHERE stage = 'lexicon'` |
+| `lexicon` / `error` | Go: a failed book lexicon generation that would have been stored (`POST /api/v1/books/lexicon`, `earmark lexicon generate --yes`; not a dry run, not a cancelled one) | **Go-emitted** (migration 24, §2.21 "Failures"): no `job_id`/`file_path`; `runner_host` the actor (`api`, `cli:<login>`), `model` the requested model, `duration_ms`, `reason` the error class (`invalid_reply`, `empty`, `truncated`, `refused`, `empty_reply`, `http_<code>`, `malformed_response`, `body_read`, `timeout`, `unreachable`, `error`), `detail` `{book_dir, asin?, error_class}`; indexed by `pipeline_events_lexicon_idx ((detail ->> 'book_dir'), id DESC) WHERE stage = 'lexicon'` |
 | `heartbeat` | derived from the runner's existing claimed-job heartbeat | **derived** — see the heartbeat caveat below |
 | `claim`, `transcribe`, `done` | Python runner | **DEFERRED** — requires runner.py changes + on-hardware validation (NeMo/CUDA). The runner owns the claim/transcribe/mark-done UPDATEs; emitting these from runner.py is a follow-up PR. `done` cannot be observed Go-side (the completion time is captured by the `completed_at` trigger, §1.1, but no Go code sees the transition). |
 
@@ -3016,8 +3016,8 @@ actions (`/actions/*`, guarded by the `HX-Request` header). It writes the
 | `POST` | `/api/v1/pipeline/run` | bearer | `{"limit":N}` (N≥1) | `202 {"paused":false,"runLimit":N}` — run N then auto-pause |
 | `DELETE` | `/api/v1/pipeline/run` | bearer | — | `200` clears the bounded run (`run_limit→NULL`) |
 | `POST` | `/api/v1/runner/update` | bearer | `{"version":"<tag or 40-char SHA>"}` (empty/omitted clears) | `202 {runningVersion,desiredVersion,desiredSource,state,updateAvailable,…}` — request the runner self-update to that ref (sets `desired_runner_version` + `'requested'`, source `operator`); the runner performs the swap (§1.4). An operator request wins over `RUNNER_FOLLOW_SERVER_VERSION` until cleared; clearing resumes following (§1.4 "Following the server version") |
-| `GET` | `/api/v1/books/lexicon?book_dir=…\|asin=…` | none | — | `200` the book's current lexicon (§2.21): the newest `book_lexicons` row of the book directory, or the newest stored under the ASIN — `id, stored, book_dir, asin, recipe_id, provider, model_alias, model_resolved, web_search, prompt_version, prompt_sha256, term_count, terms[], dropped {terms, variants}, asr_terms[], created_at, created_by` (`asr_terms`: the cleaned, capped list the ASR runner reads — §2.21 "ASR terms"). `404` none stored; `400` neither or both parameters, an empty or repeated one, or any other parameter; `503` this server keeps no lexicons (the demo). One indexed row; reads stay open like the others |
-| `POST` | `/api/v1/books/lexicon` | bearer | `{"book_dir":…}` or `{"asin":…}`, optional `"dry_run":true`, `"web_search":bool`, `"hints":[…]` | Generates the book's lexicon synchronously through the lexicon step's provider (§2.21) and, unless `dry_run`, appends it with its recipe: `201` the stored lexicon (same shape as the `GET`), `200` a dry run's (`id`/`created_at`/`created_by` null, `stored:false`). `400` bad body (unknown fields rejected; exactly one of `book_dir`/`asin`); `404` no `book_metadata` row; `409` the ASIN names several book directories; `429` (`Retry-After`) one generation already running; `502` the provider failed or its reply was unusable (nothing stored, provider bodies never echoed; unless `dry_run`, the failure is recorded as a `lexicon` pipeline event, §2.21 "Failures"); `503` token unset, no lexicon endpoint, an invalid lexicon model setting, or no lexicon store; `504` the call timed out |
+| `GET` | `/api/v1/books/lexicon?book_dir=…\|asin=…` | none (control bearer optional) | — | `200` the book's current lexicon (§2.21): the newest `book_lexicons` row of the book directory; an ASIN is resolved through `book_metadata` to its one directory first, as the `POST` resolves it. Without an `Authorization` header: `id, asin, term_count, terms[], asr_terms[], created_at` — no `book_dir` (a server path), provider, model, prompt, recipe, actor or drop counts. With the control token: the full row, the `POST`'s shape (`id, stored, book_dir, asin, recipe_id, provider, model_alias, model_resolved, web_search, prompt_version, prompt_sha256, term_count, terms[], dropped {terms, variants}, asr_terms[], created_at, created_by`). `asr_terms` is the cleaned, capped list the ASR runner reads (§2.21 "ASR terms"). `404` none stored, or no book has the ASIN; `409` the ASIN names several book directories (the `POST`'s body); `401` any other bearer token (never downgraded to the open shape); `400` neither or both parameters, an empty or repeated one, or any other parameter; `503` this server keeps no lexicons (the demo). One indexed row |
+| `POST` | `/api/v1/books/lexicon` | bearer | `{"book_dir":…}` or `{"asin":…}`, optional `"dry_run":true`, `"web_search":bool`, `"hints":[…]` | Generates the book's lexicon synchronously through the lexicon step's model (§2.21) and, unless `dry_run`, appends it with its recipe: `201` the stored lexicon (the `GET`'s full, control-token shape), `200` a dry run's (`id`/`created_at`/`created_by` null, `stored:false`). `400` bad body (unknown fields rejected; exactly one of `book_dir`/`asin`); `404` no `book_metadata` row; `409` the ASIN names several book directories; `429` (`Retry-After`) one generation already running; `502` the provider failed or its reply was unusable — a garbled answer (`malformed_response`) included (nothing stored, provider bodies never echoed; unless `dry_run`, the failure is recorded as a `lexicon` pipeline event, §2.21 "Failures"); `503` token unset, no lexicon endpoint, an invalid lexicon model setting, or no lexicon store; `504` the call timed out |
 | `GET` | `/api/v1/openapi.yaml` | none | — | `200` this API's OpenAPI 3.1 contract (`application/yaml`), served verbatim from bytes embedded in the binary so a deployed instance is self-describing |
 | `*` | `/api/v1/asr/*` | runner bearer | JSON | The ASR runner API — the runner's claim / heartbeat / done / fail / release protocol plus the gpu-arbiter gate's compatibility `resume`, 13 operations under `RUNNER_API_TOKEN`: §2.12.3 |
 
@@ -3766,10 +3766,13 @@ chat endpoint, `options` are sent in the `/chat/completions` request body:
 - **Reserved keys** earmark sets itself — `model`, `messages`, `stream`,
   `response_format`, `reasoning_effort`, `chat_template_kwargs` — are rejected
   the same way (the thinking controls have their own env vars, §2.15).
-- **Step-owned keys** — `web_search`, `web_search_context_size` — are read by
-  the lexicon step (§2.21 "Web search") and never forwarded by any chat
-  client, the judge's included, so an endpoint shared by the `eval` and
-  `lexicon` roles can carry them.
+- **Lexicon-owned keys** — `web_search`, `web_search_context_size` — are read
+  by the lexicon step (§2.21 "Web search") and never forwarded by its client.
+  The judge forwards them like any other key (its request, and so its
+  `fn_calls` input hash, is what it was before the lexicon step existed): on
+  an endpoint shared by the `eval` and `lexicon` roles they would reach the
+  judge's provider too, so give the lexicon role its own `chat` entry when it
+  sets them.
 - **Every other key is forwarded** so a future backend needs no code change.
   Option values are strings on the wire, so a value that is a JSON number,
   boolean, array or object is sent as that JSON value (`"top_k": "20"` → `20`,
@@ -7359,10 +7362,11 @@ for the list from what earmark already knows about the book and stores it.
 The runner consuming it is a later change; this section is the producer and
 the list the runner will read ("ASR terms" below).
 
-**Provider seam** (`internal/lexicon`). A `Provider` turns a `Request` into a
-`Lexicon` — `Generate(ctx, Request) (Lexicon, error)` — and fails closed: an
-unusable answer is an error, never an empty or partial lexicon. LiteLLM is the
-one driver today; another (the webhook below) implements the same interface.
+**Driver** (`internal/lexicon`). The LiteLLM driver (`lexicon.LiteLLM`) turns
+a `Request` into a `Lexicon` — `Generate(ctx, Request) (Lexicon, error)` — and
+fails closed: an unusable answer is an error, never an empty or partial
+lexicon. It is the only driver and is called directly; an interface comes with
+a second one (the webhook below).
 
 - **Request** — what earmark knows: `book_dir`, `asin`, `title` (required),
   `authors`, `narrators` (the `book_metadata` credits split at commas),
@@ -7392,7 +7396,10 @@ temperature omitted on hosted routes, the thinking knobs (the lexicon setting's
 `reasoning_effort` / `chat_template_kwargs` > the route default — the judge's
 `EVAL_*` env vars are **not** read), `response_format` `json_schema` strict
 (`book_lexicon`), and the same fail-closed reply checks (empty,
-thinking-only, truncated, refused). `max_tokens` defaults to 16,384 (a
+thinking-only, truncated, refused; a 200 whose body is not a chat completion
+is `malformed_response`, a `502`). The bearer token is the endpoint's
+`apiKeyEnv` key, else its `options.apiKey`, as the judge's
+(`eval.EndpointAPIKey`). `max_tokens` defaults to 16,384 (a
 150-term reply is ~10k tokens); a reply cut at it fails closed — raise the
 endpoint's `max_tokens` option or lower `max_terms`. Each attempt is bounded
 (5 min) and retried by the judge's rule (`eval.CallPolicy.RetryDelay`: 429 /
@@ -7433,23 +7440,32 @@ World: Earth`, `GC, BWR, NW Princess Donut`; so are digits-only entries
 
 **ASR terms** (`lexicon.ASRTerms`, `MaxASRTerms` = 150). What the recogniser
 gets is not the raw term list but `asr_terms` on `GET
-/api/v1/books/lexicon` (and in the CLI's output): the first 150 entries that
-pass the sanitiser, each contributing its term and then its aliases that
-pass, deduplicated case-insensitively, in the model's order. `sounds_like`
-entries are never included (they are how a listener mishears a name, the
-opposite of what to bias toward). The runner MUST read this list, never
-`terms`. The cap equals the stored default (`max_terms` 150), so nothing a
-default lexicon stores is cut; a lexicon stored with a larger `max_terms`
-gives the ASR its first 150 entries. Why 150, not the benchmark's 60 (the
-ASR bench fed `--bias-top 60`): on real lists, coverage of the corrected /
-reference names plateaus by rank 60 for the four public-domain benchmark
-books, but not for bigger lists — a 122-term *Harry Potter* list has its
-corrected names at ranks 69–71 (0 % covered at 60, 100 % at 80), an 85-term
-*The Fifth Season* list goes from 50 % to 75 % between 60 and 80. Models
-list characters first and places later, so a low cap cuts the places. Lists
-observed: 1–122 terms, median ~45. The prompt cost is ~4 tokens a term
-(150 terms ≈ 600 tokens per 20-minute audio window). A GPU A/B (60 vs 150
-terms on Nemotron) is pending in the bench's Gate 0; the cap is revisited
+/api/v1/books/lexicon` (and in the CLI's output): **at most 150 strings,
+terms and aliases counted alike**. The rule (the ASR bench mirrors it):
+
+1. Walk the terms in rank order (the model's order). A term that fails the
+   sanitiser is skipped with its aliases.
+2. For each term emit the term, then its aliases in order; an alias that fails
+   the sanitiser is skipped.
+3. Deduplicate case-insensitively: a string already emitted is skipped and not
+   counted.
+4. Every emitted string counts toward the cap. Stop at the first string that
+   would exceed it: a term can be emitted with only some of its aliases, and
+   nothing after the cap is emitted.
+
+`sounds_like` entries are never included (they are how a listener mishears a
+name, the opposite of what to bias toward). The runner MUST read this list,
+never `terms`. A lexicon with many aliases therefore reaches the recogniser
+shorter in terms; no lexicon reaches it longer than 150 strings. Why 150, not
+the benchmark's 60 (the ASR bench fed `--bias-top 60`): on real lists,
+coverage of the corrected / reference names plateaus by rank 60 for the four
+public-domain benchmark books, but not for bigger lists — a 122-term *Harry
+Potter* list has its corrected names at ranks 69–71 (0 % covered at 60, 100 %
+at 80), an 85-term *The Fifth Season* list goes from 50 % to 75 % between 60
+and 80. Models list characters first and places later, so a low cap cuts the
+places. Lists observed: 1–122 terms, median ~45. The prompt cost is ~4 tokens
+a string (150 strings ≈ 600 tokens per 20-minute audio window). A GPU A/B (60
+vs 150 on Nemotron) is pending in the bench's Gate 0; the cap is revisited
 with its result.
 
 **Prompt `lexicon@v1`.** The system prompt asks for the proper nouns and
@@ -7480,7 +7496,11 @@ search. **Whether a search actually happens depends on the routed model and
 provider**: LiteLLM translates the field for providers that support it, and
 others may ignore it or reject the request. `web_search` records what was
 asked, not what the provider did; terms the model says came from a search
-carry `source: "web"`.
+carry `source: "web"`. A `generate --endpoint`/`--model` override replaces the
+step's pin (§2.20) but keeps the setting's `web_search`,
+`web_search_context_size` and `max_terms` (`config.LexiconRunParams`): they
+shape the request, not the model. The model's own knobs (`reasoning_effort`,
+`chat_template_kwargs`, `temperature`) and pins do not carry over.
 
 **Storage** (migration 24):
 
@@ -7505,12 +7525,16 @@ CREATE INDEX book_lexicons_book_dir_idx ON book_lexicons (book_dir, id DESC);
 CREATE INDEX book_lexicons_asin_idx ON book_lexicons (asin, id DESC) WHERE asin IS NOT NULL;
 ```
 
-A book's **current** lexicon is its newest row (highest `id`); by ASIN, the
-newest row stored under that ASIN. Reads are one indexed row
+A book's **current** lexicon is its newest row (highest `id`) under its
+`book_dir`. Reads are one indexed row, always by directory
 (`db.CurrentBookLexicon`); the terms are bounded by the CHECKs, never scanned
-across rows. The book is looked up by `book_dir`, or by ASIN through
-`book_metadata` (at most 10 directories read; more than one is ambiguous —
-`409` / an error naming them).
+across rows. An ASIN — on the `POST`, the `GET` and `generate --book` — is
+resolved to its directory through `book_metadata` (`lexicon.ResolveASIN`: at
+most 10 directories read; none is a `404`, more than one is ambiguous — `409`
+/ an error naming them), so two directories sharing an ASIN never get each
+other's lexicon. The insert of a generated lexicon runs on a context detached
+from the request's cancellation (10 s): a client that gives up after the
+model answered does not lose a paid lexicon.
 
 **Failures** (migration 24). A failed generation that would have been
 stored (`POST /api/v1/books/lexicon` without `dry_run`, `earmark lexicon
@@ -7522,7 +7546,8 @@ an index read (`pipeline_events_lexicon_idx`).
 
 **API** (§2.12): `POST /api/v1/books/lexicon` (control token, fails closed) —
 synchronous, one generation at a time (`429` while one runs); `GET
-/api/v1/books/lexicon?book_dir=…|asin=…` (open). **CLI:**
+/api/v1/books/lexicon?book_dir=…|asin=…` (open: the terms, `asr_terms` and the
+row id without a token; the full row with the control token). **CLI:**
 
 ```bash
 earmark lexicon generate --book <book_dir|asin> [--web-search[=false]] [--max-terms N] [--hint H]... \
@@ -7546,7 +7571,8 @@ OpenAI-compatible base (the LiteLLM root ending in `/v1`); the client posts to
 `title`, `stored: false`) on stdout, diagnostics on stderr. It is the entry
 point for ASR benchmarks.
 
-**Planned: webhook driver** (not implemented). A second `Provider` for an
+**Planned: webhook driver** (not implemented). A second driver — and with it a
+provider interface — for an
 asynchronous agent (e.g. a claude.ai routine) that researches a book with
 tools: `POST` the normalised `Request` plus a callback URL and a one-time
 token to the configured webhook; the agent later `POST`s a `{terms:[…]}` reply

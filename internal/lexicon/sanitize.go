@@ -51,10 +51,10 @@ func CleanEntry(s string) (string, bool) {
 	return s, letter
 }
 
-// MaxASRTerms caps the lexicon entries ASRTerms hands the recogniser. It
-// equals the stored default (DefaultMaxTerms), so nothing a default lexicon
-// stores is silently cut; a lexicon stored with a larger max_terms gives the
-// ASR its first 150 entries.
+// MaxASRTerms caps the strings ASRTerms hands the recogniser — terms and
+// aliases together, every string emitted counted once. A term's aliases ride
+// on the cap like any other string, so a lexicon with many aliases reaches
+// the recogniser shorter in terms; the list never grows past the cap.
 //
 // Why 150 and not the benchmark's 60 (bench/asr/run.py --bias-top 60): on
 // real lists, coverage of the corrected / reference names plateaus by rank 60
@@ -63,44 +63,56 @@ func CleanEntry(s string) (string, bool) {
 // covered at 60, 100 % at 80); an 85-term The Fifth Season list goes from
 // 50 % to 75 % between 60 and 80. Models list characters first and places
 // later, so a low cap cuts the places. Lists observed: 1–122 terms, median
-// ~45. The prompt cost is small: ~4 tokens a term, so 150 terms is ~600
-// tokens per 20-minute audio window. A GPU A/B (60 vs 150 terms on Nemotron)
-// is pending in the ASR bench's Gate 0; revisit this cap with its result.
+// ~45. The prompt cost is small: ~4 tokens a string, so 150 strings is ~600
+// tokens per 20-minute audio window. A GPU A/B (60 vs 150 on Nemotron) is
+// pending in the ASR bench's Gate 0; revisit this cap with its result.
 const MaxASRTerms = 150
 
 // ASRTerms is the biasing list the ASR runner reads for a lexicon (CONTRACT
-// §2.21 "ASR terms"): the first limit entries (≤ 0 → MaxASRTerms) that pass
-// CleanEntry, each contributing its term and then its aliases that pass,
-// deduplicated case-insensitively, in the model's order. sounds_like entries
-// are never included: they are how a listener mishears a name, the opposite
-// of what to bias toward. A stored lexicon is re-sanitised here, so rows
-// written before the sanitiser existed are safe too. Never nil.
+// §2.21 "ASR terms"), at most limit strings (≤ 0 → MaxASRTerms). The rule,
+// which the ASR bench mirrors:
+//
+//  1. Walk the terms in rank order (the model's order). A term that fails
+//     CleanEntry is skipped together with its aliases.
+//  2. For each term emit the term, then its aliases in order; an alias that
+//     fails CleanEntry is skipped.
+//  3. Deduplicate case-insensitively: a string already emitted is skipped and
+//     not counted.
+//  4. Every emitted string counts toward the cap. Stop at the first string
+//     that would exceed it: a term can be emitted with only some of its
+//     aliases, and nothing after the cap is emitted.
+//
+// sounds_like entries are never included: they are how a listener mishears a
+// name, the opposite of what to bias toward. A stored lexicon is re-sanitised
+// here, so rows written before the sanitiser existed are safe too. Never nil.
 func ASRTerms(terms []Term, limit int) []string {
 	if limit <= 0 {
 		limit = MaxASRTerms
 	}
 	out := []string{}
 	seen := map[string]bool{}
-	add := func(s string) {
+	// add emits s unless it is a repeat; false once the cap is reached.
+	add := func(s string) bool {
 		if k := strings.ToLower(s); !seen[k] {
+			if len(out) == limit {
+				return false
+			}
 			seen[k] = true
 			out = append(out, s)
 		}
+		return true
 	}
-	entries := 0
 	for _, t := range terms {
-		if entries == limit {
-			break
-		}
 		term, ok := CleanEntry(t.Term)
 		if !ok {
 			continue
 		}
-		entries++
-		add(term)
+		if !add(term) {
+			return out
+		}
 		for _, a := range t.Aliases {
-			if a, ok := CleanEntry(a); ok {
-				add(a)
+			if a, ok := CleanEntry(a); ok && !add(a) {
+				return out
 			}
 		}
 	}

@@ -15,6 +15,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/jedwards1230/earmark/internal/config"
 	"github.com/jedwards1230/earmark/internal/db"
 	lex "github.com/jedwards1230/earmark/internal/lexicon"
 	"github.com/jedwards1230/earmark/internal/recipe"
@@ -223,3 +224,68 @@ func TestValidateGenerate(t *testing.T) {
 	require.Error(t, validateGenerate(generateFlags{book: "B1", maxTerms: 501}))
 	require.Error(t, validateGenerate(generateFlags{book: "B1", retries: -1}))
 }
+
+// settingsStub serves fixed model_settings rows.
+type settingsStub []db.ModelSetting
+
+func (s settingsStub) ListModelSettings(context.Context) ([]db.ModelSetting, error) { return s, nil }
+
+// A per-run --model swaps the model, not the setting's request knobs.
+func TestResolveGenerateStepKeepsRunParams(t *testing.T) {
+	base := &config.Config{
+		AIEndpoints: []config.AIEndpoint{
+			{ID: "embed", Type: config.AIEndpointTypeEmbeddings, BaseURL: "http://e/v1", Model: "nomic"},
+			{ID: "lex", Type: config.AIEndpointTypeChat, BaseURL: "http://litellm:4000/v1", Model: "m0"},
+		},
+		AIRoles: &config.AIRoles{Embeddings: "embed", Lexicon: "lex"},
+		Models:  &config.ModelRegistry{Steps: map[string]config.ModelPin{}},
+	}
+	rows := settingsStub{{Step: recipe.StepLexicon, EndpointID: "lex", Model: "m1", ExpectedModel: "m1-2026",
+		Params: map[string]any{"web_search": true, "web_search_context_size": "high", "max_terms": 40.0, "reasoning_effort": "low"}}}
+	ctx := context.Background()
+
+	t.Run("the setting alone", func(t *testing.T) {
+		eff, err := resolveGenerateStep(ctx, rows, base, "", "")
+		require.NoError(t, err)
+		p, err := lex.FromConfig(eff, lex.RunOptions{})
+		require.NoError(t, err)
+		assert.Equal(t, "m1", p.Model())
+		assert.True(t, p.WebSearch())
+		assert.Equal(t, 40, p.MaxTerms())
+	})
+	t.Run("--model keeps web_search, its context size and max_terms", func(t *testing.T) {
+		eff, err := resolveGenerateStep(ctx, rows, base, "", "m2")
+		require.NoError(t, err)
+		pin := eff.ModelPin(recipe.StepLexicon)
+		assert.Equal(t, map[string]any{"web_search": true, "web_search_context_size": "high", "max_terms": 40.0}, pin.Params,
+			"the model's own knobs (reasoning_effort) and pins do not carry to another model")
+		assert.Empty(t, pin.ExpectedModel)
+		p, err := lex.FromConfig(eff, lex.RunOptions{})
+		require.NoError(t, err)
+		assert.Equal(t, "m2", p.Model())
+		assert.True(t, p.WebSearch())
+		assert.Equal(t, 40, p.MaxTerms())
+		assert.Equal(t, "high", p.Recipe().Params["web_search_options"].(map[string]any)["search_context_size"])
+	})
+	t.Run("run flags still outrank the carried knobs", func(t *testing.T) {
+		eff, err := resolveGenerateStep(ctx, rows, base, "", "m2")
+		require.NoError(t, err)
+		off := false
+		p, err := lex.FromConfig(eff, lex.RunOptions{WebSearch: &off, MaxTerms: 10})
+		require.NoError(t, err)
+		assert.False(t, p.WebSearch())
+		assert.Equal(t, 10, p.MaxTerms())
+	})
+	t.Run("the same model keeps the whole pin", func(t *testing.T) {
+		eff, err := resolveGenerateStep(ctx, rows, base, "", "m1")
+		require.NoError(t, err)
+		assert.Equal(t, "m1-2026", eff.ModelPin(recipe.StepLexicon).ExpectedModel)
+		assert.Equal(t, "low", eff.ModelPin(recipe.StepLexicon).Params["reasoning_effort"])
+	})
+	t.Run("the base config is not modified", func(t *testing.T) {
+		_, err := resolveGenerateStep(ctx, rows, base, "", "m2")
+		require.NoError(t, err)
+		assert.Empty(t, base.ModelPin(recipe.StepLexicon).Params)
+	})
+}
+

@@ -75,8 +75,6 @@ type LiteLLM struct {
 	chat eval.StructuredChatClient
 }
 
-var _ Provider = (*LiteLLM)(nil)
-
 // NewLiteLLM validates cfg and builds the driver. A bad base URL, option or
 // knob is an error here, before any call.
 func NewLiteLLM(cfg LiteLLMConfig) (*LiteLLM, error) {
@@ -105,7 +103,8 @@ func NewLiteLLM(cfg LiteLLMConfig) (*LiteLLM, error) {
 	}
 	chat, err := eval.NewStructuredChatClient(eval.StructuredChatConfig{
 		BaseURL: cfg.BaseURL, Model: cfg.Model, APIKey: cfg.APIKey,
-		Options: cfg.Options, Setting: cfg.Setting, Step: recipe.StepLexicon,
+		Options: cfg.Options, OwnedOptions: []string{config.ParamWebSearch, config.ParamWebSearchContextSize},
+		Setting: cfg.Setting, Step: recipe.StepLexicon,
 		SchemaName: SchemaName, Schema: ResponseSchema(),
 		DefaultMaxTokens: DefaultMaxTokens, Extra: extra,
 	})
@@ -148,8 +147,9 @@ func (p *LiteLLM) Recipe() recipe.Recipe {
 	}
 }
 
-// Generate asks the model for req's lexicon. Each attempt is bounded by the
-// policy's timeout; a 429, a 5xx or a transport failure is retried with
+// Generate asks the model for req's lexicon. It fails closed: an unusable
+// answer is an error, never an empty or partial Lexicon. Each attempt is
+// bounded by the policy's timeout; a 429, a 5xx or a transport failure is retried with
 // backoff (the judge's rule), anything about the reply itself is not. The
 // reply must decode (DecodeTerms) or the call fails: nothing partial is
 // returned.
@@ -227,8 +227,9 @@ func DefaultPolicy() eval.CallPolicy {
 // effective config, the step's model setting already applied (CONTRACT
 // §2.20). Each knob resolves run option > the step's pin params (a model
 // setting row, or MODELS_FILE steps.lexicon.params) > the endpoint's option
-// (web_search, web_search_context_size) > the default. ErrNotConfigured when
-// the lexicon role is unbound.
+// (web_search, web_search_context_size) > the default. The bearer token is the
+// endpoint's resolved key, else its options.apiKey, as the judge's
+// (eval.EndpointAPIKey). ErrNotConfigured when the lexicon role is unbound.
 func FromConfig(cfg *config.Config, o RunOptions) (*LiteLLM, error) {
 	ep, ok := cfg.LexiconEndpoint()
 	if !ok {
@@ -236,7 +237,7 @@ func FromConfig(cfg *config.Config, o RunOptions) (*LiteLLM, error) {
 	}
 	pin := cfg.ModelPin(recipe.StepLexicon)
 	lc := LiteLLMConfig{
-		BaseURL: ep.BaseURL, Model: ep.Model, APIKey: ep.APIKey, Options: ep.Options,
+		BaseURL: ep.BaseURL, Model: ep.Model, APIKey: eval.EndpointAPIKey(ep.APIKey, ep.Options), Options: ep.Options,
 		ExpectedModel: pin.ExpectedModel, Revision: pin.Revision,
 		Policy: o.Policy,
 	}

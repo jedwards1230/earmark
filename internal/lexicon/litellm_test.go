@@ -38,6 +38,10 @@ type fakeReply struct {
 	finish  string
 	model   string
 	cost    string
+	// raw, when set, is the whole 200 body (a garbled answer).
+	raw string
+	// delay holds the reply back (until the request is cancelled).
+	delay time.Duration
 }
 
 func (f *fakeLiteLLM) server(t *testing.T) *httptest.Server {
@@ -61,6 +65,17 @@ func (f *fakeLiteLLM) server(t *testing.T) *httptest.Server {
 			f.replies = f.replies[1:]
 		}
 		f.mu.Unlock()
+		if rep.delay > 0 {
+			select {
+			case <-time.After(rep.delay):
+			case <-r.Context().Done():
+				return
+			}
+		}
+		if rep.raw != "" {
+			_, _ = io.WriteString(w, rep.raw)
+			return
+		}
 		if rep.status != 200 {
 			http.Error(w, `{"error":"upstream says no"}`, rep.status)
 			return
@@ -353,6 +368,26 @@ func TestFromConfig(t *testing.T) {
 		cfg.AIRoles.Lexicon = ""
 		_, err := FromConfig(cfg, RunOptions{})
 		require.ErrorIs(t, err, ErrNotConfigured)
+	})
+	t.Run("options.apiKey is the fallback bearer token, as the judge's", func(t *testing.T) {
+		for _, tc := range []struct{ key, optKey, want string }{
+			{key: "", optKey: "sk-opt", want: "Bearer sk-opt"},
+			{key: "sk-env", optKey: "sk-opt", want: "Bearer sk-env"},
+		} {
+			f := &fakeLiteLLM{}
+			srv := f.server(t)
+			cfg := lexiconCfg(map[string]string{"apiKey": tc.optKey, "web_search": "true"}, config.ModelPin{})
+			cfg.AIEndpoints[1].BaseURL, cfg.AIEndpoints[1].APIKey = srv.URL+"/v1", tc.key
+			p, err := FromConfig(cfg, RunOptions{})
+			require.NoError(t, err)
+			_, err = p.Generate(context.Background(), worm())
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, f.auth[0])
+			body := f.body(0)
+			assert.NotContains(t, body, "apiKey", "the key is never forwarded")
+			assert.NotContains(t, body, "web_search", "the lexicon's own switch is never forwarded")
+			assert.Contains(t, body, "web_search_options")
+		}
 	})
 	t.Run("pin is recorded", func(t *testing.T) {
 		p, err := FromConfig(lexiconCfg(nil, config.ModelPin{ExpectedModel: "x-2026", Revision: "r1"}), RunOptions{})

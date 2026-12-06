@@ -2,7 +2,7 @@ package db
 
 // Postgres proofs for book_lexicons (booklexicons.go; CONTRACT §2.21,
 // migration 24): the insert registers the lexicon recipe, the current read
-// returns the newest row by book_dir and by asin, the table is append-only,
+// returns the newest row by book_dir (never by asin), the table is append-only,
 // its CHECKs bound the terms and the drop counts, and the widened step and
 // pipeline_events stage CHECKs admit 'lexicon'.
 // Skipped unless EARMARK_TEST_DATABASE_URL is set.
@@ -47,7 +47,7 @@ func TestIntegrationBookLexicons(t *testing.T) {
 		}
 	}
 
-	if _, err := d.CurrentBookLexicon(ctx, "/b/Worm", ""); !errors.Is(err, ErrBookLexiconNotFound) {
+	if _, err := d.CurrentBookLexicon(ctx, "/b/Worm"); !errors.Is(err, ErrBookLexiconNotFound) {
 		t.Fatalf("empty table: %v, want ErrBookLexiconNotFound", err)
 	}
 
@@ -72,23 +72,21 @@ func TestIntegrationBookLexicons(t *testing.T) {
 		t.Errorf("ids %d then %d, recipes %s / %s", first.ID, second.ID, first.RecipeID, second.RecipeID)
 	}
 
-	for _, by := range [][2]string{{"/b/Worm", ""}, {"", "B1"}} {
-		cur, err := d.CurrentBookLexicon(ctx, by[0], by[1])
-		if err != nil {
-			t.Fatal(err)
-		}
-		if cur.ID != second.ID || cur.TermCount != 2 || !cur.WebSearch || cur.ModelResolved != "" ||
-			cur.PromptVersion != "lexicon@v1" || cur.RecipeID != second.RecipeID || cur.CreatedBy != "api" || cur.ASIN != "B1" ||
-			cur.DroppedTerms != 3 || cur.DroppedVariants != 4 {
-			t.Errorf("current by %v = %+v", by, cur)
-		}
-		var got []map[string]any
-		if err := json.Unmarshal(cur.Terms, &got); err != nil || len(got) != 2 || got[0]["term"] != "Demonland" {
-			t.Errorf("terms %s (%v)", cur.Terms, err)
-		}
+	cur, err := d.CurrentBookLexicon(ctx, "/b/Worm")
+	if err != nil {
+		t.Fatal(err)
 	}
-	if _, err := d.CurrentBookLexicon(ctx, "/b/Worm", "B1"); err == nil {
-		t.Error("both keys must be refused")
+	if cur.ID != second.ID || cur.TermCount != 2 || !cur.WebSearch || cur.ModelResolved != "" ||
+		cur.PromptVersion != "lexicon@v1" || cur.RecipeID != second.RecipeID || cur.CreatedBy != "api" || cur.ASIN != "B1" ||
+		cur.DroppedTerms != 3 || cur.DroppedVariants != 4 {
+		t.Errorf("current = %+v", cur)
+	}
+	var got []map[string]any
+	if err := json.Unmarshal(cur.Terms, &got); err != nil || len(got) != 2 || got[0]["term"] != "Demonland" {
+		t.Errorf("terms %s (%v)", cur.Terms, err)
+	}
+	if _, err := d.CurrentBookLexicon(ctx, ""); err == nil {
+		t.Error("an empty book_dir must be refused")
 	}
 
 	// The recipe was registered with its step.

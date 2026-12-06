@@ -86,7 +86,7 @@ type chatParams struct {
 }
 
 // Option keys with dedicated handling. optionAPIKey is the deprecated
-// back-compat bearer token: consumed by ResolveChatClient, never forwarded.
+// back-compat bearer token: consumed by EndpointAPIKey, never forwarded.
 const (
 	optionTemperature = "temperature"
 	optionMaxTokens   = "max_tokens"
@@ -121,9 +121,6 @@ func parseChatOptions(opts map[string]string) (chatParams, error) {
 	var p chatParams
 	for k, raw := range opts {
 		v := strings.TrimSpace(raw)
-		if StepOwnedOptions[k] {
-			continue // read by the step that owns it, never forwarded
-		}
 		switch k {
 		case optionAPIKey:
 			continue
@@ -154,16 +151,6 @@ func parseChatOptions(opts map[string]string) (chatParams, error) {
 		}
 	}
 	return p, nil
-}
-
-// StepOwnedOptions are chat-endpoint option keys a step reads itself rather
-// than forwarding into the request body: the lexicon step's web-search switch
-// (CONTRACT §2.21). Skipped by every chat client built here — the judge's
-// included, so a chat endpoint shared by the eval and lexicon roles never sends
-// "web_search": true to the judge's provider.
-var StepOwnedOptions = map[string]bool{
-	"web_search":              true,
-	"web_search_context_size": true,
 }
 
 // optionValue decodes an unknown option's string as a JSON number, boolean,
@@ -257,10 +244,7 @@ type EvalEndpoint struct {
 func ResolveChatClient(src EvalEndpointSource) (ChatClient, error) {
 	if src != nil {
 		if ep, ok := src.EvalEndpoint(); ok {
-			apiKey := strings.TrimSpace(ep.APIKey)
-			if apiKey == "" {
-				apiKey = strings.TrimSpace(ep.Options[optionAPIKey])
-			}
+			apiKey := EndpointAPIKey(ep.APIKey, ep.Options)
 			// Sampling / budget options (CONTRACT §2.14): a malformed value is
 			// a configuration error, surfaced at startup like a bad baseURL.
 			params, err := parseChatOptions(ep.Options)
@@ -297,6 +281,13 @@ func ResolveChatClient(src EvalEndpointSource) (ChatClient, error) {
 	return withThinkingControls(cfg, src)
 }
 
+// EndpointAPIKey is a chat endpoint's bearer token: the key resolved from its
+// apiKeyEnv, else its options["apiKey"] (the deprecated back-compat key), both
+// trimmed. The judge and the lexicon step resolve it the same way.
+func EndpointAPIKey(apiKey string, options map[string]string) string {
+	return cmp.Or(strings.TrimSpace(apiKey), strings.TrimSpace(options[optionAPIKey]))
+}
+
 // withThinkingControls applies src's propose model setting (when it has a
 // setting layer) to cfg and builds the client: the thinking knobs resolve
 // setting > env vars > route default (ResolveThinking), and a setting
@@ -331,8 +322,11 @@ type StructuredChatConfig struct {
 	APIKey  string
 	// Options are the endpoint's AI_ENDPOINTS options, parsed exactly as the
 	// judge parses them (parseChatOptions): temperature / top_p / max_tokens,
-	// reserved keys refused, StepOwnedOptions skipped, the rest forwarded.
+	// reserved keys refused, the rest forwarded — except OwnedOptions.
 	Options map[string]string
+	// OwnedOptions are option keys the step reads itself (the lexicon's
+	// web_search switch, CONTRACT §2.21): never forwarded into the request.
+	OwnedOptions []string
 	// Setting is the step's model-setting layer (reasoning_effort,
 	// chat_template_kwargs, temperature). The judge's EVAL_* env vars are NOT
 	// read: they are the judge's deployment-wide defaults, not this step's.
@@ -376,7 +370,11 @@ func NewStructuredChatClient(cfg StructuredChatConfig) (StructuredChatClient, er
 	if cfg.Schema == nil || strings.TrimSpace(cfg.SchemaName) == "" {
 		return nil, errors.New("a structured chat client needs a reply schema and its name")
 	}
-	params, err := parseChatOptions(cfg.Options)
+	opts := maps.Clone(cfg.Options)
+	for _, k := range cfg.OwnedOptions {
+		delete(opts, k)
+	}
+	params, err := parseChatOptions(opts)
 	if err != nil {
 		return nil, err
 	}
@@ -694,6 +692,15 @@ func (e *BodyReadError) Unwrap() error { return e.Err }
 // why this call was not retried.
 func (e *BodyReadError) ErrorClass() string { return "body_read" }
 
+// MalformedResponseError is a 200 whose body is not a chat completion (not
+// JSON, or no choices): the endpoint answered with something garbled. Its
+// message is the wrapped error's; it carries no error class of its own, so
+// the judge's telemetry and retries are what they were before it existed.
+type MalformedResponseError struct{ Err error }
+
+func (e *MalformedResponseError) Error() string { return e.Err.Error() }
+func (e *MalformedResponseError) Unwrap() error { return e.Err }
+
 // ErrChatNotConfigured: no eval chat endpoint is configured at all (as opposed
 // to one that is configured but invalid).
 var ErrChatNotConfigured = errors.New("eval chat endpoint not configured")
@@ -784,10 +791,10 @@ func (c *openAIChatClient) CompleteWithModel(ctx context.Context, system, user s
 
 	var parsed chatResponse
 	if err := json.Unmarshal(respBody, &parsed); err != nil {
-		return Completion{}, fmt.Errorf("unmarshal chat response: %w", err)
+		return Completion{}, &MalformedResponseError{Err: fmt.Errorf("unmarshal chat response: %w", err)}
 	}
 	if len(parsed.Choices) == 0 {
-		return Completion{}, fmt.Errorf("chat endpoint returned no choices")
+		return Completion{}, &MalformedResponseError{Err: errors.New("chat endpoint returned no choices")}
 	}
 
 	choice := parsed.Choices[0]
