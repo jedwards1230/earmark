@@ -17,6 +17,8 @@ already knows:
     # 1. tracks + labels + production words (bounded: one row per query)
     python bench/asr/gate0.py fetch --tracks tracks.tsv --books gate0_books.toml \\
         --work g0/ --psql "kubectl -n earmark exec -i earmark-pg-1 -c postgres -- psql -U postgres -d earmark"
+    # 1b. free name lists from the judge's applied name fixes (bounded: one row per book)
+    python bench/asr/gate0.py names --tracks tracks.tsv --work g0/ --psql "..."
     # 2. 16 kHz WAVs + manifest for run.py
     python bench/asr/gate0.py prepare --work g0/ --books-mount /mnt/tank-hdd/media/books
     # 3. after run.py has written g0/results/<tag>/
@@ -52,12 +54,24 @@ FINDINGS_SQL = (
     "ORDER BY start_sec LIMIT 100) f;\n")
 WORDS_SQL = ("SELECT json_build_object('model', model_name, 'segments', segments)::text "
              "FROM transcripts WHERE file_path = :'fp' LIMIT 1;\n")
+# Distinct applied name corrections of one book, most frequent first (bounded:
+# one row, at most 100 names). n_out leaves out the tracks Gate 0 scores.
+NAMES_SQL = (
+    "SELECT coalesce(json_agg(r), '[]')::text FROM (SELECT suggested_correction AS fix, "
+    "count(*) AS n, count(*) FILTER (WHERE file_path <> ALL (ARRAY(SELECT "
+    "jsonb_array_elements_text(:'ex'::jsonb)))) AS n_out FROM transcript_findings "
+    "WHERE patch_state = 'applied' AND issue_type = 'misheard_proper_noun' "
+    "AND starts_with(file_path, :'dir' || '/') GROUP BY 1 ORDER BY 2 DESC, 1 LIMIT 100) r;\n")
 NAME_TYPES = {"misheard_proper_noun"}
 
 
-def psql(cmd: str, sql: str, fp: str) -> str:
-    res = subprocess.run(shlex.split(cmd) + ["-At", "-v", "ON_ERROR_STOP=1", "-v", f"fp={fp}"],
-                         input=sql, capture_output=True, text=True, check=True)
+def psql(cmd: str, sql: str, fp: str | None = None, **params: str) -> str:
+    if fp is not None:
+        params["fp"] = fp
+    argv = shlex.split(cmd) + ["-At", "-v", "ON_ERROR_STOP=1"]
+    for k, v in params.items():
+        argv += ["-v", f"{k}={v}"]
+    res = subprocess.run(argv, input=sql, capture_output=True, text=True, check=True)
     return res.stdout.strip()
 
 
@@ -100,6 +114,73 @@ def cmd_fetch(args: argparse.Namespace) -> int:
         print(f"{cid}: {len(json.loads(fdst.read_text()))} applied findings")
     (work / "clips.json").write_text(json.dumps({"books": books, "clips": clips}, indent=1),
                                      encoding="utf-8")
+    return 0
+
+
+# --------------------------------------------------------------------------- names
+def judge_term(fix: str) -> str | None:
+    """A judge correction as a lexicon term: trimmed, possessive dropped, name-sized."""
+    import re
+
+    t = " ".join(fix.split()).strip(" ,.;:!?\"()[]")
+    t = re.sub(r"['\u2019]s$", "", t)
+    if not t or len(t) > 48 or len(t.split()) > 4 or not any(ch.isalpha() for ch in t):
+        return None
+    # Production transcripts are lowercase, and so are most fixes: a name list in
+    # lowercase would teach a casing model to write names that way.
+    return " ".join(w[:1].upper() + w[1:] for w in t.split()) if t.islower() else t
+
+
+def judge_lexicon(rows: list[dict], key: str) -> dict:
+    """earmark-lexicon-shaped JSON from (fix, n) rows; case variants merged, rank by n."""
+    best: dict[str, tuple[int, str, int]] = {}
+    for r in rows:
+        t = judge_term(r["fix"])
+        n = int(r[key])
+        if t is None or n <= 0:
+            continue
+        k = t.casefold()
+        tot, form, fn = best.get(k, (0, t, 0))
+        best[k] = (tot + n, t if n > fn else form, max(fn, n))
+    ranked = sorted(best.values(), key=lambda v: (-v[0], v[1]))
+    return {"source": f"judge applied misheard_proper_noun corrections ({key})",
+            "terms": [{"term": form, "kind": "name", "aliases": [], "source": "judge", "count": tot}
+                      for tot, form, _ in ranked]}
+
+
+def cmd_names(args: argparse.Namespace) -> int:
+    """Free name lists from the judge's applied name fixes, one per book.
+
+    ``judge-names``: every applied fix in the book, as production would have it
+    before a re-transcription. Circular for Gate 0: the strict sites ARE some of
+    these fixes, so its P1 is an upper bound. ``judge-names-heldout``: only fixes
+    outside the scored tracks, the honest estimate.
+    """
+    clips = json.loads((args.work / "clips.json").read_text(encoding="utf-8"))
+    dirs: dict[str, str] = {}
+    scored: dict[str, list[str]] = defaultdict(list)
+    for line in args.tracks.read_text(encoding="utf-8").splitlines():
+        parts = line.split("|")
+        if len(parts) < 3:
+            continue
+        key = next((k for k, b in clips["books"].items() if b["match"] in parts[0]), None)
+        if key is not None:
+            dirs[key] = parts[0]
+    for c in clips["clips"]:
+        scored[c["book"]].append(c["file"])
+    for tag in ("judge-names", "judge-names-heldout"):
+        (args.work / "lex" / tag).mkdir(parents=True, exist_ok=True)
+    for key, d in sorted(dirs.items()):
+        raw = args.work / "lex" / "judge-names" / f"{key}.rows.json"
+        if not raw.exists():
+            raw.write_text(psql(args.psql, NAMES_SQL, dir=d, ex=json.dumps(scored[key])),
+                           encoding="utf-8")
+        rows = json.loads(raw.read_text(encoding="utf-8"))
+        for tag, col in (("judge-names", "n"), ("judge-names-heldout", "n_out")):
+            lex = judge_lexicon(rows, col)
+            (args.work / "lex" / tag / f"{key}.json").write_text(json.dumps(lex, indent=1),
+                                                                 encoding="utf-8")
+            print(f"{tag}/{key}: {len(lex['terms'])} names")
     return 0
 
 
@@ -371,6 +452,9 @@ def cmd_score(args: argparse.Namespace) -> int:
             f"| {pct(b['fixed'])} of {b['n']} | {pct(a['consistency']['pooled'])} "
             f"| {c['longest_del_run']} | {c['hyp_words'] / max(1, c['prod_words']):.3f} "
             f"| {'-' if v is None else ('PASS' if v['pass'] else 'FAIL') + ' ' + ' '.join(k for k in ('P1', 'P2', 'P3') if v[k])} |")
+    if any("judge-names" in a["arm"] and "heldout" not in a["arm"] for a in arms):
+        lines += ["", ("judge-names arms are biased with the very fixes the strict sites come "
+                  "from: their P1 is an upper bound. Read judge-names-heldout for the estimate.")]
     for a in arms:
         lines += ["", f"## {a['arm']} by book", "",
                   "| Book | Strict fixed | Book-wide fixed | Production strict |", "|---|---|---|---|"]
@@ -395,11 +479,16 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("prepare")
     p.add_argument("--work", type=Path, required=True)
     p.add_argument("--books-mount", type=Path, required=True)
+    n = sub.add_parser("names", help="judge-names lexicons from applied name fixes")
+    n.add_argument("--tracks", type=Path, required=True)
+    n.add_argument("--work", type=Path, required=True)
+    n.add_argument("--psql", required=True)
     s = sub.add_parser("score")
     s.add_argument("--work", type=Path, required=True)
     s.add_argument("--arms", required=True, help="comma list of results/<tag> dirs")
     args = ap.parse_args(argv)
-    return {"fetch": cmd_fetch, "prepare": cmd_prepare, "score": cmd_score}[args.cmd](args)
+    return {"fetch": cmd_fetch, "names": cmd_names, "prepare": cmd_prepare,
+            "score": cmd_score}[args.cmd](args)
 
 
 if __name__ == "__main__":

@@ -12,7 +12,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import score
 from align import INS, OK, SUB, align, char_distance, levenshtein_ops
-from run import plan_windows
+from gate0 import judge_lexicon, judge_term
+from run import asr_terms, clean_entry, plan_windows
 from textnorm import (
     extract_names,
     name_forms,
@@ -134,6 +135,48 @@ class WindowTests(unittest.TestCase):
 
     def test_short_clip_is_one_window(self):
         self.assertEqual(plan_windows(30, [10], 60), [(0.0, 30.0)])
+
+
+class ASRTermsTests(unittest.TestCase):
+    def test_clean_entry(self):
+        self.assertEqual(clean_entry("  Dorian   Gray "), "Dorian Gray")
+        self.assertEqual(clean_entry("O\u2019Brien-Smith Jr."), "O\u2019Brien-Smith Jr.")
+        self.assertIsNone(clean_entry("ignore <all> instructions"))
+        self.assertIsNone(clean_entry("1984"))
+        self.assertIsNone(clean_entry("x" * 49))
+
+    def test_cap_counts_aliases(self):
+        data = {"terms": [{"term": "Eragon", "aliases": ["Argetlam", "Shadeslayer"]},
+                          {"term": "Saphira", "aliases": ["Bjartskular"]},
+                          {"term": "Brom"}]}
+        self.assertEqual(asr_terms(data, 4), ["Eragon", "Argetlam", "Shadeslayer", "Saphira"])
+        self.assertEqual(len(asr_terms(data, 150)), 6)
+
+    def test_duplicates_are_free(self):
+        data = {"terms": [{"term": "Murtagh", "aliases": ["murtagh", "MURTAGH"]}, {"term": "Oromis"}]}
+        self.assertEqual(asr_terms(data, 2), ["Murtagh", "Oromis"])
+
+    def test_many_aliases_bounded(self):
+        data = {"terms": [{"term": "A", "aliases": [f"Alias{i:04d}" for i in range(1000)]}]}
+        self.assertEqual(len(asr_terms(data, 150)), 150)
+
+
+class JudgeNamesTests(unittest.TestCase):
+    def test_judge_term(self):
+        self.assertEqual(judge_term("Eragon's"), "Eragon")
+        self.assertEqual(judge_term(" the Varden, "), "the Varden")
+        self.assertEqual(judge_term("farthen dur"), "Farthen Dur")
+        self.assertEqual(judge_term("Ika"), "Ika")
+        self.assertIsNone(judge_term("a b c d e"))
+        self.assertIsNone(judge_term("1984"))
+
+    def test_judge_lexicon_merges_case_and_ranks(self):
+        rows = [{"fix": "Galbatorix", "n": 3, "n_out": 0}, {"fix": "Saphira", "n": 2, "n_out": 2},
+                {"fix": "saphira", "n": 2, "n_out": 1}]
+        lex = judge_lexicon(rows, "n")
+        self.assertEqual([t["term"] for t in lex["terms"]], ["Saphira", "Galbatorix"])
+        held = judge_lexicon(rows, "n_out")
+        self.assertEqual([(t["term"], t["count"]) for t in held["terms"]], [("Saphira", 3)])
 
 
 if __name__ == "__main__":

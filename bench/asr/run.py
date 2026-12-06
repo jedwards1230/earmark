@@ -26,7 +26,8 @@ Backends (one per runtime; each needs only its own stack in the venv):
            (NeMo-Speech.cpp, NVFP4 GGUF). --bias names adds "Context terms: ...".
 
 --bias lexicon reads a per-book list (earmark's `lexicon draft` JSON) from --lexicon-dir:
-the realistic arm. --bias names uses the reference's own proper nouns (the manifest's top
+the realistic arm (add --lexicon-aliases to send exactly what production sends: terms
+and aliases, cleaned, with --bias-top counting every string). --bias names uses the reference's own proper nouns (the manifest's top
 --bias-top names per book). That is an ORACLE: it measures the most a good
 per-book name list could buy, not what earmark's metadata-derived bias_terms
 (author/narrator/title tokens) give today.
@@ -103,16 +104,65 @@ _NOT_NAME_WORDS = {
 }
 
 
-def lexicon_terms(path: Path, top: int, words: bool = False) -> list[str]:
+MAX_ENTRY_RUNES = 48  # earmark internal/lexicon MaxEntryRunes
+
+
+def clean_entry(s: str) -> str | None:
+    """Mirror of earmark's lexicon.CleanEntry: name-like characters only.
+
+    Letters, marks, digits, spaces and ' \u2019 - . ; at least one letter; at most
+    MAX_ENTRY_RUNES runes after collapsing whitespace. Anything else is dropped.
+    """
+    import unicodedata
+
+    s = " ".join(s.split())
+    if not s or len(s) > MAX_ENTRY_RUNES:
+        return None
+    for ch in s:
+        cat = unicodedata.category(ch)
+        if not (cat[0] in "LMN" or ch in " '\u2019-."):
+            return None
+    return s if any(unicodedata.category(ch)[0] == "L" for ch in s) else None
+
+
+def asr_terms(data: dict, cap: int) -> list[str]:
+    """Mirror of earmark's lexicon.ASRTerms: what production sends to ASR.
+
+    Terms in rank order, each followed by its aliases; cleaned; deduplicated
+    case-insensitively (a duplicate is skipped, not counted); EVERY emitted string
+    counts toward ``cap`` and nothing is emitted past it, so a term can go out
+    with only some of its aliases.
+    """
+    out: list[str] = []
+    seen: set[str] = set()
+    for t in data.get("terms", []):
+        if not isinstance(t, dict):
+            t = {"term": str(t)}
+        for raw in [t.get("term") or "", *(t.get("aliases") or [])]:
+            s = clean_entry(str(raw))
+            if s is None or s.casefold() in seen:
+                continue
+            if len(out) >= cap:
+                return out
+            seen.add(s.casefold())
+            out.append(s)
+    return out
+
+
+def lexicon_terms(path: Path, top: int, words: bool = False, aliases: bool = False) -> list[str]:
     """Canonical terms of an earmark lexicon (most important first), deduplicated.
 
     With ``words``, multi-word terms are split into their capitalised words and
     generic ones (titles, "Castle", "Gazette", ...) are dropped: single-word
-    names, the shape of the oracle list that did not hurt WER.
+    names, the shape of the oracle list that did not hurt WER. With ``aliases``,
+    the list is exactly what production sends (``asr_terms``, cap ``top``
+    counting aliases too).
     """
     import re
 
     data = json.loads(path.read_text(encoding="utf-8"))
+    if aliases:
+        return asr_terms(data, top)
     seen: list[str] = []
     for t in data.get("terms", []):
         term = (t.get("term") if isinstance(t, dict) else str(t)).strip()
@@ -439,6 +489,8 @@ def main(argv: list[str] | None = None) -> int:
                     help="names = oracle list from the reference; lexicon = --lexicon-dir/<book>.json")
     ap.add_argument("--lexicon-words", action="store_true",
                     help="split lexicon terms into single capitalised name words (drops generic words)")
+    ap.add_argument("--lexicon-aliases", action="store_true",
+                    help="send what production sends: terms + aliases, cleaned, --bias-top counting every string")
     ap.add_argument("--lexicon-dir", type=Path,
                     help="dir of <book>.json lexicons (earmark `lexicon draft` output: {terms:[{term,...}]})")
     ap.add_argument("--bias-top", type=int, default=60)
@@ -478,7 +530,7 @@ def main(argv: list[str] | None = None) -> int:
             terms = names[: args.bias_top]
         elif args.bias == "lexicon":
             terms = lexicon_terms(args.lexicon_dir / f"{clip['book']}.json", args.bias_top,
-                                  words=args.lexicon_words)
+                                  words=args.lexicon_words, aliases=args.lexicon_aliases)
         else:
             terms = []
         backend.sync()
@@ -506,6 +558,7 @@ def main(argv: list[str] | None = None) -> int:
                    "bias_top": args.bias_top if args.bias != "none" else None,
                    "lexicon_dir": str(args.lexicon_dir) if args.bias == "lexicon" else None,
                    "lexicon_words": args.lexicon_words if args.bias == "lexicon" else None,
+                   "lexicon_aliases": args.lexicon_aliases if args.bias == "lexicon" else None,
                    "bias_alpha": args.bias_alpha if args.backend == "nemo" and args.bias != "none" else None},
         "load_sec": round(load_sec, 1), **backend.device_info(),
         "python": sys.version.split()[0], "os": platform.platform(),

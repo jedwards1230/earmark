@@ -31,6 +31,59 @@ neither.
 The `core` set (2 whole chapters per book, 4.8 h) gives the same overall numbers
 (3.2% WER, 62% names), so it is the default.
 
+## Results with real name lists (core set, 2026-12-01)
+
+The oracle rows (`--bias names`) live in jedwards1230/earmark#240's description. These
+rows use **generated** lists instead: `earmark lexicon draft` (jedwards1230/earmark#247,
+prompt `lexicon@v1`, `anthropic/claude-haiku-5-5` with web search, about $0.02 a book),
+one list per book, kept in [`lexicons/haiku-web/`](lexicons/haiku-web/). They predate
+the sanitiser and `--lexicon-aliases`: `run.py` sent the canonical terms only, top 60.
+
+```bash
+python bench/asr/run.py --manifest core/manifest.json --out core/results \
+    --tag nemotron-3.5-transcribe+lex-haiku-web --backend nemotron --model <NVFP4.gguf> \
+    --bias lexicon --lexicon-dir bench/asr/lexicons/haiku-web --batch 4
+python bench/asr/score.py --work core/      # writes core/report/report.md
+```
+
+Run on desktop-2 (8 core clips, 4.8 h) and scored on 2026-12-01; this table is
+`report.md` from that run:
+
+| model | WER | CER | names | casing F1 | sentence-end F1 | comma F1 | RTFx | peak VRAM |
+|---|---|---|---|---|---|---|---|---|
+| nemotron-3.5-transcribe + lex-haiku-web | **2.1%** | 0.7% | **88.3%** | 88.2% | 74.8% | 56.1% | 208.7 | 31.4 GB (whole card) |
+| parakeet-tdt-0.6b-v2 | 3.0% | 1.0% | 65.4% | 88.4% | 86.4% | 78.6% | 482.2 | 17.4 GB |
+| parakeet-tdt-0.6b-v2 + lexw-haiku-web (`--lexicon-words`) | 3.2% | 1.6% | 84.7% | 92.1% | 88.1% | 79.9% | 272.2 | 14.2 GB |
+| production transcripts (stored) | 3.2% | 1.0% | 62.0% | 0 | 0 | 0 | — | — |
+| parakeet-tdt-0.6b-v2 + lex-haiku-web | 5.8% | 3.7% | 77.3% | 91.3% | 86.2% | 77.9% | 271.3 | 14.2 GB |
+
+Names are over the 1,169 reference proper-noun occurrences. Per book, WER / names:
+
+| model | Frankenstein | Dracula | Dorian Gray | Worm Ouroboros |
+|---|---|---|---|---|
+| nemotron + lex-haiku-web | 0.9% / 90.0% | 1.5% / 98.3% | 1.7% / 98.0% | 3.2% / 81.0% |
+| production | 1.5% / 90.0% | 1.8% / 90.2% | 2.3% / 96.0% | 5.5% / 36.5% |
+
+Most of the name gain is The Worm Ouroboros. Parakeet's boosting tree needs single
+name words (`--lexicon-words`); whole terms with titles and places raise its WER. The
+lists are not deterministic: a second draw for the in-copyright Gate 0 books gave Harry
+Potter 122 terms where the first gave 1.
+
+## Gate 0: in-copyright books (`gate0.py`)
+
+No reference text exists, so `gate0.py` scores against what earmark already knows: the
+judge's applied corrections. Pass criteria and commands are in its docstring. Its name
+lists:
+
+- `lex/haiku-web*`: `earmark lexicon draft` output, sent with `--lexicon-aliases` so
+  `run.py` sends exactly what production would. That means terms and aliases, cleaned,
+  with `--bias-top` counting every string.
+- `lex/judge-names`: free, from `gate0.py names`. These are the book's applied
+  `misheard_proper_noun` fixes. Its P1 is an upper bound, because the strict sites are
+  those same fixes.
+- `lex/judge-names-heldout`: the same lists without the scored tracks. This is the
+  honest estimate.
+
 ## Workflow
 
 ```bash
