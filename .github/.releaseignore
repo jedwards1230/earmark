@@ -25,6 +25,9 @@ AGENTS.md
 /docs/*.md
 /docs/design/
 
+# ASR model bench (bench/asr): a dev tool, never deployed
+/bench/
+
 # Tests
 *_test.go
 /runner/test_*.py
