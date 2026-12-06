@@ -1,18 +1,17 @@
 #!/usr/bin/env python3
 """
-Unit tests for the asr-runner claim gate (runner_control: paused + run_limit).
+Unit tests for the asr-runner (runner.py).
 
-Focused on the trickiest logic — the bounded-run decrement-on-claim — without a
-real database or the heavy ML deps. psycopg2 is stubbed in sys.modules and the
-module's claim SQL is exercised against a fake cursor, so this runs anywhere:
+No GPU stack, no database and no earmark server: the control-plane calls run
+against _FakeAPI, a real HTTP server on 127.0.0.1 that answers the
+/api/v1/asr/* routes from canned replies, so this runs anywhere:
 
-    python3 roles/asr-runner/files/test_runner.py
+    python -m pytest runner/test_runner.py
 """
 
 from __future__ import annotations
 
 import http.server
-import importlib.machinery
 import importlib.util
 import json
 import os
@@ -28,20 +27,11 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, ClassVar
 from unittest import mock
 
-# ── Stub heavy/optional imports so runner.py imports with no DB or drivers ──────
-os.environ.setdefault("DATABASE_URL", "postgres://test@localhost/test")
-# The module under test is imported in direct-Postgres mode; the HTTP API tests
-# hand runner functions an _ApiConn explicitly. A developer shell that exports
-# the API pair must not flip (or, with one of them, break) the import.
+# runner.py imports without its transport env (resegment.py relies on that);
+# tests that need a handle build an _ApiConn against _FakeAPI. A developer
+# shell that exports the pair (or only one of them) must not change the import.
 os.environ.pop("EARMARK_API_URL", None)
 os.environ.pop("EARMARK_RUNNER_TOKEN", None)
-for name in ("psycopg2", "psycopg2.extras"):
-    if name not in sys.modules:
-        mod = types.ModuleType(name)
-        if name == "psycopg2":
-            mod.extras = types.ModuleType("psycopg2.extras")  # type: ignore[attr-defined]
-            mod.extensions = types.ModuleType("psycopg2.extensions")  # type: ignore[attr-defined]
-        sys.modules[name] = mod
 
 _RUNNER_PATH = Path(__file__).with_name("runner.py")
 _spec = importlib.util.spec_from_file_location("asr_runner_under_test", _RUNNER_PATH)
@@ -50,165 +40,83 @@ runner = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(runner)
 
 
-# ── Fake DB plumbing ───────────────────────────────────────────────────────────
-class FakeCursor:
-    def __init__(self, conn: "FakeConn") -> None:
-        self.conn = conn
+# ── In-process control-plane stub ──────────────────────────────────────────────
+class StubConn:
+    """An in-process stand-in for runner._ApiConn (no sockets): request()
+    answers from `routes` — (method, path under /api/v1/asr) → (status, doc),
+    an exception to raise, or a callable(body) returning either — and records
+    every call. An unrouted call raises a transient _ApiError (like a 404).
+    The HTTP behaviour itself is covered against _FakeAPI further down."""
 
-    def __enter__(self) -> "FakeCursor":
-        return self
+    def __init__(
+        self,
+        routes: dict[tuple[str, str], Any] | None = None,
+        control: dict[str, Any] | None = None,
+        identity: str = "runner-under-test",
+    ) -> None:
+        self.routes: dict[tuple[str, str], Any] = dict(routes or {})
+        if control is not None:
+            self.routes[("GET", "/control")] = (200, control)
+        self.identity = identity
+        self.base_url = "https://earmark.test"
+        self.claim_bias_terms: dict[str, Any] = {}
+        self.calls: list[tuple[str, str, Any]] = []
 
-    def __exit__(self, *exc: object) -> None:
-        return None
+    def request(
+        self,
+        method: str,
+        path: str,
+        body: Any = None,
+        *,
+        timeout: float = 0.0,
+        allow: tuple[int, ...] = (),
+    ) -> tuple[int, Any]:
+        self.calls.append((method, path, body))
+        reply = self.routes.get((method, path))
+        if reply is None:
+            raise runner._ApiError(f"{method} {path}: HTTP 404", 404, True)
+        if callable(reply) and not isinstance(reply, BaseException):
+            reply = reply(body)
+        if isinstance(reply, BaseException):
+            raise reply
+        return reply
 
-    def execute(self, sql: str, params: object = None) -> None:
-        self.conn.executed.append((sql, params))
-        self.conn.last_sql = sql
-
-    def fetchone(self) -> object:
-        # Route the result by which statement just ran.
-        if "FROM runner_control" in self.conn.last_sql:
-            return self.conn.control_row
-        if "UPDATE transcription_jobs" in self.conn.last_sql:
-            return self.conn.job_row
-        return None
-
-
-class FakeConn:
-    def __init__(self, control_row: object, job_row: object) -> None:
-        self.control_row = control_row
-        self.job_row = job_row
-        self.executed: list[tuple[str, object]] = []
-        self.last_sql = ""
-        self.commits = 0
-        self.rollbacks = 0
-
-    def cursor(self) -> FakeCursor:
-        return FakeCursor(self)
-
-    def commit(self) -> None:
-        self.commits += 1
-
-    def rollback(self) -> None:
-        self.rollbacks += 1
-
-    # Helpers for assertions.
-    def claim_ran(self) -> bool:
-        return any("UPDATE transcription_jobs" in s for s, _ in self.executed)
-
-    def decrement_ran(self) -> bool:
-        return any("run_limit = run_limit - 1" in s for s, _ in self.executed)
+    def bodies(self, method: str, path: str) -> list[Any]:
+        """The bodies sent to one route, in order."""
+        return [b for m, p, b in self.calls if (m, p) == (method, path)]
 
 
 class RunnerHeartbeatTests(unittest.TestCase):
-    """_runner_heartbeat stamps runner_control every cycle, best-effort."""
+    """_runner_heartbeat posts liveness + version every cycle, best-effort."""
 
-    def test_updates_heartbeat_and_version_and_commits(self) -> None:
-        conn = FakeConn(control_row=None, job_row=None)
-        runner._runner_heartbeat(conn)
-        # The combined UPDATE stamps both liveness and the running version.
-        self.assertTrue(
-            any(
-                "UPDATE runner_control" in s
-                and "runner_heartbeat_at" in s
-                and "runner_version" in s
-                for s, _ in conn.executed
-            )
-        )
-        self.assertEqual(conn.commits, 1)
-        self.assertEqual(conn.rollbacks, 0)
+    def test_posts_the_version(self) -> None:
+        conn = StubConn({("POST", "/heartbeat"): (204, None)})
+        with mock.patch.object(runner, "_self_report", return_value={}):
+            runner._runner_heartbeat(conn)
+        self.assertEqual(conn.bodies("POST", "/heartbeat"), [{"version": runner.RUNNER_VERSION}])
 
-    def test_falls_back_to_liveness_only_when_version_column_missing(self) -> None:
-        # First execute (combined, has runner_version) raises; the second
-        # (liveness-only) succeeds — so liveness still records.
-        class _VersionMissingCursor(FakeCursor):
-            def execute(self, sql: str, params: object = None) -> None:
-                if "runner_version" in sql:
-                    raise RuntimeError("column runner_version does not exist")
-                super().execute(sql, params)
-
-        class _Conn(FakeConn):
-            def cursor(self) -> FakeCursor:
-                return _VersionMissingCursor(self)
-
-        conn = _Conn(control_row=None, job_row=None)
-        runner._runner_heartbeat(conn)  # must not raise
-        self.assertEqual(conn.commits, 1)  # the liveness-only fallback committed
-        self.assertEqual(conn.rollbacks, 1)  # the combined attempt rolled back
-        self.assertTrue(
-            any(
-                "runner_heartbeat_at" in s and "runner_version" not in s
-                for s, _ in conn.executed
-            )
-        )
-
-    def test_swallows_errors_and_rolls_back(self) -> None:
-        class _BoomCursor(FakeCursor):
-            def execute(self, sql: str, params: object = None) -> None:
-                raise RuntimeError("runner_control is gone")
-
-        class _BoomConn(FakeConn):
-            def cursor(self) -> FakeCursor:
-                return _BoomCursor(self)
-
-        conn = _BoomConn(control_row=None, job_row=None)
-        runner._runner_heartbeat(conn)  # must not raise
-        self.assertEqual(conn.commits, 0)
-        self.assertEqual(conn.rollbacks, 2)  # combined + liveness-only both fail
+    def test_swallows_errors(self) -> None:
+        conn = StubConn({("POST", "/heartbeat"): runner._ApiError("boom", 503, True)})
+        with mock.patch.object(runner, "_self_report", return_value={}):
+            runner._runner_heartbeat(conn)  # must not raise
+        self.assertEqual(len(conn.calls), 1)
 
 
 # A self-contained candidate that PASSES `python <file> --self-check` without
-# importing psycopg2/nemo (so the swap's self-check works in CI).
+# importing nemo (so the swap's self-check works in CI).
 _GOOD_SOURCE = b"import sys\nif '--self-check' in sys.argv[1:]:\n    print('ok')\n    sys.exit(0)\n"
 # A syntactically broken candidate that FAILS --self-check (must NOT be swapped in).
 _BAD_SOURCE = b"def (:\n    pass\n"
 
 
-class _UpdCursor:
-    def __init__(self, conn: "_UpdConn") -> None:
-        self.conn = conn
-
-    def __enter__(self) -> "_UpdCursor":
-        return self
-
-    def __exit__(self, *exc: object) -> None:
-        return None
-
-    def execute(self, sql: str, params: object = None) -> None:
-        self.conn.executed.append((sql, params))
-        self.conn.last_sql = sql
-
-    def fetchone(self) -> object:
-        if "desired_runner_version" in self.conn.last_sql:
-            return self.conn.update_row
-        if "phase" in self.conn.last_sql:
-            return (self.conn.phase,)
-        return None
-
-
-class _UpdConn:
-    """Fake conn that answers the self-update SELECTs (desired/state, phase)."""
-
-    def __init__(self, update_row: object, phase: str = "idle") -> None:
-        self.update_row = update_row
-        self.phase = phase
-        self.executed: list[tuple[str, object]] = []
-        self.last_sql = ""
-        self.commits = 0
-        self.rollbacks = 0
-        self.closed = False
-
-    def cursor(self) -> _UpdCursor:
-        return _UpdCursor(self)
-
-    def commit(self) -> None:
-        self.commits += 1
-
-    def rollback(self) -> None:
-        self.rollbacks += 1
-
-    def close(self) -> None:
-        self.closed = True
+def _upd_conn(desired: object, state: object, phase: object = "idle",
+              source: object = None) -> StubConn:
+    """A StubConn whose GET /control carries a self-update request."""
+    return StubConn(
+        {("PUT", "/update-state"): (204, None)},
+        control={"desiredRunnerVersion": desired, "runnerUpdateState": state,
+                 "phase": phase, "desiredRunnerVersionSource": source},
+    )
 
 
 class _ReexecCalled(Exception):
@@ -216,7 +124,7 @@ class _ReexecCalled(Exception):
 
 
 class SelfUpdateTests(unittest.TestCase):
-    """Version reporting + DB-driven self-update gate, fetch/swap, rollback."""
+    """Version reporting + control-plane-driven self-update gate, fetch/swap, rollback."""
 
     def setUp(self) -> None:
         self._saved = {
@@ -341,18 +249,15 @@ class SelfUpdateTests(unittest.TestCase):
 
     # ── _maybe_self_update orchestration ─────────────────────────────────────
     def test_maybe_update_finalizes_success_when_already_desired(self) -> None:
-        conn = _UpdConn(update_row=(runner.RUNNER_VERSION, "updating"))
+        conn = _upd_conn(runner.RUNNER_VERSION, "updating")
         self.assertFalse(runner._maybe_self_update(conn))
-        self.assertTrue(
-            any("runner_update_state" in s and p and p[0] == "success"
-                for s, p in conn.executed)
-        )
+        self.assertEqual([b["state"] for b in conn.bodies("PUT", "/update-state")], ["success"])
 
     def test_maybe_update_noop_when_disabled(self) -> None:
         runner.RUNNER_SELF_UPDATE_ENABLED = False
-        conn = _UpdConn(update_row=("v9.9.9", "requested"))
+        conn = _upd_conn("v9.9.9", "requested")
         self.assertFalse(runner._maybe_self_update(conn))
-        self.assertEqual(conn.executed, [])
+        self.assertEqual(conn.calls, [])
 
     def test_maybe_update_triggers_and_reexecs(self) -> None:
         runner.RUNNER_VERSION = "v1.0.0"
@@ -363,44 +268,11 @@ class SelfUpdateTests(unittest.TestCase):
             raise _ReexecCalled()
 
         runner._reexec = _boom
-        conn = _UpdConn(update_row=("v2.0.0", "requested"), phase="idle")
+        conn = _upd_conn("v2.0.0", "requested", phase="idle")
         with self.assertRaises(_ReexecCalled):
             runner._maybe_self_update(conn)
         self.assertEqual(calls, ["v2.0.0"])
-        self.assertTrue(
-            any("runner_update_state" in s and p and p[0] == "updating"
-                for s, p in conn.executed)
-        )
-
-    def test_read_update_source_db_mode(self) -> None:
-        class _SrcCursor(_UpdCursor):
-            def fetchone(self) -> object:
-                return self.conn.update_row
-
-        class _SrcConn(_UpdConn):
-            def cursor(self) -> _UpdCursor:
-                return _SrcCursor(self)
-
-        for row, want in ((("follow",), "follow"), (("operator",), "operator"),
-                          ((None,), None), (None, None), (("bogus",), None),
-                          ({"desired_runner_version_source": "follow"}, "follow")):
-            with self.subTest(row=row):
-                conn = _SrcConn(update_row=row)
-                self.assertEqual(runner._read_update_source(conn), want)
-                self.assertIn("desired_runner_version_source", conn.executed[0][0])
-
-        # A schema predating 00021: the read fails, is rolled back, and is None.
-        class _BoomCursor(_UpdCursor):
-            def execute(self, sql: str, params: object = None) -> None:
-                raise RuntimeError('column "desired_runner_version_source" does not exist')
-
-        class _BoomConn(_UpdConn):
-            def cursor(self) -> _UpdCursor:
-                return _BoomCursor(self)
-
-        conn = _BoomConn(update_row=None)
-        self.assertIsNone(runner._read_update_source(conn))
-        self.assertEqual(conn.rollbacks, 1)
+        self.assertEqual([b["state"] for b in conn.bodies("PUT", "/update-state")], ["updating"])
 
     def test_maybe_update_logs_the_source(self) -> None:
         runner.RUNNER_VERSION = "v1.0.0"
@@ -410,9 +282,8 @@ class SelfUpdateTests(unittest.TestCase):
             raise _ReexecCalled()
 
         runner._reexec = _boom
-        conn = _UpdConn(update_row=("v2.0.0", "requested"), phase="idle")
-        with mock.patch.object(runner, "_read_update_source", return_value="follow"), \
-                self.assertLogs(runner.log, level="INFO") as logs, \
+        conn = _upd_conn("v2.0.0", "requested", phase="idle", source="follow")
+        with self.assertLogs(runner.log, level="INFO") as logs, \
                 self.assertRaises(_ReexecCalled):
             runner._maybe_self_update(conn)
         self.assertTrue(any("v1.0.0 -> v2.0.0 (requested by: follow)" in m for m in logs.output),
@@ -451,7 +322,7 @@ class SelfUpdateTests(unittest.TestCase):
         runner.RUNNER_VERSION = "v1.0.0"
         calls: list[str] = []
         runner._perform_self_update = lambda v: calls.append(v)
-        conn = _UpdConn(update_row=("v2.0.0", "requested"), phase="analyze")
+        conn = _upd_conn("v2.0.0", "requested", phase="analyze")
         self.assertFalse(runner._maybe_self_update(conn))
         self.assertEqual(calls, [])  # deferred: eval owns the GPU
 
@@ -462,34 +333,25 @@ class SelfUpdateTests(unittest.TestCase):
             raise RuntimeError("fetch exploded")
 
         runner._perform_self_update = _raise
-        conn = _UpdConn(update_row=("v2.0.0", "requested"), phase="idle")
+        conn = _upd_conn("v2.0.0", "requested", phase="idle")
         self.assertFalse(runner._maybe_self_update(conn))
-        self.assertTrue(
-            any("runner_update_state" in s and p and p[0] == "failed"
-                for s, p in conn.executed)
-        )
+        self.assertEqual(conn.bodies("PUT", "/update-state")[-1]["state"], "failed")
 
     # ── target-scoped state stamps (CONTRACT §1.4 "Following the server version")
-    @staticmethod
-    def _stamps(conn: "_UpdConn") -> list[tuple[str, object]]:
-        return [(s, p) for s, p in conn.executed
-                if s.startswith("UPDATE runner_control SET runner_update_state")]
-
     def test_set_update_state_scoped_to_target(self) -> None:
-        # With a version the write applies only while that version is still
-        # desired, so a replaced target is never stamped by an older attempt.
-        conn = _UpdConn(update_row=None)
+        # With a version the server applies the write only while that version
+        # is still desired, so a replaced target is never stamped by an older
+        # attempt.
+        conn = StubConn({("PUT", "/update-state"): (204, None)})
         runner._set_update_state(conn, runner.UPDATE_STATE_FAILED, "boom", "v1.0.0")
-        (sql, params), = self._stamps(conn)
-        self.assertIn("WHERE desired_runner_version IS NOT DISTINCT FROM %s", sql)
-        self.assertEqual(params, ("failed", "boom", "v1.0.0"))
+        self.assertEqual(conn.bodies("PUT", "/update-state"),
+                         [{"state": "failed", "error": "boom", "version": "v1.0.0"}])
 
     def test_set_update_state_without_version_is_unconditional(self) -> None:
-        conn = _UpdConn(update_row=None)
+        conn = StubConn({("PUT", "/update-state"): (204, None)})
         runner._set_update_state(conn, runner.UPDATE_STATE_FAILED, "boom")
-        (sql, params), = self._stamps(conn)
-        self.assertNotIn("WHERE", sql)
-        self.assertEqual(params, ("failed", "boom"))
+        self.assertEqual(conn.bodies("PUT", "/update-state"),
+                         [{"state": "failed", "error": "boom"}])
 
     def test_maybe_update_stamps_carry_the_attempted_target(self) -> None:
         runner.RUNNER_VERSION = "v1.0.0"
@@ -498,101 +360,16 @@ class SelfUpdateTests(unittest.TestCase):
             raise RuntimeError("fetch exploded")
 
         runner._perform_self_update = _raise
-        conn = _UpdConn(update_row=("v2.0.0", "requested"), phase="idle")
+        conn = _upd_conn("v2.0.0", "requested", phase="idle")
         self.assertFalse(runner._maybe_self_update(conn))
-        stamps = [p for _, p in self._stamps(conn)]
-        self.assertEqual([(p[0], p[-1]) for p in stamps],
+        self.assertEqual([(b["state"], b["version"]) for b in conn.bodies("PUT", "/update-state")],
                          [("updating", "v2.0.0"), ("failed", "v2.0.0")])
 
     def test_maybe_update_success_carries_the_reached_target(self) -> None:
-        conn = _UpdConn(update_row=(runner.RUNNER_VERSION, "updating"))
+        conn = _upd_conn(runner.RUNNER_VERSION, "updating")
         self.assertFalse(runner._maybe_self_update(conn))
-        (_, params), = self._stamps(conn)
-        self.assertEqual(params, ("success", None, runner.RUNNER_VERSION))
-
-
-class GateTests(unittest.TestCase):
-    def setUp(self) -> None:
-        # Ensure the host-local busy flag is absent for all gate tests.
-        runner.BUSY_FLAG_PATH = Path("/nonexistent/earmark-asr-busy-test")
-
-    def test_control_values_parsing(self) -> None:
-        self.assertEqual(runner._control_values(None), (False, None))
-        self.assertEqual(
-            runner._control_values({"paused": True, "run_limit": 3}), (True, 3)
-        )
-        self.assertEqual(
-            runner._control_values({"paused": False, "run_limit": None}), (False, None)
-        )
-        self.assertEqual(runner._control_values((True, 2)), (True, 2))
-
-    def test_paused_skips_claim(self) -> None:
-        conn = FakeConn(control_row={"paused": True, "run_limit": None}, job_row={"id": "j"})
-        self.assertIsNone(runner._claim_job(conn))
-        self.assertFalse(conn.claim_ran())
-        self.assertEqual(conn.commits, 1)  # lock released
-
-    def test_run_limit_zero_skips_claim(self) -> None:
-        conn = FakeConn(control_row={"paused": False, "run_limit": 0}, job_row={"id": "j"})
-        self.assertIsNone(runner._claim_job(conn))
-        self.assertFalse(conn.claim_ran())
-        self.assertFalse(conn.decrement_ran())
-
-    def test_negative_run_limit_skips_claim(self) -> None:
-        # A run_limit that somehow went negative must also gate (run_limit <= 0).
-        conn = FakeConn(control_row={"paused": False, "run_limit": -1}, job_row={"id": "j"})
-        self.assertIsNone(runner._claim_job(conn))
-        self.assertFalse(conn.claim_ran())
-
-    def test_control_read_exception_degrades_safe(self) -> None:
-        # When the control read fails (e.g. runner_control doesn't exist yet on
-        # first deploy), roll back and claim without gating so the runner works.
-        class FailingCursor(FakeCursor):
-            def execute(self, sql: str, params: object = None) -> None:
-                if "FROM runner_control" in sql:
-                    raise RuntimeError('relation "runner_control" does not exist')
-                super().execute(sql, params)
-
-        class FailingConn(FakeConn):
-            def cursor(self) -> FakeCursor:
-                return FailingCursor(self)
-
-        job = {"id": "j", "file_path": "/x.m4b", "checksum": "abc"}
-        conn = FailingConn(control_row=None, job_row=job)
-        self.assertEqual(runner._claim_job(conn), job)  # claimed despite failure
-        self.assertTrue(conn.claim_ran())
-        self.assertFalse(conn.decrement_ran())  # degrade path is unlimited
-        self.assertEqual(conn.rollbacks, 1)  # the failed control read rolled back
-
-    def test_bounded_run_claims_and_decrements(self) -> None:
-        job = {"id": "j1", "file_path": "/books/x.m4b", "checksum": "abc"}
-        conn = FakeConn(control_row={"paused": False, "run_limit": 1}, job_row=job)
-        got = runner._claim_job(conn)
-        self.assertEqual(got, job)
-        self.assertTrue(conn.claim_ran())
-        self.assertTrue(conn.decrement_ran())  # exactly-N: claim consumed budget
-
-    def test_bounded_run_empty_queue_does_not_decrement(self) -> None:
-        # Gate passes (run_limit=1) but the queue is empty (claim returns None):
-        # budget must NOT be consumed.
-        conn = FakeConn(control_row={"paused": False, "run_limit": 1}, job_row=None)
-        self.assertIsNone(runner._claim_job(conn))
-        self.assertTrue(conn.claim_ran())
-        self.assertFalse(conn.decrement_ran())
-
-    def test_unlimited_claims_without_decrement(self) -> None:
-        job = {"id": "j2", "file_path": "/books/y.m4b", "checksum": "def"}
-        conn = FakeConn(control_row={"paused": False, "run_limit": None}, job_row=job)
-        got = runner._claim_job(conn)
-        self.assertEqual(got, job)
-        self.assertTrue(conn.claim_ran())
-        self.assertFalse(conn.decrement_ran())  # NULL = unlimited, no counter
-
-    def test_busy_flag_skips_claim(self) -> None:
-        runner.BUSY_FLAG_PATH = Path(__file__)  # an existing file
-        conn = FakeConn(control_row={"paused": False, "run_limit": None}, job_row={"id": "j"})
-        self.assertIsNone(runner._claim_job(conn))
-        self.assertFalse(conn.claim_ran())
+        self.assertEqual(conn.bodies("PUT", "/update-state"),
+                         [{"state": "success", "error": None, "version": runner.RUNNER_VERSION}])
 
 
 class ShouldParkTests(unittest.TestCase):
@@ -616,102 +393,24 @@ class ShouldParkTests(unittest.TestCase):
         self.assertTrue(runner._should_park(False, "something-new"))
 
 
-class _PhaseCursor:
-    """Cursor whose fetchone routes SELECT phase / SELECT paused queries."""
-
-    def __init__(self, conn: "_PhaseConn") -> None:
-        self.conn = conn
-
-    def __enter__(self) -> "_PhaseCursor":
-        return self
-
-    def __exit__(self, *exc: object) -> None:
-        return None
-
-    def execute(self, sql: str, params: object = None) -> None:
-        if self.conn.raise_on is not None and self.conn.raise_on in sql:
-            raise RuntimeError('column "phase" does not exist')
-        self.conn.last_sql = sql
-        # Record the published parked state so tests can assert what a GPU
-        # coordinator would actually observe, not merely that park() was called.
-        if "runner_gpu_parked" in sql:
-            self.conn.parked_stamps.append(params[0] if params else None)
-
-    def fetchone(self) -> object:
-        if "phase" in self.conn.last_sql:
-            return self.conn.phase_row
-        if "paused" in self.conn.last_sql:
-            return self.conn.control_row
-        return None
+def _gate_conn(paused: bool = False, phase: object = "idle", parked_fails: bool = False,
+               **extra: Any) -> StubConn:
+    """A StubConn whose GET /control carries the gate inputs and whose
+    PUT /gpu-parked records the published parked state (or fails)."""
+    control: dict[str, Any] = {"paused": paused, "runLimit": None, **extra}
+    if phase is not None:
+        control["phase"] = phase
+    parked: Any = runner._ApiError("PUT /gpu-parked: HTTP 503", 503, True) if parked_fails \
+        else (204, None)
+    return StubConn({("PUT", "/gpu-parked"): parked}, control=control)
 
 
-class _PhaseConn:
-    def __init__(
-        self,
-        phase_row: object = None,
-        control_row: object = None,
-        raise_on: str | None = None,
-    ) -> None:
-        self.phase_row = phase_row
-        self.control_row = control_row
-        self.raise_on = raise_on
-        self.last_sql = ""
-        self.commits = 0
-        self.rollbacks = 0
-        self.parked_stamps: list[object] = []
-
-    def cursor(self) -> _PhaseCursor:
-        return _PhaseCursor(self)
-
-    def commit(self) -> None:
-        self.commits += 1
-
-    def rollback(self) -> None:
-        self.rollbacks += 1
-
-
-class ReadPhaseTests(unittest.TestCase):
-    """_read_phase reads runner_control.phase defensively (column may be absent)."""
-
-    def test_present_value(self) -> None:
-        conn = _PhaseConn(phase_row={"phase": "analyze"})
-        self.assertEqual(runner._read_phase(conn), "analyze")
-        self.assertEqual(conn.commits, 1)
-
-    def test_tuple_row(self) -> None:
-        conn = _PhaseConn(phase_row=("transcribe",))
-        self.assertEqual(runner._read_phase(conn), "transcribe")
-
-    def test_null_value_defaults_to_idle(self) -> None:
-        # phase column exists but the row's value is NULL → default 'idle'.
-        conn = _PhaseConn(phase_row={"phase": None})
-        self.assertEqual(runner._read_phase(conn), "idle")
-
-    def test_missing_row_defaults_to_idle(self) -> None:
-        conn = _PhaseConn(phase_row=None)
-        self.assertEqual(runner._read_phase(conn), "idle")
-
-    def test_missing_column_degrades_to_idle(self) -> None:
-        # The separate schema PR hasn't landed: SELECT phase raises. Must not crash.
-        conn = _PhaseConn(raise_on="phase")
-        self.assertEqual(runner._read_phase(conn), "idle")
-        self.assertEqual(conn.rollbacks, 1)  # failed read rolled back, state clean
-
-
-class ReadControlRowTests(unittest.TestCase):
-    """_read_control_row is the advisory (unlocked) paused/run_limit read."""
-
-    def test_present_row(self) -> None:
-        conn = _PhaseConn(control_row={"paused": True, "run_limit": None})
-        row = runner._read_control_row(conn)
-        self.assertEqual(runner._control_values(row), (True, None))
-        self.assertEqual(conn.commits, 1)
-
-    def test_missing_table_degrades_to_none(self) -> None:
-        conn = _PhaseConn(raise_on="paused")
-        self.assertIsNone(runner._read_control_row(conn))
-        self.assertEqual(runner._control_values(None), (False, None))
-        self.assertEqual(conn.rollbacks, 1)
+def _parked_stamps(conn: StubConn) -> list[Any]:
+    """What a GPU coordinator would observe: the parked values that reached
+    the server (a failed PUT records nothing)."""
+    if isinstance(conn.routes.get(("PUT", "/gpu-parked")), BaseException):
+        return []
+    return [b["parked"] for b in conn.bodies("PUT", "/gpu-parked")]
 
 
 class ParkUnparkTests(unittest.TestCase):
@@ -842,14 +541,11 @@ class _RecordingProvider:
 
 class GateGpuTests(unittest.TestCase):
     """_gate_gpu orchestrates the per-cycle sequence: read paused+phase →
-    _should_park → park-and-skip-claim vs unpark-then-proceed. No real torch/GPU/DB."""
+    _should_park → park-and-skip-claim vs unpark-then-proceed. No real torch/GPU/server."""
 
     def test_active_unparks_and_proceeds_to_claim(self) -> None:
         # not paused + on-GPU phase → unpark, do not skip the claim.
-        conn = _PhaseConn(
-            control_row={"paused": False, "run_limit": None},
-            phase_row={"phase": "transcribe"},
-        )
+        conn = _gate_conn(paused=False, phase="transcribe")
         provider = _RecordingProvider()
         skip = runner._gate_gpu(conn, provider)
         self.assertFalse(skip)  # claiming proceeds this cycle
@@ -857,10 +553,7 @@ class GateGpuTests(unittest.TestCase):
         self.assertEqual(provider.parked, 0)
 
     def test_paused_parks_and_skips_claim(self) -> None:
-        conn = _PhaseConn(
-            control_row={"paused": True, "run_limit": None},
-            phase_row={"phase": "idle"},
-        )
+        conn = _gate_conn(paused=True, phase="idle")
         provider = _RecordingProvider()
         skip = runner._gate_gpu(conn, provider)
         self.assertTrue(skip)  # claim skipped this cycle
@@ -868,21 +561,15 @@ class GateGpuTests(unittest.TestCase):
         self.assertEqual(provider.unparked, 0)
 
     def test_analyze_phase_parks_and_skips_claim(self) -> None:
-        conn = _PhaseConn(
-            control_row={"paused": False, "run_limit": None},
-            phase_row={"phase": "analyze"},
-        )
+        conn = _gate_conn(paused=False, phase="analyze")
         provider = _RecordingProvider()
         skip = runner._gate_gpu(conn, provider)
         self.assertTrue(skip)
         self.assertEqual(provider.parked, 1)
 
-    def test_missing_phase_column_keeps_model_active(self) -> None:
-        # phase read raises (column not deployed yet) → defaults to 'idle' → active.
-        conn = _PhaseConn(
-            control_row={"paused": False, "run_limit": None},
-            raise_on="phase",
-        )
+    def test_control_without_phase_keeps_model_active(self) -> None:
+        # No phase in the control document → defaults to 'idle' → active.
+        conn = _gate_conn(paused=False, phase=None)
         provider = _RecordingProvider()
         skip = runner._gate_gpu(conn, provider)
         self.assertFalse(skip)
@@ -890,11 +577,8 @@ class GateGpuTests(unittest.TestCase):
 
     def test_park_failure_is_isolated_and_skips_claim(self) -> None:
         # A park() failure (e.g. torch unavailable) must NOT propagate to the
-        # caller's DB/claim handler. _gate_gpu catches it and still skips the claim.
-        conn = _PhaseConn(
-            control_row={"paused": True, "run_limit": None},
-            phase_row={"phase": "idle"},
-        )
+        # caller's claim handler. _gate_gpu catches it and still skips the claim.
+        conn = _gate_conn(paused=True, phase="idle")
         provider = _RecordingProvider(park_raises=True)
         skip = runner._gate_gpu(conn, provider)  # must not raise
         self.assertTrue(skip)
@@ -903,10 +587,7 @@ class GateGpuTests(unittest.TestCase):
     def test_unpark_failure_is_isolated_and_skips_claim(self) -> None:
         # An unpark() failure means we couldn't reclaim the card → skip the claim
         # (don't transcribe on a card we don't own) rather than crash the loop.
-        conn = _PhaseConn(
-            control_row={"paused": False, "run_limit": None},
-            phase_row={"phase": "transcribe"},
-        )
+        conn = _gate_conn(paused=False, phase="transcribe")
         provider = _RecordingProvider(unpark_raises=True)
         skip = runner._gate_gpu(conn, provider)  # must not raise
         self.assertTrue(skip)
@@ -917,36 +598,27 @@ class GateGpuTests(unittest.TestCase):
     def test_parking_publishes_parked_true(self) -> None:
         # The whole point: a coordinator that asked for phase='analyze' can
         # confirm the VRAM was actually released instead of guessing.
-        conn = _PhaseConn(
-            control_row={"paused": False, "run_limit": None},
-            phase_row={"phase": "analyze"},
-        )
+        conn = _gate_conn(paused=False, phase="analyze")
         provider = _RecordingProvider()
         runner._gate_gpu(conn, provider)
-        self.assertEqual(conn.parked_stamps, [True])
+        self.assertEqual(_parked_stamps(conn), [True])
 
     def test_active_publishes_parked_false(self) -> None:
-        conn = _PhaseConn(
-            control_row={"paused": False, "run_limit": None},
-            phase_row={"phase": "transcribe"},
-        )
+        conn = _gate_conn(paused=False, phase="transcribe")
         provider = _RecordingProvider()
         runner._gate_gpu(conn, provider)
-        self.assertEqual(conn.parked_stamps, [False])
+        self.assertEqual(_parked_stamps(conn), [False])
 
     def test_failed_park_publishes_parked_false(self) -> None:
         # The safety-critical case. park() raised, so the model may still be on
         # the card. Publishing True here would tell a coordinator the VRAM is
         # free and let it hand the GPU to something else on top of a tenant that
         # never left — so a failed park must read as NOT parked.
-        conn = _PhaseConn(
-            control_row={"paused": True, "run_limit": None},
-            phase_row={"phase": "idle"},
-        )
+        conn = _gate_conn(paused=True, phase="idle")
         provider = _RecordingProvider(park_raises=True)
         runner._gate_gpu(conn, provider)
         self.assertEqual(
-            conn.parked_stamps,
+            _parked_stamps(conn),
             [False],
             "a park that raised must never be published as parked",
         )
@@ -954,27 +626,20 @@ class GateGpuTests(unittest.TestCase):
     def test_failed_unpark_publishes_parked_false(self) -> None:
         # unpark() raised: we could not reclaim the card. We were not asked to
         # park, so 'not parked' is both the intent and the conservative answer.
-        conn = _PhaseConn(
-            control_row={"paused": False, "run_limit": None},
-            phase_row={"phase": "transcribe"},
-        )
+        conn = _gate_conn(paused=False, phase="transcribe")
         provider = _RecordingProvider(unpark_raises=True)
         runner._gate_gpu(conn, provider)
-        self.assertEqual(conn.parked_stamps, [False])
+        self.assertEqual(_parked_stamps(conn), [False])
 
-    def test_missing_parked_column_does_not_break_the_gate(self) -> None:
-        # The column is additive and may not be deployed yet. A failed stamp must
-        # never disturb the gate decision or propagate to the claim path.
-        conn = _PhaseConn(
-            control_row={"paused": False, "run_limit": None},
-            phase_row={"phase": "analyze"},
-            raise_on="runner_gpu_parked",
-        )
+    def test_failed_parked_stamp_does_not_break_the_gate(self) -> None:
+        # A failed stamp must never disturb the gate decision or propagate to
+        # the claim path.
+        conn = _gate_conn(paused=False, phase="analyze", parked_fails=True)
         provider = _RecordingProvider()
         skip = runner._gate_gpu(conn, provider)  # must not raise
         self.assertTrue(skip)
         self.assertEqual(provider.parked, 1)
-        self.assertEqual(conn.parked_stamps, [])  # nothing recorded; it raised
+        self.assertEqual(_parked_stamps(conn), [])  # nothing recorded; it raised
 
 
 class ResolveAudioPathTests(unittest.TestCase):
@@ -1765,7 +1430,7 @@ class MonoDownmixTests(unittest.TestCase):
 
 
 class RunMetricsTests(unittest.TestCase):
-    """_write_run_metrics: best-effort UPSERT — swallows all errors gracefully."""
+    """_api_metrics: the run_metrics fields sent with complete, best-effort."""
 
     def _make_result(self, **overrides: object) -> dict:
         base: dict = {
@@ -1792,77 +1457,30 @@ class RunMetricsTests(unittest.TestCase):
         base.update(overrides)
         return base
 
-    def test_metrics_writes_on_success(self) -> None:
-        conn = FakeConn(control_row=None, job_row=None)
-        runner._write_run_metrics(conn, "job-abc", self._make_result())
-        # Must have executed the INSERT/UPSERT and committed.
-        self.assertTrue(any("run_metrics" in s for s, _ in conn.executed))
-        self.assertEqual(conn.commits, 1)
-        self.assertEqual(conn.rollbacks, 0)
-
-    def test_metrics_failure_is_swallowed(self) -> None:
-        """A DB error during metrics write must NOT propagate — only warn."""
-        class ExplodingCursor(FakeCursor):
-            def execute(self, sql: str, params: object = None) -> None:
-                if "run_metrics" in sql:
-                    raise RuntimeError('relation "run_metrics" does not exist')
-                super().execute(sql, params)
-
-        class ExplodingConn(FakeConn):
-            def cursor(self) -> FakeCursor:
-                return ExplodingCursor(self)
-
-        conn = ExplodingConn(control_row=None, job_row=None)
-        # Must not raise.
-        runner._write_run_metrics(conn, "job-xyz", self._make_result())
-        self.assertEqual(conn.commits, 0)
-        self.assertEqual(conn.rollbacks, 1)
-
-    # The runner owns exactly these 22 columns (job_id + 21). Kept in sync with
-    # CONTRACT §1.5 / §2.13 and _METRICS_UPSERT_SQL; the count assertions below tie
-    # the test to this list so a column added/dropped without updating both fails.
-    _RUNNER_METRIC_COLUMNS = (
-        "job_id",
-        "audio_bytes", "audio_channels", "audio_sample_rate", "audio_codec",
-        "audio_format", "transcribe_started_at", "transcribe_finished_at",
-        "asr_model", "compute_type", "runner_host", "chunked", "n_windows",
-        "char_count", "word_count", "segment_count",
+    # The runner owns exactly these 21 run_metrics columns (CONTRACT §1.5 /
+    # §2.13; job_id is the server's), sent camelCased as the complete body's
+    # `metrics` object. A column added/dropped without updating both fails.
+    _RUNNER_METRIC_KEYS = (
+        "audioBytes", "audioChannels", "audioSampleRate", "audioCodec",
+        "audioFormat", "transcribeStartedAt", "transcribeFinishedAt",
+        "asrModel", "computeType", "runnerHost", "chunked", "nWindows",
+        "charCount", "wordCount", "segmentCount",
         # §2.13 backend descriptor.
-        "asr_family", "asr_runtime", "caps_applied", "caps_requested",
-        "caps_skipped_reason", "mean_word_confidence",
+        "asrFamily", "asrRuntime", "capsApplied", "capsRequested",
+        "capsSkippedReason", "meanWordConfidence",
     )
 
-    def test_metrics_upsert_column_count(self) -> None:
-        """Sanity-check the expected column count against the SQL itself."""
-        self.assertEqual(len(self._RUNNER_METRIC_COLUMNS), 22)
-        # The INSERT clause (before ON CONFLICT) must list exactly these columns.
-        sql = runner._METRICS_UPSERT_SQL
-        insert_clause = sql.split("ON CONFLICT", 1)[0]
-        for col in self._RUNNER_METRIC_COLUMNS:
-            self.assertIn(col, insert_clause)
-        # Placeholder count in the INSERT clause must equal the column count.
-        self.assertEqual(insert_clause.count("%s"), len(self._RUNNER_METRIC_COLUMNS))
+    def test_metrics_carry_exactly_the_runner_columns(self) -> None:
+        metrics = runner._api_metrics(self._make_result())
+        self.assertEqual(len(self._RUNNER_METRIC_KEYS), 21)
+        self.assertEqual(set(metrics), set(self._RUNNER_METRIC_KEYS))
+        self.assertEqual(metrics["audioBytes"], 1048576)
+        self.assertEqual(metrics["asrModel"], runner.ASR_MODEL_ID)
 
-    def test_metrics_upsert_executes_with_matching_param_count(self) -> None:
-        conn = FakeConn(control_row=None, job_row=None)
-        runner._write_run_metrics(conn, "job-def", self._make_result())
-
-        # Find the actual run_metrics statement and its bound params.
-        metrics_calls = [(s, p) for s, p in conn.executed if "run_metrics" in s]
-        self.assertEqual(len(metrics_calls), 1)
-        sql, params = metrics_calls[0]
-
-        # Columns must appear in the INSERT clause, not merely the UPDATE clause.
-        insert_clause = sql.split("ON CONFLICT", 1)[0]
-        for col in self._RUNNER_METRIC_COLUMNS:
-            with self.subTest(column=col):
-                self.assertIn(col, insert_clause)
-
-        # Param count must equal column count and INSERT-clause placeholder count.
-        self.assertEqual(len(params), len(self._RUNNER_METRIC_COLUMNS))
-        self.assertEqual(insert_clause.count("%s"), len(params))
-        # job_id must be the first bound parameter.
-        self.assertEqual(params[0], "job-def")
+    def test_unserializable_metrics_are_dropped_not_raised(self) -> None:
+        """A value JSON cannot carry drops the metrics (logged), never raises."""
+        with self.assertLogs(runner.log, level="WARNING"):
+            self.assertIsNone(runner._api_metrics(self._make_result(audio_codec=object())))
 
 
 class ASRProviderTests(unittest.TestCase):
@@ -2035,105 +1653,51 @@ class ASRProviderTests(unittest.TestCase):
             runner.ASRProvider()  # type: ignore[abstract]
 
 
-class BiasTermsDBTests(unittest.TestCase):
+class BiasTermsTests(unittest.TestCase):
     """
-    Tests for _fetch_bias_terms: claim-time book_metadata lookup.
-
-    Uses the same FakeConn / FakeCursor plumbing as GateTests.
+    Tests for _fetch_bias_terms: the claim response's book_metadata.bias_terms,
+    stashed on the handle by _claim_job (ApiClaimTests covers the stashing).
     """
 
-    def _make_conn(self, bias_terms_value: object) -> "FakeConn":
-        """Build a FakeConn whose bias_terms cursor returns bias_terms_value."""
-
-        class BiasCursor(FakeCursor):
-            def fetchone(self) -> object:
-                if "book_metadata" in self.conn.last_sql:
-                    return {"bias_terms": bias_terms_value}
-                return super().fetchone()
-
-        class BiasConn(FakeConn):
-            def cursor(self) -> FakeCursor:
-                return BiasCursor(self)
-
-        return BiasConn(control_row=None, job_row=None)
+    @staticmethod
+    def _conn(file_path: str, bias_terms_value: object) -> StubConn:
+        conn = StubConn()
+        conn.claim_bias_terms[file_path] = bias_terms_value
+        return conn
 
     def test_returns_terms_for_known_book(self) -> None:
         """A populated bias_terms list is returned stripped and non-empty."""
-        conn = self._make_conn(["Mithrandir", "Valinor", "Numenor"])
-        result = runner._fetch_bias_terms(conn, "/books/Tolkien/LOTR/01.m4b")
-        self.assertEqual(result, ["Mithrandir", "Valinor", "Numenor"])
-        self.assertEqual(conn.commits, 1)
+        path = "/books/Tolkien/LOTR/01.m4b"
+        conn = self._conn(path, ["Mithrandir", "Valinor", "Numenor"])
+        self.assertEqual(runner._fetch_bias_terms(conn, path), ["Mithrandir", "Valinor", "Numenor"])
+        self.assertEqual(conn.calls, [])  # no request: the claim carried them
 
-    def test_returns_none_for_missing_row(self) -> None:
-        """A missing book_metadata row must return None (no crash)."""
+    def test_returns_none_when_the_claim_carried_none(self) -> None:
+        """No terms for this file (no row, or another job's claim) → None."""
+        conn = self._conn("/books/Other/Book.m4b", ["x"])
+        self.assertIsNone(runner._fetch_bias_terms(conn, "/books/Unknown/Book.m4b"))
 
-        class MissingCursor(FakeCursor):
-            def fetchone(self) -> object:
-                if "book_metadata" in self.conn.last_sql:
-                    return None
-                return super().fetchone()
-
-        class MissingConn(FakeConn):
-            def cursor(self) -> FakeCursor:
-                return MissingCursor(self)
-
-        conn = MissingConn(control_row=None, job_row=None)
-        result = runner._fetch_bias_terms(conn, "/books/Unknown/Book.m4b")
-        self.assertIsNone(result)
-        self.assertEqual(conn.commits, 1)
-
-    def test_returns_none_for_null_column(self) -> None:
-        """A NULL bias_terms column must return None."""
-        conn = self._make_conn(None)
-        result = runner._fetch_bias_terms(conn, "/books/Author/Title.m4b")
-        self.assertIsNone(result)
+    def test_returns_none_for_null_or_non_list(self) -> None:
+        for value in (None, "Mithrandir", {"a": 1}):
+            with self.subTest(value=value):
+                path = "/books/Author/Title.m4b"
+                self.assertIsNone(runner._fetch_bias_terms(self._conn(path, value), path))
 
     def test_returns_none_for_empty_list(self) -> None:
         """An empty bias_terms array must return None (nothing to boost)."""
-        conn = self._make_conn([])
-        result = runner._fetch_bias_terms(conn, "/books/Author/Title.m4b")
-        self.assertIsNone(result)
+        path = "/books/Author/Title.m4b"
+        self.assertIsNone(runner._fetch_bias_terms(self._conn(path, []), path))
 
     def test_strips_whitespace_terms(self) -> None:
-        """Whitespace-only entries are filtered out; leading/trailing spaces stripped."""
-        conn = self._make_conn(["  Elrond  ", "  ", "", "Rivendell"])
-        result = runner._fetch_bias_terms(conn, "/books/Tolkien/Silmarillion.m4b")
-        self.assertEqual(result, ["Elrond", "Rivendell"])
+        """Whitespace-only and non-string entries are filtered out; spaces stripped."""
+        path = "/books/Tolkien/Silmarillion.m4b"
+        conn = self._conn(path, ["  Elrond  ", "  ", "", 7, "Rivendell"])
+        self.assertEqual(runner._fetch_bias_terms(conn, path), ["Elrond", "Rivendell"])
 
     def test_all_whitespace_returns_none(self) -> None:
         """If all terms are whitespace after stripping, return None."""
-        conn = self._make_conn(["   ", "  "])
-        result = runner._fetch_bias_terms(conn, "/books/Any/Book.m4b")
-        self.assertIsNone(result)
-
-    def test_book_dir_derived_from_file_path(self) -> None:
-        """The SQL parameter must be dirname(file_path), not file_path itself."""
-        conn = self._make_conn(["term"])
-        runner._fetch_bias_terms(conn, "/books/Author/Book/chapter.m4b")
-        # The SELECT must have been called with the parent dir, not the full path.
-        book_dir_params = [
-            p for s, p in conn.executed if "book_metadata" in s
-        ]
-        self.assertEqual(len(book_dir_params), 1)
-        self.assertEqual(book_dir_params[0], ("/books/Author/Book",))
-
-    def test_db_error_degrades_to_none(self) -> None:
-        """A DB error must log a warning and return None (never raise)."""
-
-        class ExplodingCursor(FakeCursor):
-            def execute(self, sql: str, params: object = None) -> None:
-                if "book_metadata" in sql:
-                    raise RuntimeError("relation does not exist")
-                super().execute(sql, params)
-
-        class ExplodingConn(FakeConn):
-            def cursor(self) -> FakeCursor:
-                return ExplodingCursor(self)
-
-        conn = ExplodingConn(control_row=None, job_row=None)
-        result = runner._fetch_bias_terms(conn, "/books/Any/Book.m4b")
-        self.assertIsNone(result)
-        self.assertEqual(conn.rollbacks, 1)
+        path = "/books/Any/Book.m4b"
+        self.assertIsNone(runner._fetch_bias_terms(self._conn(path, ["   ", "  "]), path))
 
 
 class BiasConfigTests(unittest.TestCase):
@@ -2688,7 +2252,7 @@ class CapabilityDescriptorTests(unittest.TestCase):
 
 
 class RunMetricsDescriptorBindingTests(unittest.TestCase):
-    """The §2.13 descriptor columns must be bound into the run_metrics UPSERT."""
+    """The §2.13 descriptor fields ride in the complete body's metrics."""
 
     def _result(self) -> dict:
         return {
@@ -2703,48 +2267,22 @@ class RunMetricsDescriptorBindingTests(unittest.TestCase):
             "mean_word_confidence": None,
         }
 
-    def test_descriptor_columns_present_in_sql(self) -> None:
-        insert_clause = runner._METRICS_UPSERT_SQL.split("ON CONFLICT", 1)[0]
-        for col in ("asr_family", "asr_runtime", "caps_applied",
-                    "caps_requested", "caps_skipped_reason", "mean_word_confidence"):
-            self.assertIn(col, insert_clause)
-        # JSONB columns must be cast so a JSON string binds as jsonb.
-        self.assertEqual(insert_clause.count("::jsonb"), 3)
+    def test_descriptor_sent_as_json_objects(self) -> None:
+        metrics = runner._api_metrics(self._result())
+        self.assertEqual(metrics["asrFamily"], "nemo-parakeet")
+        self.assertEqual(metrics["asrRuntime"], "nemo-cuda")
+        # The caps travel as JSON objects (the server stores them as jsonb).
+        self.assertEqual(metrics["capsApplied"], {"word_timestamps": True, "context_biasing": False})
+        self.assertEqual(metrics["capsRequested"], {"word_timestamps": True, "context_biasing": True})
+        self.assertEqual(metrics["capsSkippedReason"], {"context_biasing": "biasing disabled"})
+        self.assertIsNone(metrics["meanWordConfidence"])
 
-    def test_descriptor_bound_with_json_serialized_caps(self) -> None:
-        conn = FakeConn(control_row=None, job_row=None)
-        runner._write_run_metrics(conn, "job-desc", self._result())
-
-        metrics_calls = [(s, p) for s, p in conn.executed if "run_metrics" in s]
-        self.assertEqual(len(metrics_calls), 1)
-        _sql, params = metrics_calls[0]
-
-        import json as _json
-        # Param order matches the INSERT column order: the 6 descriptor params are
-        # the last 6 bound values. Locate them by parsing the JSON ones back.
-        # caps_applied / caps_requested / caps_skipped_reason are JSON strings;
-        # mean_word_confidence is None; asr_family/asr_runtime are plain strings.
-        self.assertIn("nemo-parakeet", params)
-        self.assertIn("nemo-cuda", params)
-        # The caps must be present as JSON-serialized strings (not dicts).
-        json_params = [p for p in params if isinstance(p, str) and p.startswith("{")]
-        decoded = [_json.loads(p) for p in json_params]
-        self.assertIn({"word_timestamps": True, "context_biasing": False}, decoded)
-        self.assertIn({"word_timestamps": True, "context_biasing": True}, decoded)
-        self.assertIn({"context_biasing": "biasing disabled"}, decoded)
-
-    def test_null_caps_skipped_reason_binds_none(self) -> None:
-        """A None caps_skipped_reason must bind as None (SQL NULL), not 'null'."""
+    def test_null_caps_skipped_reason_stays_null(self) -> None:
+        """A None caps_skipped_reason is sent as JSON null (SQL NULL), never "null"."""
         result = self._result()
         result["caps_skipped_reason"] = None
-        conn = FakeConn(control_row=None, job_row=None)
-        runner._write_run_metrics(conn, "job-null", result)
-        _sql, params = [
-            (s, p) for s, p in conn.executed if "run_metrics" in s
-        ][0]
-        # The JSON 'null' literal must never appear among bound params.
-        self.assertNotIn("null", params)
-        self.assertIn(None, params)
+        metrics = runner._api_metrics(result)
+        self.assertIsNone(metrics["capsSkippedReason"])
 
 
 class ResegmentOrderingTests(unittest.TestCase):
@@ -2866,19 +2404,14 @@ class RunnerTmpDirTests(unittest.TestCase):
         # POSIX has no MAX_PATH of that kind: never rejected.
         runner._check_tmp_dir_length(PurePosixPath("/" + "d" * 400))
 
-    @unittest.skipUnless(
-        # PathFinder, not importlib.util.find_spec: psycopg2 is stubbed in
-        # sys.modules above, and this asks whether the REAL one is installed.
-        importlib.machinery.PathFinder.find_spec("psycopg2"),
-        "needs a real psycopg2: the subprocess imports runner.py unstubbed",
-    )
     def test_startup_and_self_check_fail_on_missing_dir(self) -> None:
         """Module import (so both service start and --self-check) must fail on a
         bad RUNNER_TMP_DIR instead of letting every job fail at mkstemp."""
         import subprocess as _sp
 
         with tempfile.TemporaryDirectory() as d:
-            env = {**os.environ, "DATABASE_URL": "postgres://t@localhost/t"}
+            env = {**os.environ, "EARMARK_API_URL": "https://e.example",
+                   "EARMARK_RUNNER_TOKEN": "t"}
             env["RUNNER_TMP_DIR"] = os.path.join(d, "missing")
             bad = _sp.run(
                 [sys.executable, str(_RUNNER_PATH), "--self-check"],
@@ -3382,64 +2915,27 @@ class KeepAwakeTests(unittest.TestCase):
         self.assertIn("different thread", "\n".join(cm.output))
 
 
-class _PendingCursor(FakeCursor):
-    def fetchone(self) -> object:
-        return self.conn.pending_row  # type: ignore[attr-defined]
-
-
-class _PendingConn(FakeConn):
-    def __init__(self, pending_row: object = None, fail: bool = False) -> None:
-        super().__init__(control_row=None, job_row=None)
-        self.pending_row = pending_row
-        self.fail = fail
-
-    def cursor(self) -> FakeCursor:
-        if self.fail:
-            raise RuntimeError("connection lost")
-        return _PendingCursor(self)
-
-
-class PendingWorkExistsTests(unittest.TestCase):
-    def test_query_matches_claim_filter_and_commits(self) -> None:
-        conn = _PendingConn(pending_row=(True,))
-        self.assertTrue(runner._pending_work_exists(conn))
-        sql = conn.executed[0][0]
-        self.assertIn("SELECT EXISTS", sql)
-        self.assertIn("FROM transcription_jobs", sql)
-        self.assertIn("status = 'pending'", sql)
-        self.assertIn("attempts < 3", sql)
-        # Same filter as the claim query, so "pending" means "claimable".
-        self.assertIn("status = 'pending'", runner._CLAIM_SQL)
-        self.assertIn("attempts < 3", runner._CLAIM_SQL)
-        self.assertEqual(conn.commits, 1)
-        self.assertEqual(conn.rollbacks, 0)
-
-    def test_false_and_dict_rows(self) -> None:
-        self.assertFalse(runner._pending_work_exists(_PendingConn(pending_row=(False,))))
-        self.assertTrue(runner._pending_work_exists(_PendingConn(pending_row={"exists": True})))
-        self.assertFalse(runner._pending_work_exists(_PendingConn(pending_row=None)))
-
-    def test_error_rolls_back_and_raises(self) -> None:
-        conn = _PendingConn(fail=True)
-        with self.assertRaises(RuntimeError):
-            runner._pending_work_exists(conn)
-        self.assertEqual(conn.rollbacks, 1)
+def _pending_conn(pending: bool | None = None) -> StubConn:
+    """A StubConn whose GET /control reports pendingWork, or (None) fails."""
+    if pending is None:
+        return StubConn({("GET", "/control"): runner._ApiError("connection lost", None, True)})
+    return StubConn(control={"pendingWork": pending})
 
 
 class EvaluateKeepAwakeTests(unittest.TestCase):
-    """_evaluate_keep_awake: query only when it matters; never raises."""
+    """_evaluate_keep_awake: ask only when it matters; never raises."""
 
     def test_disabled_runs_no_query(self) -> None:
-        conn = _PendingConn(fail=True)  # any query would raise
+        conn = _pending_conn()  # any query would raise
         ka = runner._KeepAwake(False, kernel32=_mock_kernel32())
         runner._evaluate_keep_awake(conn, False, False, None, "idle", keep_awake=ka)
-        self.assertEqual(conn.executed, [])
+        self.assertEqual(conn.calls, [])
 
     def test_pending_claimable_acquires(self) -> None:
         k32 = _mock_kernel32()
         ka = runner._KeepAwake(True, kernel32=k32)
         runner._evaluate_keep_awake(
-            _PendingConn(pending_row=(True,)), False, False, None, "idle", keep_awake=ka
+            _pending_conn(True), False, False, None, "idle", keep_awake=ka
         )
         k32.SetThreadExecutionState.assert_called_once_with(_HOLD)
 
@@ -3449,7 +2945,7 @@ class EvaluateKeepAwakeTests(unittest.TestCase):
         ka.update(True, "job in flight")
         with self.assertLogs("asr-runner", level="INFO") as cm:
             runner._evaluate_keep_awake(
-                _PendingConn(pending_row=(True,)), False, True, None, "idle", keep_awake=ka
+                _pending_conn(True), False, True, None, "idle", keep_awake=ka
             )
         self.assertFalse(ka.held)
         self.assertIn("keep-awake released (reason: idle)", "\n".join(cm.output))
@@ -3457,7 +2953,7 @@ class EvaluateKeepAwakeTests(unittest.TestCase):
     def test_batch_phase_holds_without_querying(self) -> None:
         k32 = _mock_kernel32()
         ka = runner._KeepAwake(True, kernel32=k32)
-        conn = _PendingConn(fail=True)
+        conn = _pending_conn()
         with self.assertLogs("asr-runner", level="INFO") as cm:
             runner._evaluate_keep_awake(conn, False, True, 0, "analyze", keep_awake=ka)
         self.assertTrue(ka.held)
@@ -3465,14 +2961,14 @@ class EvaluateKeepAwakeTests(unittest.TestCase):
 
     def test_in_flight_holds_without_querying(self) -> None:
         ka = runner._KeepAwake(True, kernel32=_mock_kernel32())
-        runner._evaluate_keep_awake(_PendingConn(fail=True), True, True, 0, "idle", keep_awake=ka)
+        runner._evaluate_keep_awake(_pending_conn(), True, True, 0, "idle", keep_awake=ka)
         self.assertTrue(ka.held)
 
     def test_query_error_releases_and_does_not_raise(self) -> None:
         k32 = _mock_kernel32()
         ka = runner._KeepAwake(True, kernel32=k32)
         ka.update(True, "claimable pending work")
-        conn = _PendingConn(fail=True)
+        conn = _pending_conn()
         with self.assertLogs("asr-runner", level="INFO") as cm:
             runner._evaluate_keep_awake(conn, False, False, None, "idle", keep_awake=ka)
         self.assertFalse(ka.held)
@@ -3482,34 +2978,17 @@ class EvaluateKeepAwakeTests(unittest.TestCase):
 
 class GateGpuInputsTests(unittest.TestCase):
     def test_read_gate_inputs(self) -> None:
-        conn = _PhaseConn(
-            control_row={"paused": True, "run_limit": 4}, phase_row={"phase": "analyze"}
-        )
-        # arbiter_yield (4th) reads False: _PhaseConn has no arbiter_yield row.
-        self.assertEqual(runner._read_gate_inputs(conn), (True, 4, "analyze", False))
+        conn = StubConn(control={"paused": True, "runLimit": 4, "phase": "analyze"})
+        self.assertEqual(runner._read_gate_inputs(conn), (True, 4, "analyze"))
+        self.assertEqual(len(conn.calls), 1)  # one GET /control for all three
 
-    def test_passed_inputs_do_not_requery_runner_control(self) -> None:
-        conn = _PhaseConn(raise_on="runner_control WHERE")  # any read would degrade/raise
-        seen: list[str] = []
-        orig_cursor = conn.cursor
-
-        def spy_cursor() -> object:
-            cur = orig_cursor()
-            orig_execute = cur.execute
-
-            def execute(sql: str, params: object = None) -> None:
-                seen.append(sql)
-                orig_execute(sql, params)
-
-            cur.execute = execute  # type: ignore[method-assign]
-            return cur
-
-        conn.cursor = spy_cursor  # type: ignore[method-assign]
+    def test_passed_inputs_do_not_reread_control(self) -> None:
+        conn = _gate_conn(paused=False, phase="idle")
         provider = _RecordingProvider()
         skip = runner._gate_gpu(conn, provider, (False, None, "analyze"))
         self.assertTrue(skip)
         self.assertEqual(provider.parked, 1)
-        self.assertFalse(any(s.lstrip().upper().startswith("SELECT") for s in seen), seen)
+        self.assertEqual(conn.bodies("GET", "/control"), [])
 
 
 class _LoopProvider:
@@ -3533,23 +3012,24 @@ class _LoopProvider:
         return object()
 
 
-class _ClosableConn(FakeConn):
-    def close(self) -> None:
-        pass
-
-
 class _MainLoopHarness(unittest.TestCase):
-    """Drives runner.main() for a cycle or two with the DB, GPU gate and
-    keep-awake stubbed, so loop-level behaviour (heartbeat placement, shutdown)
-    is testable without a database or ML stack."""
+    """Drives runner.main() for a cycle or two with the control plane
+    (StubConn), GPU gate and keep-awake stubbed, so loop-level behaviour
+    (heartbeat placement, shutdown) is testable without a server or ML stack."""
+
+    claim_reply: ClassVar[Any] = (200, {"job": None})
 
     def setUp(self) -> None:
         runner._shutdown.clear()
         runner._transcribe_interruptible = False
         self.addCleanup(runner._shutdown.clear)
-        self.conns: list[FakeConn] = []
+        self.conns: list[StubConn] = []
         stack = [
+            mock.patch.object(runner, "EARMARK_API_URL", "https://earmark.test"),
+            mock.patch.object(runner, "EARMARK_RUNNER_TOKEN", _TOKEN),
             mock.patch.object(runner, "_connect", side_effect=self._new_conn),
+            mock.patch.object(runner, "_install_log_ring"),
+            mock.patch.object(runner, "_self_report", return_value={}),
             mock.patch.object(runner, "_maybe_self_update", return_value=False),
             mock.patch.object(runner, "_read_gate_inputs", return_value=(False, 0, "idle")),
             mock.patch.object(runner, "_gate_gpu", return_value=False),
@@ -3560,13 +3040,32 @@ class _MainLoopHarness(unittest.TestCase):
             p.start()
             self.addCleanup(p.stop)
 
-    def _new_conn(self) -> FakeConn:
-        conn = _ClosableConn(control_row=self.control_row, job_row=self.job_row)
+    def _routes(self) -> dict[tuple[str, str], Any]:
+        """The server's answers; job-1 is the job the claim hands out."""
+        return {
+            ("GET", "/info"): (200, {}),
+            ("POST", "/heartbeat"): (204, None),
+            ("POST", "/claim"): self.claim_reply,
+            ("POST", "/jobs/job-1/heartbeat"): (204, None),
+            ("POST", "/jobs/job-1/release"): (200, {"released": True}),
+            ("POST", "/jobs/job-1/release-transient"): (200, {"status": "pending"}),
+            ("POST", "/jobs/job-1/fail"): (204, None),
+        }
+
+    def _new_conn(self) -> StubConn:
+        conn = StubConn(self._routes())
         self.conns.append(conn)
         return conn
 
-    def _sql(self) -> list[str]:
-        return [s for c in self.conns for s, _ in c.executed]
+    def _calls(self, method: str | None = None, path: str | None = None) -> list[Any]:
+        """Every call made on any handle; with a route, just its bodies."""
+        calls = [c for conn in self.conns for c in conn.calls]
+        if method is None:
+            return calls
+        return [b for m, p, b in calls if (m, p) == (method, path)]
+
+
+_JOB_1: dict[str, str] = {"id": "job-1", "filePath": "Author/Book/01.mp3", "checksum": "abc"}
 
 
 class GatedRunnerHeartbeatTests(_MainLoopHarness):
@@ -3574,8 +3073,7 @@ class GatedRunnerHeartbeatTests(_MainLoopHarness):
     stale coordinator exit) is alive: it must keep stamping the runner-level
     liveness heartbeat every cycle even though it claims nothing."""
 
-    control_row = (False, 0)  # not paused, run_limit=0 → gated
-    job_row = None
+    claim_reply = (200, {"job": None, "reason": "run_limit"})  # run_limit=0 → gated
 
     def test_gated_cycle_still_stamps_liveness_heartbeat(self) -> None:
         cycles = {"n": 0}
@@ -3592,9 +3090,9 @@ class GatedRunnerHeartbeatTests(_MainLoopHarness):
                 self.assertLogs(runner.log, level="INFO") as logs:
             runner.main()
 
-        stamps = [s for s in self._sql() if "runner_heartbeat_at = now()" in s]
+        stamps = self._calls("POST", "/heartbeat")
         self.assertEqual(len(stamps), 2, "one liveness stamp per gated poll cycle")
-        self.assertFalse(any("SET    status     = 'claimed'" in s for s in self._sql()))
+        self.assertEqual(len(self._calls("POST", "/claim")), 2)
         self.assertTrue(any("Run limit reached" in m for m in logs.output))
 
 
@@ -3604,19 +3102,13 @@ class GracefulShutdownTests(_MainLoopHarness):
     job failed, never exits non-zero (which WinSW's on-failure restart would
     treat as a crash and respawn a second runner)."""
 
-    control_row = (False, None)  # not paused, unlimited
-    job_row: ClassVar[dict[str, str]] = {
-        "id": "job-1",
-        "file_path": "Author/Book/01.mp3",
-        "checksum": "abc",
-    }
+    claim_reply = (200, {"job": _JOB_1})
 
     def _run_main(self, provider: _LoopProvider) -> None:
         with mock.patch.object(runner, "_make_provider", return_value=provider), \
                 mock.patch.object(runner, "_resolve_audio_path") as resolve, \
                 mock.patch.object(runner, "_mark_done") as mark_done, \
-                mock.patch.object(runner, "_mark_failed") as mark_failed, \
-                mock.patch.object(runner, "_write_run_metrics"):
+                mock.patch.object(runner, "_mark_failed") as mark_failed:
             resolve.return_value.exists.return_value = True
             runner.main()  # returning (not raising / sys.exit) == exit status 0
         self.mark_done, self.mark_failed = mark_done, mark_failed
@@ -3644,15 +3136,9 @@ class GracefulShutdownTests(_MainLoopHarness):
         self.assertEqual(provider.transcribed, 1)
         self.mark_done.assert_not_called()
         self.mark_failed.assert_not_called()
-        release = [
-            (s, p) for c in self.conns for s, p in c.executed
-            if "SET    status     = 'pending'" in s
-        ]
-        self.assertEqual(len(release), 1, self._sql())
-        sql, params = release[0]
-        self.assertIn("attempts   = GREATEST(attempts - 1, 0)", sql)
-        self.assertIn("claimed_by = %s", sql)
-        self.assertEqual(params, ("job-1", runner.RUNNER_IDENTITY))
+        # POST /release refunds the attempt server-side (CONTRACT §2.12).
+        release = self._calls("POST", "/jobs/job-1/release")
+        self.assertEqual(release, [{"runner": "runner-under-test"}], self._calls())
         self.assertFalse(runner._transcribe_interruptible)
 
     def test_stop_requested_before_transcribe_releases_without_running(self) -> None:
@@ -3668,7 +3154,7 @@ class GracefulShutdownTests(_MainLoopHarness):
             self._run_main(provider)
         self.assertEqual(provider.transcribed, 0)
         self.mark_failed.assert_not_called()
-        self.assertTrue(any("SET    status     = 'pending'" in s for s in self._sql()))
+        self.assertEqual(len(self._calls("POST", "/jobs/job-1/release")), 1)
 
 
 class ShutdownSignalTests(unittest.TestCase):
@@ -3808,58 +3294,6 @@ class ModelSHA256Tests(unittest.TestCase):
                 self.assertEqual(runner._model_sha256("m"), _hashlib.sha256(b"weights").hexdigest())
 
 
-class ProvenanceMarkDoneTests(unittest.TestCase):
-    """_mark_done writes the provenance columns when the schema has them."""
-
-    class _Cur(FakeCursor):
-        def fetchone(self) -> object:
-            if "information_schema.columns" in self.conn.last_sql:
-                return (self.conn.cols,)
-            return None
-
-    class _Conn(FakeConn):
-        def __init__(self, cols: int) -> None:
-            super().__init__(None, None)
-            self.cols = cols
-
-        def cursor(self) -> "ProvenanceMarkDoneTests._Cur":
-            return ProvenanceMarkDoneTests._Cur(self)
-
-    def setUp(self) -> None:
-        runner._PROVENANCE_COLUMNS = False
-
-    def tearDown(self) -> None:
-        runner._PROVENANCE_COLUMNS = False
-
-    def _result(self) -> dict[str, Any]:
-        return {"language": "en", "duration_seconds": 60.0, "speaker_count": None,
-                "segments": [], "raw_text": "x", "embedded_asin": "B002V57VRC"}
-
-    def test_writes_provenance_when_migrated(self) -> None:
-        import json as _json
-        conn = self._Conn(cols=4)
-        with mock.patch.object(runner, "_ASR_MODEL_SHA256", "abc123"), \
-             mock.patch.object(runner, "RUNNER_VERSION", "v0.41.0"):
-            runner._mark_done(conn, "job", "/b/x.m4b", "sum", self._result())
-        insert = [(s, p) for s, p in conn.executed if "INSERT INTO transcripts" in s]
-        self.assertEqual(len(insert), 1)
-        sql, params = insert[0]
-        self.assertIn("asr_model_sha256", sql)
-        self.assertEqual(params[9:12], ("B002V57VRC", "abc123", "v0.41.0"))
-        asr_params = _json.loads(params[12])
-        self.assertEqual(asr_params["compute_type"], runner.ASR_COMPUTE_TYPE)
-        self.assertEqual(asr_params["chunk_window_seconds"], runner.CHUNK_WINDOW_SECONDS)
-        self.assertEqual(asr_params["chunk_overlap_seconds"], runner.CHUNK_OVERLAP_SECONDS)
-        self.assertEqual(conn.commits, 1)
-
-    def test_legacy_insert_before_migration(self) -> None:
-        conn = self._Conn(cols=0)
-        runner._mark_done(conn, "job", "/b/x.m4b", "sum", self._result())
-        sql, params = [(s, p) for s, p in conn.executed if "INSERT INTO transcripts" in s][0]
-        self.assertNotIn("asr_model_sha256", sql)
-        self.assertEqual(len(params), 9)
-
-
 class ProvenanceRunnerVersionTests(unittest.TestCase):
     """An unknown runner version is written as NULL, never as "unknown"."""
 
@@ -3907,21 +3341,17 @@ class ResolveNemoPathTests(unittest.TestCase):
 
 
 # ── Hardening: transient vs permanent failures, retry, resume, mid-job yield ──
-# (CONTRACT §1.3 "Transient vs permanent failures" / "Resume checkpoints",
-# §1.4 arbiter_yield.)
+# (CONTRACT §1.3 "Transient vs permanent failures" / "Resume checkpoints".)
 
 
-def _pg_error(name: str) -> type[Exception]:
-    """A stand-in for a psycopg2 error class (psycopg2 is stubbed here): the
-    classifier matches by class name + module, so no real driver is needed."""
-    cls = type(name, (Exception,), {})
-    cls.__module__ = "psycopg2"
-    return cls
+def _api_down(message: str = "transport error: connection refused") -> Exception:
+    """A transient control-plane failure (TRANSIENT_DB)."""
+    return runner._ApiError(message, None, True)
 
 
-FakeOperationalError = _pg_error("OperationalError")
-FakeInterfaceError = _pg_error("InterfaceError")
-FakeIntegrityError = _pg_error("IntegrityError")
+def _api_bad_request(message: str = "HTTP 422") -> Exception:
+    """A permanent control-plane failure: the request itself is bad."""
+    return runner._ApiError(message, 422, False)
 
 
 class ClassifyFailureTests(unittest.TestCase):
@@ -3929,26 +3359,10 @@ class ClassifyFailureTests(unittest.TestCase):
         with mock.patch.object(runner, "_books_share_reachable", return_value=reachable):
             return runner._classify_failure(exc)
 
-    def test_db_connection_errors_are_transient(self) -> None:
-        self.assertEqual(self._classify(FakeOperationalError("server closed")), runner.TRANSIENT_DB)
-        self.assertEqual(self._classify(FakeInterfaceError("connection already closed")), runner.TRANSIENT_DB)
-
-    def test_db_transient_only_for_connection_sqlstates(self) -> None:
-        def op(pgcode: str | None) -> Exception:
-            e = FakeOperationalError("x")
-            e.pgcode = pgcode  # type: ignore[attr-defined]
-            return e
-
-        for code in (None, "08006", "08001", "57P01", "57P02", "57P03"):
-            with self.subTest(pgcode=code):
-                self.assertEqual(self._classify(op(code)), runner.TRANSIENT_DB)
-        for code in ("57014", "55P03", "53100"):  # statement timeout, lock timeout, disk full
-            with self.subTest(pgcode=code):
-                self.assertIsNone(self._classify(op(code)))
-
-    def test_other_db_errors_are_permanent(self) -> None:
-        self.assertIsNone(self._classify(FakeIntegrityError("duplicate key")))
-        # Same class name outside psycopg2 is not a DB error.
+    def test_control_plane_errors_follow_the_api_error(self) -> None:
+        self.assertEqual(self._classify(_api_down()), runner.TRANSIENT_DB)
+        self.assertIsNone(self._classify(_api_bad_request()))
+        # A DB driver's error class name alone is no longer special.
         self.assertIsNone(self._classify(type("OperationalError", (Exception,), {})("x")))
 
     def test_cuda_oom_by_class_name_or_message(self) -> None:
@@ -4078,9 +3492,9 @@ class WithRetriesTests(unittest.TestCase):
             runner._with_retries("t", fn)
         self.assertEqual(fn.call_count, 1)
 
-    def test_db_error_is_left_to_the_caller(self) -> None:
-        fn = mock.Mock(side_effect=FakeOperationalError("down"))
-        with self.assertRaises(FakeOperationalError):
+    def test_control_plane_error_is_left_to_the_caller(self) -> None:
+        fn = mock.Mock(side_effect=_api_down("down"))
+        with self.assertRaises(runner._ApiError):
             runner._with_retries("t", fn)
         self.assertEqual(fn.call_count, 1)
 
@@ -4314,7 +3728,7 @@ class ChunkedResumeAndYieldTests(_CheckpointDirMixin):
 
         def should_yield() -> str | None:
             asked.append(1)
-            return "held by gpu-arbiter (arbiter_yield)" if len(asked) == 2 else None
+            return "phase=analyze" if len(asked) == 2 else None
 
         model = _WindowModel()
         with self.assertRaises(runner._YieldInterrupt):
@@ -4334,7 +3748,7 @@ class ChunkedResumeAndYieldTests(_CheckpointDirMixin):
 
     def test_failing_yield_check_keeps_working(self) -> None:
         def boom() -> str:
-            raise FakeOperationalError("conn dead")
+            raise _api_down("conn dead")
 
         words, _ = self._run(_WindowModel(), self._ctx(should_yield=boom))
         self.assertEqual(len(words), 4)
@@ -4373,212 +3787,111 @@ class ChunkedResumeAndYieldTests(_CheckpointDirMixin):
             return runner._open_checkpoint(self.audio).load()
 
 
-class ParkGateArbiterYieldTests(unittest.TestCase):
-    def test_should_park_on_arbiter_yield(self) -> None:
-        self.assertTrue(runner._should_park(False, "idle", True))
-        self.assertTrue(runner._should_park(False, None, True))
-        self.assertFalse(runner._should_park(False, "transcribe", False))
-
-    def test_read_arbiter_yield_values_and_fallbacks(self) -> None:
-        class _Cur(FakeCursor):
-            def fetchone(self) -> object:
-                return self.conn.control_row
-
-        class _Conn(FakeConn):
-            def cursor(self) -> FakeCursor:
-                return _Cur(self)
-
-        self.assertTrue(runner._read_arbiter_yield(_Conn({"arbiter_yield": True}, None)))
-        self.assertTrue(runner._read_arbiter_yield(_Conn((True,), None)))
-        self.assertFalse(runner._read_arbiter_yield(_Conn(None, None)))
-        missing = _PhaseConn(raise_on="arbiter_yield")  # pre-00018 schema
-        self.assertFalse(runner._read_arbiter_yield(missing))
-        self.assertEqual(missing.rollbacks, 1)
-
-    def test_gate_parks_on_arbiter_yield_and_publishes_it(self) -> None:
-        conn = _PhaseConn()
-        provider = _RecordingProvider()
-        self.assertTrue(runner._gate_gpu(conn, provider, (False, None, "idle", True)))
-        self.assertEqual(provider.parked, 1)
-        self.assertEqual(conn.parked_stamps, [True])
-
+class MidJobParkReasonTests(unittest.TestCase):
     def test_mid_job_park_reason(self) -> None:
-        ref = runner._ConnRef(object())  # no .closed attribute: an open connection
-        with mock.patch.object(runner, "_read_gate_inputs", return_value=(False, None, "idle", True)):
-            self.assertEqual(runner._mid_job_park_reason(ref), "held by gpu-arbiter (arbiter_yield)")
-        with mock.patch.object(runner, "_read_gate_inputs", return_value=(False, None, "analyze", False)):
-            self.assertEqual(runner._mid_job_park_reason(ref), "phase=analyze")
-        with mock.patch.object(runner, "_read_gate_inputs", return_value=(True, None, "idle", False)):
-            self.assertEqual(runner._mid_job_park_reason(ref), "paused")
-        with mock.patch.object(runner, "_read_gate_inputs", return_value=(False, None, "transcribe", False)):
-            self.assertIsNone(runner._mid_job_park_reason(ref))
+        for control, want in (
+            ({"paused": False, "phase": "analyze"}, "phase=analyze"),
+            ({"paused": True, "phase": "idle"}, "paused"),
+            ({"paused": False, "phase": "transcribe"}, None),
+            # gpu-arbiter's retired yield flag no longer parks the runner.
+            ({"paused": False, "phase": "idle", "arbiterYield": True}, None),
+        ):
+            with self.subTest(control=control):
+                self.assertEqual(runner._mid_job_park_reason(StubConn(control=control)), want)
 
-    def test_mid_job_check_reconnects_a_dead_job_connection(self) -> None:
-        dead = mock.Mock(closed=1)
-        fresh = mock.Mock(closed=0)
-        seen: list[Any] = []
-
-        def inputs(conn: Any) -> tuple[bool, None, str, bool]:
-            seen.append(conn)
-            return (False, None, "analyze", False)
-
-        ref = runner._ConnRef(dead)
-        with mock.patch.object(runner, "_connect", return_value=fresh) as connect, \
-                mock.patch.object(runner, "_read_gate_inputs", side_effect=inputs):
-            self.assertEqual(runner._mid_job_park_reason(ref), "phase=analyze")
-        self.assertIs(ref.conn, fresh, "the new connection replaces the dead one")
-        self.assertEqual(seen, [fresh])
-        dead.close.assert_called_once()
-        self.assertEqual(connect.call_args.kwargs, {"connect_timeout": runner.SIDE_CONNECT_TIMEOUT_SECONDS})
-
-    def test_mid_job_check_rereads_when_the_reads_found_the_conn_dead(self) -> None:
-        conn = mock.Mock(closed=0)
-        fresh = mock.Mock(closed=0)
-        answers = iter([(False, None, "idle", False), (False, None, "idle", True)])
-
-        def inputs(c: Any) -> Any:
-            if c is conn:
-                conn.closed = 2  # psycopg2 marks it closed after the failed read
-            return next(answers)
-
-        ref = runner._ConnRef(conn)
-        with mock.patch.object(runner, "_connect", return_value=fresh), \
-                mock.patch.object(runner, "_read_gate_inputs", side_effect=inputs):
-            self.assertEqual(runner._mid_job_park_reason(ref), "held by gpu-arbiter (arbiter_yield)")
-        self.assertIs(ref.conn, fresh)
+    def test_a_failed_control_read_keeps_going(self) -> None:
+        conn = StubConn({("GET", "/control"): _api_down()})
+        self.assertIsNone(runner._mid_job_park_reason(conn))
 
 
-class _RetCursor(FakeCursor):
-    def fetchone(self) -> object:
-        if "SELECT status FROM transcription_jobs" in self.conn.last_sql:
-            return {"status": self.conn.status}
-        return super().fetchone()
+def _job_conn(**routes: Any) -> StubConn:
+    """A StubConn for job-1's write routes: keyword `release_transient`,
+    `release`, `fail`, `complete` → a reply, an exception or a list of them
+    (consumed in order)."""
+    conn = StubConn()
+    for name, reply in routes.items():
+        path = "/jobs/job-1/" + name.replace("_", "-")
+        if isinstance(reply, list):
+            replies = list(reply)
 
+            def answer(_body: Any, replies: list[Any] = replies) -> Any:
+                return replies.pop(0) if len(replies) > 1 else replies[0]
 
-class _RetConn(_ClosableConn):
-    def __init__(self, status: str = "claimed", fail_sql: str | None = None, **kw: Any) -> None:
-        super().__init__(control_row=None, job_row={"status": "pending"})
-        self.status = status
-        self.fail_sql = fail_sql
-        self.closed = False
-
-    def cursor(self) -> FakeCursor:
-        cur = _RetCursor(self)
-        if self.fail_sql is not None:
-            orig = cur.execute
-
-            def execute(sql: str, params: object = None) -> None:
-                if self.fail_sql in sql:
-                    raise FakeOperationalError("server closed the connection unexpectedly")
-                orig(sql, params)
-
-            cur.execute = execute  # type: ignore[method-assign]
-        return cur
-
-    def close(self) -> None:
-        self.closed = True
+            conn.routes[("POST", path)] = answer
+        else:
+            conn.routes[("POST", path)] = reply
+    return conn
 
 
 class ReleaseTransientTests(unittest.TestCase):
-    def test_keeps_the_attempt_records_the_error_and_fails_at_the_cap(self) -> None:
-        conn = _RetConn()
-        runner._release_job_transient(conn, "job-1", "transient io error: share gone")
-        sql, params = next((s, p) for s, p in conn.executed if "UPDATE transcription_jobs" in s)
-        self.assertNotIn("attempts - 1", sql, "a transient release must not refund the attempt")
-        self.assertIn(f"attempts >= {runner.MAX_ATTEMPTS} THEN 'failed' ELSE 'pending'", sql)
-        self.assertIn("claimed_by = %s", sql)
-        self.assertEqual(params[2:], ("job-1", runner.RUNNER_IDENTITY))
-        self.assertEqual(params[0], "transient io error: share gone")
+    def test_sends_the_error_and_logs_the_new_status(self) -> None:
+        conn = _job_conn(release_transient=(200, {"status": "failed"}))
+        with self.assertLogs(runner.log, level="WARNING") as logs:
+            runner._release_job_transient(conn, "job-1", "transient io error: share gone")
+        # The server keeps the attempt (no refund) and fails the job at the cap.
+        self.assertEqual(conn.bodies("POST", "/jobs/job-1/release-transient"),
+                         [{"runner": "runner-under-test", "error": "transient io error: share gone"}])
+        self.assertIn("now failed", "\n".join(logs.output))
 
-    def test_retries_once_on_a_fresh_connection(self) -> None:
-        dead = _RetConn(fail_sql="UPDATE transcription_jobs")
-        fresh = _RetConn()
-        with mock.patch.object(runner, "_connect", return_value=fresh):
-            runner._release_job_transient(dead, "job-1", "x")
-        self.assertTrue(any("UPDATE transcription_jobs" in s for s, _ in fresh.executed))
-        self.assertTrue(fresh.closed)
+    def test_retries_once_then_logs(self) -> None:
+        conn = _job_conn(release_transient=[_api_down(), (200, {"status": "pending"})])
+        runner._release_job_transient(conn, "job-1", "x")
+        self.assertEqual(len(conn.bodies("POST", "/jobs/job-1/release-transient")), 2)
+        both_fail = _job_conn(release_transient=_api_down())
+        with self.assertLogs(runner.log, level="ERROR"):
+            runner._release_job_transient(both_fail, "job-1", "x")  # never raises
+        self.assertEqual(len(both_fail.bodies("POST", "/jobs/job-1/release-transient")), 2)
 
 
 class MarkDoneRetryTests(unittest.TestCase):
     def setUp(self) -> None:
-        for name, value in (("_retry_wait", None), ("_has_provenance_columns", False)):
-            p = mock.patch.object(runner, name, return_value=value)
-            p.start()
-            self.addCleanup(p.stop)
+        p = mock.patch.object(runner, "_retry_wait", return_value=None)
+        p.start()
+        self.addCleanup(p.stop)
         self.result = {
             "language": "en", "duration_seconds": 1.0, "speaker_count": None,
             "segments": [], "raw_text": "",
         }
 
-    def test_reconnects_and_retries_a_db_error(self) -> None:
-        dead = _RetConn(fail_sql="INSERT INTO transcripts")
-        fresh = _RetConn(status="claimed")
-        ref = runner._ConnRef(dead)
-        with mock.patch.object(runner, "_connect", return_value=fresh):
-            runner._mark_done_with_retry(ref, "job-1", "f", "c", self.result)
-        self.assertIs(ref.conn, fresh, "the caller gets the live connection back")
-        self.assertTrue(dead.closed)
-        self.assertTrue(any("SET    status = 'done'" in s for s, _ in fresh.executed))
+    def test_retries_a_control_plane_error(self) -> None:
+        conn = _job_conn(complete=[_api_down(), (200, {"alreadyDone": False})])
+        runner._mark_done_with_retry(conn, "job-1", "f", self.result)
+        self.assertEqual(len(conn.bodies("POST", "/jobs/job-1/complete")), 2)
 
-    def test_a_commit_that_landed_is_not_written_twice(self) -> None:
-        dead = _RetConn(fail_sql="INSERT INTO transcripts")
-        landed = _RetConn(status="done")
-        ref = runner._ConnRef(dead)
-        with mock.patch.object(runner, "_connect", return_value=landed):
-            runner._mark_done_with_retry(ref, "job-1", "f", "c", self.result)
-        self.assertFalse(any("INSERT INTO transcripts" in s for s, _ in landed.executed))
-
-    def test_commit_succeeded_then_the_connection_dropped(self) -> None:
-        """The COMMIT reached the server but its reply was lost: the retry must
-        see 'done' and stop, never insert a second transcript or fail the job."""
-
-        class _LostReply(_RetConn):
-            def commit(self) -> None:
-                self.commits += 1  # applied server-side…
-                self.closed = True
-                raise FakeOperationalError("server closed the connection unexpectedly")  # …reply lost
-
-        first = _LostReply()
-        after = _RetConn(status="done")
-        ref = runner._ConnRef(first)
-        with mock.patch.object(runner, "_connect", return_value=after):
-            runner._mark_done_with_retry(ref, "job-1", "f", "c", self.result)
-        self.assertEqual(sum("INSERT INTO transcripts" in s for s, _ in first.executed), 1)
-        self.assertFalse(any("INSERT INTO transcripts" in s for s, _ in after.executed))
-        self.assertTrue(any("SELECT status FROM transcription_jobs" in s for s, _ in after.executed))
+    def test_a_write_that_landed_is_success(self) -> None:
+        """The first complete reached the server but its reply was lost: the
+        retry answers alreadyDone, which is success, never a failed job."""
+        conn = _job_conn(complete=[_api_down(), (200, {"alreadyDone": True})])
+        with self.assertLogs(runner.log, level="INFO") as logs:
+            runner._mark_done_with_retry(conn, "job-1", "f", self.result)
+        self.assertIn("already done", "\n".join(logs.output))
 
     def test_budget_is_bounded_and_other_errors_are_not_retried(self) -> None:
-        with mock.patch.object(runner, "_connect", side_effect=lambda **_kw: _RetConn(fail_sql="INSERT")), \
-                self.assertRaises(FakeOperationalError):
-            runner._mark_done_with_retry(
-                runner._ConnRef(_RetConn(fail_sql="INSERT")), "j", "f", "c", self.result
-            )
-        connect = mock.Mock()
-        with mock.patch.object(runner, "_mark_done", side_effect=FakeIntegrityError("dup")), \
-                mock.patch.object(runner, "_connect", connect), self.assertRaises(FakeIntegrityError):
-            runner._mark_done_with_retry(runner._ConnRef(_RetConn()), "j", "f", "c", self.result)
-        connect.assert_not_called()
+        conn = _job_conn(complete=_api_down())
+        with self.assertRaises(runner._ApiError):
+            runner._mark_done_with_retry(conn, "job-1", "f", self.result)
+        self.assertEqual(len(conn.bodies("POST", "/jobs/job-1/complete")),
+                         runner.RETRY_DB_ATTEMPTS + 1)
+        bad = _job_conn(complete=_api_bad_request())
+        with self.assertRaises(runner._ApiError):
+            runner._mark_done_with_retry(bad, "job-1", "f", self.result)
+        self.assertEqual(len(bad.bodies("POST", "/jobs/job-1/complete")), 1)
 
 
 class HeartbeatLoopTests(unittest.TestCase):
-    def test_reconnects_after_a_failed_open_and_a_failed_stamp(self) -> None:
+    def test_keeps_stamping_after_a_failed_stamp(self) -> None:
         stop = threading.Event()
-        good = _RetConn()
-        bad = _RetConn(fail_sql="UPDATE transcription_jobs")
-        opened: list[Any] = []
-        plan: list[Any] = [RuntimeError("db down"), bad, good]
-
-        def connect() -> Any:
-            item = plan.pop(0) if plan else good
-            if isinstance(item, Exception):
-                raise item
-            opened.append(item)
-            return item
+        conn = StubConn()
+        replies = [_api_down(), (204, None)]
+        conn.routes[("POST", "/jobs/job-1/heartbeat")] = (
+            lambda _b: replies.pop(0) if len(replies) > 1 else replies[0]
+        )
 
         def stamped() -> bool:
-            return sum("SET    updated_at = now()" in s for s, _ in good.executed) >= 2
+            return len(conn.bodies("POST", "/jobs/job-1/heartbeat")) >= 3
 
-        t = threading.Thread(target=runner._heartbeat_loop, args=(stop, "job-1", 0.001, connect))
+        t = threading.Thread(target=runner._heartbeat_loop,
+                             args=(stop, "job-1", 0.001, lambda: conn))
         t.start()
         for _ in range(2000):
             if stamped():
@@ -4586,17 +3899,15 @@ class HeartbeatLoopTests(unittest.TestCase):
             threading.Event().wait(0.001)
         stop.set()
         t.join(timeout=2)
-        self.assertTrue(stamped(), "kept stamping after reconnecting")
-        self.assertEqual(opened[:2], [bad, good])
-        self.assertTrue(bad.closed and good.closed)
+        self.assertTrue(stamped(), "kept stamping after a failed stamp")
+        self.assertFalse(t.is_alive())
 
 
 class TransientFailureMainLoopTests(_MainLoopHarness):
     """End to end through main(): transient → released (attempt kept) + loop
     backoff; permanent → failed; mid-job yield → released with a refund."""
 
-    control_row = (False, None)
-    job_row: ClassVar[dict[str, str]] = {"id": "job-1", "file_path": "A/B/01.mp3", "checksum": "abc"}
+    claim_reply = (200, {"job": _JOB_1})
 
     def setUp(self) -> None:
         super().setUp()
@@ -4614,7 +3925,6 @@ class TransientFailureMainLoopTests(_MainLoopHarness):
             mock.patch.object(runner, "_claim_job", side_effect=claim_once),
             mock.patch.object(runner, "_backoff_delay", return_value=0.0),
             mock.patch.object(runner, "_init_checkpoint_dir"),
-            mock.patch.object(runner, "_write_run_metrics"),
             mock.patch.object(runner, "_books_share_reachable", return_value=True),
         ):
             p.start()
@@ -4642,9 +3952,9 @@ class TransientFailureMainLoopTests(_MainLoopHarness):
         mark_failed.assert_not_called()
         mark_done.assert_not_called()
         delete.assert_not_called()  # the checkpoint is kept for the next claim
-        released = [s for s in self._sql() if "THEN 'failed' ELSE 'pending'" in s]
-        self.assertEqual(len(released), 1)
-        self.assertFalse(any("GREATEST(attempts - 1, 0)" in s for s in self._sql()))
+        # release-transient keeps the attempt; release (with a refund) is not used.
+        self.assertEqual(len(self._calls("POST", "/jobs/job-1/release-transient")), 1)
+        self.assertEqual(self._calls("POST", "/jobs/job-1/release"), [])
         runner._backoff_delay.assert_called_with(1, cap=runner.TRANSIENT_BACKOFF_MAX_SECONDS)
 
     def test_permanent_failure_marks_failed_and_drops_the_checkpoint(self) -> None:
@@ -4658,7 +3968,7 @@ class TransientFailureMainLoopTests(_MainLoopHarness):
         _done, mark_failed, delete = self._run(self._raise(runner._YieldInterrupt("phase=analyze")))
         mark_failed.assert_not_called()
         delete.assert_not_called()
-        self.assertTrue(any("GREATEST(attempts - 1, 0)" in s for s in self._sql()))
+        self.assertEqual(len(self._calls("POST", "/jobs/job-1/release")), 1)
         self.assertIsNone(runner._active_job)
 
     def test_success_deletes_the_checkpoint(self) -> None:
@@ -4700,7 +4010,7 @@ class TransientFailureMainLoopTests(_MainLoopHarness):
                 mock.patch.object(runner._shutdown, "wait", side_effect=stop_after_four):
             self._run(self._raise(OSError(_errno.EHOSTUNREACH, "no route")))
         self.assertEqual(self.claims, 1)
-        stamps = [s for s in self._sql() if "runner_heartbeat_at = now()" in s]
+        stamps = self._calls("POST", "/heartbeat")
         self.assertGreaterEqual(len(stamps), 4, "a liveness stamp every held cycle")
         self.assertGreaterEqual(runner._gate_gpu.call_count, 4, "the GPU gate still runs (parks for a game)")
 
@@ -4729,179 +4039,57 @@ class BooksShareReachableTests(unittest.TestCase):
                 self.assertFalse(runner._books_share_reachable())
 
 
-class _OrderConn(_RetConn):
-    """Records rollbacks and statements in one ordered log."""
-
-    def __init__(self, **kw: Any) -> None:
-        super().__init__(**kw)
-        self.log: list[str] = []
-
-    def rollback(self) -> None:
-        self.log.append("rollback")
-        super().rollback()
-
-    def cursor(self) -> FakeCursor:
-        cur = super().cursor()
-        orig = cur.execute
-
-        def execute(sql: str, params: object = None) -> None:
-            self.log.append(sql.split()[0])
-            orig(sql, params)
-
-        cur.execute = execute  # type: ignore[method-assign]
-        return cur
-
-
 class JobWriteFallbackTests(unittest.TestCase):
     """The job-row writes (_mark_failed, _release_job, _release_job_transient)
-    roll back first and fall back to a fresh connection."""
+    retry once and never raise."""
 
-    def test_mark_failed_rolls_back_an_aborted_transaction_first(self) -> None:
-        conn = _OrderConn()
-        runner._mark_failed(conn, "job-1", "CHECK violation")
-        self.assertEqual(conn.log[:2], ["rollback", "UPDATE"])
-        self.assertEqual(conn.commits, 1)
-
-    def test_release_on_a_closed_connection_uses_a_fresh_one(self) -> None:
-        dead = _RetConn()
-        dead.closed = True
-        fresh = _RetConn()
-        with mock.patch.object(runner, "_connect", return_value=fresh):
-            runner._release_job(dead, "job-1")
-        self.assertFalse(dead.executed)
-        self.assertTrue(any("GREATEST(attempts - 1, 0)" in s for s, _ in fresh.executed))
-        self.assertTrue(fresh.closed)
-
-    def test_mark_failed_falls_back_when_the_write_fails(self) -> None:
-        broken = _RetConn(fail_sql="UPDATE transcription_jobs")
-        fresh = _RetConn()
-        with mock.patch.object(runner, "_connect", return_value=fresh):
-            runner._mark_failed(broken, "job-1", "x")
-        self.assertTrue(any("SET    status = 'failed'" in s for s, _ in fresh.executed))
+    def test_mark_failed_retries_once_when_the_write_fails(self) -> None:
+        conn = _job_conn(fail=[_api_down(), (204, None)])
+        runner._mark_failed(conn, "job-1", "x")
+        self.assertEqual(conn.bodies("POST", "/jobs/job-1/fail"),
+                         [{"runner": "runner-under-test", "error": "x"}] * 2)
 
     def test_both_tries_failing_is_logged_not_raised(self) -> None:
-        with mock.patch.object(runner, "_connect", side_effect=FakeOperationalError("down")):
-            runner._release_job(_RetConn(fail_sql="UPDATE"), "job-1")  # must not raise
+        conn = _job_conn(release=_api_down())
+        with self.assertLogs(runner.log, level="ERROR"):
+            runner._release_job(conn, "job-1")  # must not raise
+        self.assertEqual(len(conn.bodies("POST", "/jobs/job-1/release")), 2)
 
 
-class ShutdownDuringDBRetryTests(_MainLoopHarness):
-    """A stop during _mark_done's reconnect backoff releases the job on a LIVE
-    connection — the job connection was closed for the retry."""
+class ShutdownDuringRetryTests(_MainLoopHarness):
+    """A stop during _mark_done's retry backoff still releases the job."""
 
-    control_row = (False, None)
-    job_row: ClassVar[dict[str, str]] = {"id": "job-1", "file_path": "A/B/01.mp3", "checksum": "abc"}
+    claim_reply = (200, {"job": _JOB_1})
 
-    def test_release_reaches_the_database(self) -> None:
-        def closing_conn() -> FakeConn:
-            conn = _RetConn()
-            conn.control_row, conn.job_row = self.control_row, self.job_row
-            self.conns.append(conn)
-            return conn
-
+    def test_release_reaches_the_server(self) -> None:
         def stop_in_backoff(_delay: float) -> None:
             runner._shutdown.set()
             raise runner._ShutdownInterrupt(0)
 
-        with mock.patch.object(runner, "_connect", side_effect=lambda **_kw: closing_conn()), \
-                mock.patch.object(runner, "_make_provider", return_value=_LoopProvider()), \
+        with mock.patch.object(runner, "_make_provider", return_value=_LoopProvider()), \
                 mock.patch.object(runner, "_resolve_audio_path") as resolve, \
-                mock.patch.object(runner, "_mark_done", side_effect=FakeOperationalError("gone")), \
+                mock.patch.object(runner, "_mark_done", side_effect=_api_down("gone")), \
                 mock.patch.object(runner, "_retry_wait", side_effect=stop_in_backoff), \
                 mock.patch.object(runner, "_init_checkpoint_dir"):
             resolve.return_value.exists.return_value = True
             runner.main()
-        job_conn = self.conns[0]
-        self.assertTrue(job_conn.closed)
-        released = [c for c in self.conns[1:] if any("GREATEST(attempts - 1, 0)" in s for s, _ in c.executed)]
-        self.assertEqual(len(released), 1, "released once, on a fresh connection")
-
-
-class HeartbeatConnectTimeoutTests(unittest.TestCase):
-    def test_default_connect_sets_a_connect_timeout(self) -> None:
-        stop = threading.Event()
-        conn = _RetConn()
-
-        def connect(**kw: Any) -> Any:
-            stop.set()
-            return conn
-
-        with mock.patch.object(runner, "_connect", side_effect=connect) as c:
-            runner._heartbeat_loop(stop, "job-1", interval=0.001)
-        self.assertEqual(c.call_args.kwargs, {"connect_timeout": runner.SIDE_CONNECT_TIMEOUT_SECONDS})
+        self.assertEqual(len(self._calls("POST", "/jobs/job-1/release")), 1, "released once")
 
 
 class ClaimGuardTests(unittest.TestCase):
-    """_mark_done / _mark_failed only ever write a row this runner still holds."""
-
     result: ClassVar[dict[str, Any]] = {
         "language": "en", "duration_seconds": 1.0, "speaker_count": None,
         "segments": [], "raw_text": "",
     }
 
-    def _conn(self, rowcount: int) -> Any:
-        conn = _OrderConn()
-        orig = conn.cursor
-
-        def cursor() -> Any:
-            cur = orig()
-            cur.rowcount = rowcount
-            return cur
-
-        conn.cursor = cursor  # type: ignore[method-assign]
-        return conn
-
-    def test_done_update_is_guarded_on_the_claim(self) -> None:
-        conn = self._conn(1)
-        with mock.patch.object(runner, "_has_provenance_columns", return_value=False):
-            runner._mark_done(conn, "job-1", "f", "c", self.result)
-        sql, params = next((s, p) for s, p in conn.executed if "SET    status = 'done'" in s)
-        self.assertIn("status = 'claimed' AND claimed_by = %s", sql)
-        self.assertEqual(params, ("job-1", runner.RUNNER_IDENTITY))
-        self.assertEqual(conn.commits, 1)
-
-    def test_inserts_ignore_a_replayed_job_id(self) -> None:
-        for prov in (False, True):
-            conn = self._conn(1)
-            with self.subTest(provenance=prov), \
-                    mock.patch.object(runner, "_has_provenance_columns", return_value=prov):
-                runner._mark_done(conn, "job-1", "f", "c", self.result)
-                ins = next(s for s, _ in conn.executed if "INSERT INTO transcripts" in s)
-                self.assertIn("ON CONFLICT (job_id) DO NOTHING", ins)
-
-    def test_unmatched_update_on_a_done_job_is_success(self) -> None:
-        conn = self._conn(0)
-        conn.status = "done"
-        with mock.patch.object(runner, "_has_provenance_columns", return_value=False):
-            runner._mark_done(conn, "job-1", "f", "c", self.result)  # no _ClaimLost
-
-    def test_lost_claim_rolls_back_the_transcript_and_raises(self) -> None:
-        conn = self._conn(0)
-        with mock.patch.object(runner, "_has_provenance_columns", return_value=False), \
-                self.assertRaises(runner._ClaimLost):
-            runner._mark_done(conn, "job-1", "f", "c", self.result)
-        # INSERT, UPDATE, then rollback (the INSERT goes with it) before the
-        # status read; the only commit is that read's own.
-        upd = conn.log.index("UPDATE")
-        self.assertEqual(conn.log[upd + 1 : upd + 3], ["rollback", "SELECT"])
-        self.assertEqual(conn.commits, 1)
-
     def test_lost_claim_is_not_retried(self) -> None:
-        with mock.patch.object(runner, "_mark_done", side_effect=runner._ClaimLost("gone")), \
-                mock.patch.object(runner, "_connect") as connect, self.assertRaises(runner._ClaimLost):
-            runner._mark_done_with_retry(runner._ConnRef(_RetConn()), "j", "f", "c", self.result)
-        connect.assert_not_called()
-
-    def test_failed_update_is_guarded_on_the_claim(self) -> None:
-        conn = _RetConn()
-        runner._mark_failed(conn, "job-1", "bad audio")
-        sql, params = next((s, p) for s, p in conn.executed if "SET    status = 'failed'" in s)
-        self.assertIn("status = 'claimed' AND claimed_by = %s", sql)
-        self.assertEqual(params, ("bad audio", "job-1", runner.RUNNER_IDENTITY))
+        with mock.patch.object(runner, "_mark_done", side_effect=runner._ClaimLost("gone")) as md, \
+                self.assertRaises(runner._ClaimLost):
+            runner._mark_done_with_retry(StubConn(), "j", "f", self.result)
+        md.assert_called_once()
 
 
 class ClaimLostMainLoopTests(_MainLoopHarness):
-    control_row = (False, None)
-    job_row: ClassVar[dict[str, str]] = {"id": "job-1", "file_path": "A/B/01.mp3", "checksum": "abc"}
 
     def test_lost_claim_leaves_the_row_and_the_checkpoint(self) -> None:
         claims = [0]
@@ -4911,7 +4099,7 @@ class ClaimLostMainLoopTests(_MainLoopHarness):
             if claims[0] > 1:
                 runner._shutdown.set()
                 return None
-            return dict(self.job_row)
+            return {"id": "job-1", "file_path": "A/B/01.mp3", "checksum": "abc"}
 
         with mock.patch.object(runner, "_make_provider", return_value=_LoopProvider()), \
                 mock.patch.object(runner, "_claim_job", side_effect=claim_once), \
@@ -4951,77 +4139,7 @@ class ShareProbeTimeoutTests(unittest.TestCase):
 
 
 class ReviewRound3Tests(unittest.TestCase):
-    """RealDictCursor rows, reconnect budget, fingerprint, heartbeat claim guard."""
-
-    def test_provenance_probe_reads_a_realdict_row(self) -> None:
-        class _Cur(FakeCursor):
-            def fetchone(self) -> object:
-                return {"count": 4}  # what RealDictCursor returns; row[0] is a KeyError
-
-        class _Conn(FakeConn):
-            def cursor(self) -> FakeCursor:
-                return _Cur(self)
-
-        with mock.patch.object(runner, "_PROVENANCE_COLUMNS", None):
-            self.assertTrue(runner._has_provenance_columns(_Conn(None, None)))
-        with mock.patch.object(runner, "_PROVENANCE_COLUMNS", None):
-            self.assertFalse(runner._has_provenance_columns(FakeConn(None, None)))  # no row
-
-    @unittest.skipUnless(
-        importlib.machinery.PathFinder.find_spec("psycopg2"),
-        "needs a real psycopg2: the subprocess uses a real RealDictRow",
-    )
-    def test_provenance_probe_with_a_real_realdictrow(self) -> None:
-        """The exact row type _connect()'s RealDictCursor returns, in a
-        subprocess where psycopg2 is real (it is stubbed in this process)."""
-        import subprocess as _sp
-
-        script = (
-            "import importlib.util, sys\n"
-            "import psycopg2.extras as x\n"
-            "spec = importlib.util.spec_from_file_location('r', sys.argv[1])\n"
-            "r = importlib.util.module_from_spec(spec); spec.loader.exec_module(r)\n"
-            "row = x.RealDictRow(); row['count'] = 4\n"
-            "try:\n    row[0]\nexcept KeyError:\n    pass\n"
-            "else:\n    sys.exit('RealDictRow[0] unexpectedly worked')\n"
-            "class Cur:\n"
-            "    def __enter__(self): return self\n"
-            "    def __exit__(self, *a): return None\n"
-            "    def execute(self, *a): pass\n"
-            "    def fetchone(self): return row\n"
-            "class Conn:\n"
-            "    def cursor(self): return Cur()\n"
-            "assert r._has_provenance_columns(Conn()) is True\n"
-            "print('ok')\n"
-        )
-        env = {**os.environ, "DATABASE_URL": "postgres://t@localhost/t"}
-        out = _sp.run(
-            [sys.executable, "-c", script, str(_RUNNER_PATH)],
-            capture_output=True, text=True, env=env, timeout=60, check=False,
-        )
-        self.assertEqual(out.returncode, 0, out.stderr)
-        self.assertIn("ok", out.stdout)
-
-    def test_a_failed_reconnect_costs_one_try(self) -> None:
-        result = {"language": "en", "duration_seconds": 1.0, "speaker_count": None,
-                  "segments": [], "raw_text": ""}
-        good = _RetConn()
-        plan: list[Any] = [FakeOperationalError("still down"), good]
-
-        def connect(**kw: Any) -> Any:
-            self.assertEqual(kw, {"connect_timeout": runner.SIDE_CONNECT_TIMEOUT_SECONDS})
-            item = plan.pop(0)
-            if isinstance(item, Exception):
-                raise item
-            return item
-
-        ref = runner._ConnRef(_RetConn(fail_sql="INSERT INTO transcripts"))
-        with mock.patch.object(runner, "_retry_wait") as wait, \
-                mock.patch.object(runner, "_has_provenance_columns", return_value=False), \
-                mock.patch.object(runner, "_connect", side_effect=connect):
-            runner._mark_done_with_retry(ref, "job-1", "f", "c", result)
-        self.assertEqual(wait.call_count, 2, "insert failure + failed reconnect = two tries")
-        self.assertIs(ref.conn, good)
+    """Checkpoint fingerprint, heartbeat claim loss."""
 
     def test_fingerprint_covers_checksum_and_model_weights(self) -> None:
         with tempfile.TemporaryDirectory() as d:
@@ -5035,27 +4153,12 @@ class ReviewRound3Tests(unittest.TestCase):
             other = runner._JobContext("j", "/books/a.m4b", checksum="bbb")
             self.assertNotEqual(runner._checkpoint_fingerprint(other, audio), fp)
 
-    def test_heartbeat_is_guarded_and_reports_a_lost_claim(self) -> None:
-        class _Cur(FakeCursor):
-            rowcount = 0
-
-        class _Conn(FakeConn):
-            def cursor(self) -> FakeCursor:
-                return _Cur(self)
-
-        conn = _Conn(None, None)
-        self.assertIsNone(runner._heartbeat(conn, "job-1"))
-        sql, params = conn.executed[0]
-        self.assertIn("claimed_by = %s", sql)
-        self.assertEqual(params, ("job-1", runner.RUNNER_IDENTITY))
-        self.assertTrue(runner._heartbeat(FakeConn(None, None), "job-1"))
-
     def test_lost_claim_stops_the_heartbeat_and_flags_the_job(self) -> None:
         stop = threading.Event()
         ctx = runner._JobContext("job-1", "f")
         with mock.patch.object(runner, "_active_job", ctx), \
                 mock.patch.object(runner, "_heartbeat", return_value=None) as hb:
-            runner._heartbeat_loop(stop, "job-1", 0.001, lambda: _RetConn())  # returns by itself
+            runner._heartbeat_loop(stop, "job-1", 0.001, StubConn)  # returns by itself
         self.assertEqual(hb.call_count, 1, "no further stamps after a lost claim")
         self.assertTrue(ctx.claim_lost.is_set())
 
@@ -5137,15 +4240,16 @@ class _APITestCase(unittest.TestCase):
 
 
 class TransportConfigTests(unittest.TestCase):
-    """Mode selection: both → HTTP, neither → DB (unchanged), one → error."""
+    """Transport config: both → the API, neither → unset (main() refuses to
+    start), exactly one or a malformed value → error at import."""
 
-    def test_both_set_selects_http_and_strips_the_trailing_slash(self) -> None:
+    def test_both_set_returns_the_pair_and_strips_the_trailing_slash(self) -> None:
         url, token = runner._transport_config(
             {"EARMARK_API_URL": " https://earmark.example/ ", "EARMARK_RUNNER_TOKEN": "t"}
         )
         self.assertEqual((url, token), ("https://earmark.example", "t"))
 
-    def test_neither_set_is_db_mode(self) -> None:
+    def test_neither_set_is_unset_not_an_import_error(self) -> None:
         self.assertEqual(runner._transport_config({}), (None, None))
         self.assertEqual(
             runner._transport_config({"EARMARK_API_URL": " ", "EARMARK_RUNNER_TOKEN": ""}),
@@ -5220,54 +4324,79 @@ class TransportConfigTests(unittest.TestCase):
             ("https://e.example", printable),
         )
 
-    def test_module_imported_in_db_mode(self) -> None:
-        self.assertFalse(runner.API_MODE)
-        self.assertEqual(runner.DATABASE_URL, os.environ["DATABASE_URL"])
+    def test_module_imports_with_the_transport_unset(self) -> None:
+        # The test process imported runner with neither variable set.
+        self.assertIsNone(runner.EARMARK_API_URL)
+        self.assertIsNone(runner.EARMARK_RUNNER_TOKEN)
 
-    def test_connect_returns_an_api_conn_in_http_mode(self) -> None:
-        with mock.patch.object(runner, "API_MODE", True), \
-                mock.patch.object(runner, "EARMARK_API_URL", "https://e.example"), \
-                mock.patch.object(runner, "EARMARK_RUNNER_TOKEN", _TOKEN), \
-                mock.patch.object(runner.psycopg2, "connect", create=True) as pg:
-            conn = runner._connect(connect_timeout=10)
-        pg.assert_not_called()
+    def test_connect_returns_an_api_conn(self) -> None:
+        with mock.patch.object(runner, "EARMARK_API_URL", "https://e.example"), \
+                mock.patch.object(runner, "EARMARK_RUNNER_TOKEN", _TOKEN):
+            conn = runner._connect()
         self.assertIsInstance(conn, runner._ApiConn)
         self.assertEqual(conn.identity, runner.RUNNER_IDENTITY)
         self.assertNotIn(_TOKEN, repr(conn))
-        # The plumbing's connection surface.
-        self.assertFalse(runner._conn_closed(conn))
-        conn.commit()
-        conn.rollback()
-        conn.close()
-        self.assertTrue(runner._conn_closed(conn))
 
-    @unittest.skipUnless(
-        importlib.machinery.PathFinder.find_spec("psycopg2"),
-        "needs a real psycopg2: the subprocess imports runner.py unstubbed",
-    )
-    def test_startup_and_self_check_by_mode(self) -> None:
+    def test_connect_refuses_an_unset_transport(self) -> None:
+        for url, token in ((None, None), ("https://e.example", None), (None, _TOKEN)):
+            with self.subTest(url=url, token=token), \
+                    mock.patch.object(runner, "EARMARK_API_URL", url), \
+                    mock.patch.object(runner, "EARMARK_RUNNER_TOKEN", token), \
+                    self.assertRaises(SystemExit) as cm:
+                runner._connect()
+            self.assertIn("EARMARK_API_URL", str(cm.exception.code))
+            self.assertIn("EARMARK_RUNNER_TOKEN", str(cm.exception.code))
+
+    def test_main_fails_fast_without_the_transport(self) -> None:
+        # Before anything else: no provider load, no log ring, no connection.
+        with mock.patch.object(runner, "EARMARK_API_URL", None), \
+                mock.patch.object(runner, "EARMARK_RUNNER_TOKEN", None), \
+                mock.patch.object(runner, "_make_provider") as make, \
+                mock.patch.object(runner, "_install_log_ring") as ring, \
+                mock.patch.object(runner, "_connect") as connect, \
+                self.assertRaises(SystemExit) as cm:
+            runner.main()
+        msg = str(cm.exception.code)
+        self.assertIn("EARMARK_API_URL", msg)
+        self.assertIn("EARMARK_RUNNER_TOKEN", msg)
+        make.assert_not_called()
+        ring.assert_not_called()
+        connect.assert_not_called()
+
+    def test_startup_import_and_self_check(self) -> None:
         import subprocess as _sp
 
         base = {k: v for k, v in os.environ.items()
-                if k not in ("DATABASE_URL", "EARMARK_API_URL", "EARMARK_RUNNER_TOKEN")}
+                if k not in ("DATABASE_URL", "EARMARK_API_URL", "EARMARK_RUNNER_TOKEN",
+                             "EARMARK_API_ALLOW_HTTP")}
 
-        def self_check(**env: str) -> Any:
+        def run(args: list[str], **env: str) -> Any:
             return _sp.run(
-                [sys.executable, str(_RUNNER_PATH), "--self-check"],
-                capture_output=True, text=True, env={**base, **env}, timeout=60, check=False,
+                [sys.executable, *args], capture_output=True, text=True,
+                env={**base, **env}, timeout=60, check=False,
             )
 
-        one = self_check(EARMARK_API_URL="https://e.example", DATABASE_URL="postgres://t@h/t")
-        self.assertNotEqual(one.returncode, 0)
-        self.assertIn("EARMARK_RUNNER_TOKEN", one.stderr)
-        # HTTP mode: DATABASE_URL is not required.
-        both = self_check(EARMARK_API_URL="https://e.example", EARMARK_RUNNER_TOKEN="t")
-        self.assertEqual(both.returncode, 0, both.stderr)
-        # DB mode still requires DATABASE_URL, exactly as before.
+        def self_check(**env: str) -> Any:
+            return run([str(_RUNNER_PATH), "--self-check"], **env)
+
+        # A bare import needs neither variable, and no psycopg2 (nothing is
+        # stubbed in the subprocess).
+        imp = run(["-c", "import runner; print(runner.EARMARK_API_URL)"],
+                  PYTHONPATH=str(_RUNNER_PATH.parent))
+        self.assertEqual(imp.returncode, 0, imp.stderr)
+        self.assertEqual(imp.stdout.strip(), "None")
+        # Starting without the transport fails, naming both variables.
         neither = self_check()
         self.assertNotEqual(neither.returncode, 0)
-        self.assertIn("DATABASE_URL", neither.stderr)
-        self.assertEqual(self_check(DATABASE_URL="postgres://t@h/t").returncode, 0)
+        self.assertIn("EARMARK_API_URL", neither.stderr)
+        self.assertIn("EARMARK_RUNNER_TOKEN", neither.stderr)
+        # DATABASE_URL is not a substitute.
+        self.assertNotEqual(self_check(DATABASE_URL="postgres://t@h/t").returncode, 0)
+        one = self_check(EARMARK_API_URL="https://e.example")
+        self.assertNotEqual(one.returncode, 0)
+        self.assertIn("EARMARK_RUNNER_TOKEN", one.stderr)
+        both = self_check(EARMARK_API_URL="https://e.example", EARMARK_RUNNER_TOKEN="t")
+        self.assertEqual(both.returncode, 0, both.stderr)
         # http:// fails startup without the opt-in, never echoing the URL.
         plain = self_check(EARMARK_API_URL="http://e.example/s3cret-path", EARMARK_RUNNER_TOKEN="t")
         self.assertNotEqual(plain.returncode, 0)
@@ -5324,8 +4453,8 @@ class ApiRequestTests(_APITestCase):
     def test_status_errors_classify_by_code_not_body(self) -> None:
         # Permanent ONLY when the request itself is bad (400/413/422).
         # Everything else — a redirect (never followed), auth, a
-        # missing/unsupported route mid-rollout, 5xx — is TRANSIENT_DB, like a
-        # rotated DB password in direct-Postgres mode.
+        # missing/unsupported route mid-rollout, 5xx — is TRANSIENT_DB: the
+        # control plane is unavailable, the job is not at fault.
         html = b"<html><body>Bad Gateway</body></html>"  # a reverse proxy's custom error page
         cases = [
             (502, html, runner.TRANSIENT_DB),
@@ -5362,7 +4491,7 @@ class ApiRequestTests(_APITestCase):
                 self.api.route("GET", "/jobs/j1", (status, {"error": "x"}))
                 with self.assertLogs(runner.log, "WARNING") as logs, \
                         self.assertRaises(runner._ApiError) as cm:
-                    runner._job_status(self.conn, "j1")
+                    self.conn.request("GET", "/jobs/j1")
                 for text in (str(cm.exception), "\n".join(logs.output)):
                     self.assertIn("EARMARK_RUNNER_TOKEN", text)
                     self.assertIn("RUNNER_API_TOKEN", text)
@@ -5374,7 +4503,7 @@ class ApiRequestTests(_APITestCase):
             port = s.getsockname()[1]
         dead = runner._ApiConn(f"http://127.0.0.1:{port}", _TOKEN, "r")
         with self.assertRaises(runner._ApiError) as cm:
-            runner._job_status(dead, "j1")
+            dead.request("GET", "/jobs/j1")
         self.assertIsNone(cm.exception.status)
         self.assertTrue(cm.exception.transient)
         self.assertEqual(runner._classify_failure(cm.exception), runner.TRANSIENT_DB)
@@ -5410,14 +4539,14 @@ class ApiRequestTests(_APITestCase):
     def test_unreadable_2xx_body_is_transient(self) -> None:
         self.api.route("GET", "/jobs/j1", (200, b"<html>truncated"))
         with self.assertRaises(runner._ApiError) as cm:
-            runner._job_status(self.conn, "j1")
+            self.conn.request("GET", "/jobs/j1")
         self.assertTrue(cm.exception.transient)
 
-    def test_job_status(self) -> None:
+    def test_allowed_statuses_are_returned_not_raised(self) -> None:
         self.api.route("GET", "/jobs/j1", (200, {"id": "j1", "status": "done"}))
-        self.assertEqual(runner._job_status(self.conn, "j1"), "done")
+        self.assertEqual(self.conn.request("GET", "/jobs/j1"), (200, {"id": "j1", "status": "done"}))
         self.api.route("GET", "/jobs/j2", (404, {"error": "not found"}))
-        self.assertIsNone(runner._job_status(self.conn, "j2"))
+        self.assertEqual(self.conn.request("GET", "/jobs/j2", allow=(404,))[0], 404)
 
     def test_environment_proxies_are_ignored(self) -> None:
         # The bearer token must never travel through a proxy: with a (dead)
@@ -5430,7 +4559,7 @@ class ApiRequestTests(_APITestCase):
         self.api.route("GET", "/jobs/j1", (200, {"id": "j1", "status": "claimed"}))
         with mock.patch.dict(os.environ, env):
             conn = self.api.conn()  # proxies are read when the opener is built
-            self.assertEqual(runner._job_status(conn, "j1"), "claimed")
+            self.assertEqual(conn.request("GET", "/jobs/j1")[1]["status"], "claimed")
         self.assertEqual(len(self.api.requests), 1)
 
     def test_ssl_context_is_built_once_and_lazily(self) -> None:
@@ -5443,58 +4572,50 @@ class ApiRequestTests(_APITestCase):
                 runner._ApiConn("https://e.example", _TOKEN, "r")
             self.assertEqual(cdc.call_count, 1)
 
-    def test_provenance_columns_are_assumed_and_cursor_is_refused(self) -> None:
-        self.assertTrue(runner._has_provenance_columns(self.conn))
-        with self.assertRaises(TypeError):
-            self.conn.cursor()
+    def test_conn_has_no_db_cursor(self) -> None:
+        self.assertFalse(hasattr(self.conn, "cursor"))
 
 
 class ApiControlTests(_APITestCase):
     CONTROL: ClassVar[dict[str, Any]] = {
-        "paused": True, "runLimit": 3, "phase": "analyze", "arbiterYield": True,
+        "paused": True, "runLimit": 3, "phase": "analyze",
         "pendingWork": True, "desiredRunnerVersion": "v9.9.9", "runnerUpdateState": "requested",
         "gpuParked": None, "futureField": {"ignored": True},
     }
 
     def test_gate_inputs_come_from_one_control_read(self) -> None:
         self.api.route("GET", "/control", (200, self.CONTROL))
-        self.assertEqual(runner._read_gate_inputs(self.conn), (True, 3, "analyze", True))
+        self.assertEqual(runner._read_gate_inputs(self.conn), (True, 3, "analyze"))
         self.assertEqual(len(self.api.requests), 1)
         self.assertEqual(self.api.last()["method"], "GET")
         self.assertIsNone(self.api.last()["body"])
-        self.assertEqual(runner._control_values(runner._read_control_row(self.conn)), (True, 3))
-        self.assertEqual(runner._read_phase(self.conn), "analyze")
-        self.assertTrue(runner._read_arbiter_yield(self.conn))
         self.assertTrue(runner._pending_work_exists(self.conn))
-        self.assertEqual(runner._read_update_request(self.conn), ("v9.9.9", "requested"))
 
-    def test_update_source_is_read_from_control(self) -> None:
+    def test_update_source_values(self) -> None:
         # desiredRunnerVersionSource (migration 00021) is informational: the
         # two owners pass through, anything else — absent (an older server),
-        # null, an unknown token, a failed read — is None.
+        # null, an unknown token — is None.
         for value, want in (("follow", "follow"), ("operator", "operator"),
                             (None, None), ("someone", None), (7, None)):
             with self.subTest(value=value):
-                self.api.route("GET", "/control", (200, {**self.CONTROL, "desiredRunnerVersionSource": value}))
-                self.assertEqual(runner._read_update_source(self.conn), want)
-        self.api.route("GET", "/control", (200, self.CONTROL))  # field absent
-        self.assertIsNone(runner._read_update_source(self.conn))
-        self.api.route("GET", "/control", (500, {"error": "x"}))
-        self.assertIsNone(runner._read_update_source(self.conn))
+                self.assertEqual(runner._update_source(value), want)
 
     def test_null_phase_and_run_limit(self) -> None:
         self.api.route("GET", "/control", (200, {**self.CONTROL, "phase": None, "runLimit": None,
-                                                 "paused": False, "arbiterYield": False}))
-        self.assertEqual(runner._read_gate_inputs(self.conn), (False, None, "idle", False))
+                                                 "paused": False}))
+        self.assertEqual(runner._read_gate_inputs(self.conn), (False, None, "idle"))
+
+    def test_retired_arbiter_yield_field_is_ignored(self) -> None:
+        # An older server still sends arbiterYield; it no longer gates anything.
+        self.api.route("GET", "/control", (200, {**self.CONTROL, "paused": False, "phase": "idle",
+                                                 "arbiterYield": True}))
+        self.assertEqual(runner._read_gate_inputs(self.conn), (False, 3, "idle"))
 
     def test_control_errors_degrade_to_safe_defaults(self) -> None:
         for status in (500, 401, 404):
             with self.subTest(status=status):
                 self.api.route("GET", "/control", (status, {"error": "x"}))
-                self.assertEqual(runner._read_gate_inputs(self.conn), (False, None, "idle", False))
-                self.assertIsNone(runner._read_control_row(self.conn))
-                self.assertFalse(runner._read_arbiter_yield(self.conn))
-                self.assertEqual(runner._read_update_request(self.conn), (None, None))
+                self.assertEqual(runner._read_gate_inputs(self.conn), (False, None, "idle"))
                 # pending work re-raises, so keep-awake treats it as a failure.
                 with self.assertRaises(runner._ApiError):
                     runner._pending_work_exists(self.conn)
@@ -5516,7 +4637,7 @@ class ApiControlTests(_APITestCase):
                     runner._read_gate_inputs(self.conn, strict=True)
                 self.assertEqual(runner._classify_failure(cm.exception), runner.TRANSIENT_DB)
         self.api.route("GET", "/control", (200, self.CONTROL))
-        self.assertEqual(runner._read_gate_inputs(self.conn, strict=True), (True, 3, "analyze", True))
+        self.assertEqual(runner._read_gate_inputs(self.conn, strict=True), (True, 3, "analyze"))
 
     def test_keep_awake_releases_on_control_failure(self) -> None:
         self.api.route("GET", "/control", (502, b"<html>"))
@@ -5527,13 +4648,13 @@ class ApiControlTests(_APITestCase):
 
 
 class ApiSelfUpdateTests(_APITestCase):
-    """HTTP API mode: _maybe_self_update takes desired version, state AND phase
+    """_maybe_self_update takes desired version, state AND phase
     from ONE control document, and never treats a failed read — or a document
     without a phase — as 'idle' (that would re-exec and load the model onto a
     GPU the eval judge owns)."""
 
     REQUESTED: ClassVar[dict[str, Any]] = {
-        "paused": False, "runLimit": None, "phase": "idle", "arbiterYield": False,
+        "paused": False, "runLimit": None, "phase": "idle",
         "pendingWork": False, "desiredRunnerVersion": "v2.0.0", "runnerUpdateState": "requested",
     }
 
@@ -5833,11 +4954,9 @@ class ApiJobWriteTests(_APITestCase):
         self.assertEqual(req["path"], f"/api/v1/asr/jobs/{self.JOB}/fail")
         self.assertEqual(req["body"], {"runner": "runner-under-test", "error": "bad audio"})
 
-    def test_job_write_retries_once_on_a_fresh_conn(self) -> None:
+    def test_job_write_retries_once(self) -> None:
         self.api.route("POST", f"/jobs/{self.JOB}/fail", (502, b"<html>"), (200, {"failed": True}))
-        with mock.patch.object(runner, "_connect", side_effect=lambda **kw: self.api.conn()) as c:
-            runner._mark_failed(self.conn, self.JOB, "bad audio")
-        c.assert_called_once()
+        runner._mark_failed(self.conn, self.JOB, "bad audio")
         self.assertEqual(len(self.api.requests), 2)
 
 
@@ -5871,7 +4990,7 @@ class ApiMarkDoneTests(_APITestCase):
         self.api.route("POST", self.path(), self.done())
         with mock.patch.object(runner, "_ASR_MODEL_SHA256", "f" * 64), \
                 mock.patch.object(runner, "RUNNER_VERSION", "v1.2.3"):
-            runner._mark_done(self.conn, self.JOB, "/books/A/b.m4b", "ck", self.result())
+            runner._mark_done(self.conn, self.JOB, "/books/A/b.m4b", self.result())
         req = self.api.last()
         self.assertEqual(req["path"], "/api/v1/asr" + self.path())
         body = req["body"]
@@ -5915,68 +5034,55 @@ class ApiMarkDoneTests(_APITestCase):
         self.api.route("POST", self.path(), self.done())
         bad = self.result(segments=[{"start": float("nan"), "end": 1.0, "text": "x"}])
         with self.assertRaises(ValueError) as cm:
-            runner._mark_done(self.conn, self.JOB, "f", "c", bad)
+            runner._mark_done(self.conn, self.JOB, "f", bad)
         self.assertIsNone(runner._classify_failure(cm.exception))
         self.assertEqual(self.api.requests, [], "nothing sent")
 
     def test_complete_already_done_is_success(self) -> None:
         self.api.route("POST", self.path(), self.done(alreadyDone=True))
         with self.assertLogs(runner.log, "INFO") as logs:
-            runner._mark_done(self.conn, self.JOB, "f", "c", self.result())
+            runner._mark_done(self.conn, self.JOB, "f", self.result())
         self.assertIn("already done", "\n".join(logs.output))
 
     def test_complete_409_is_claim_lost(self) -> None:
         self.api.route("POST", self.path(), (409, {"error": "claim lost"}))
         with self.assertRaises(runner._ClaimLost):
-            runner._mark_done(self.conn, self.JOB, "f", "c", self.result())
+            runner._mark_done(self.conn, self.JOB, "f", self.result())
 
     def test_complete_503_then_200_is_retried_and_succeeds(self) -> None:
         self.api.route("POST", self.path(), (503, b"<html>Service Unavailable</html>"),
                        self.done())
-        self.api.route("GET", f"/jobs/{self.JOB}", (200, {"id": self.JOB, "status": "claimed"}))
-        ref = runner._ConnRef(self.conn)
-        with mock.patch.object(runner, "_backoff_delay", return_value=0.0), \
-                mock.patch.object(runner, "_connect", side_effect=lambda **kw: self.api.conn()):
-            runner._mark_done_with_retry(ref, self.JOB, "f", "c", self.result())
+        with mock.patch.object(runner, "_backoff_delay", return_value=0.0):
+            runner._mark_done_with_retry(self.conn, self.JOB, "f", self.result())
         self.assertEqual(
             [(r["method"], r["path"].rsplit("/", 1)[-1]) for r in self.api.requests],
-            [("POST", "complete"), ("GET", self.JOB), ("POST", "complete")],
+            [("POST", "complete"), ("POST", "complete")],
         )
-        self.assertIsInstance(ref.conn, runner._ApiConn)
-        self.assertIsNot(ref.conn, self.conn, "a fresh handle after the transient error")
 
-    def test_complete_retry_stops_when_the_first_write_landed(self) -> None:
-        self.api.route("POST", self.path(), (504, b"<html>"))
-        self.api.route("GET", f"/jobs/{self.JOB}", (200, {"id": self.JOB, "status": "done"}))
-        ref = runner._ConnRef(self.conn)
-        with mock.patch.object(runner, "_backoff_delay", return_value=0.0), \
-                mock.patch.object(runner, "_connect", side_effect=lambda **kw: self.api.conn()):
-            runner._mark_done_with_retry(ref, self.JOB, "f", "c", self.result())
-        self.assertEqual([r["method"] for r in self.api.requests], ["POST", "GET"])
+    def test_complete_retry_after_a_landed_write_is_already_done(self) -> None:
+        # The first write landed but its response was lost: the retry is
+        # answered alreadyDone, which is success.
+        self.api.route("POST", self.path(), (504, b"<html>"), self.done(alreadyDone=True))
+        with mock.patch.object(runner, "_backoff_delay", return_value=0.0):
+            runner._mark_done_with_retry(self.conn, self.JOB, "f", self.result())
+        self.assertEqual([r["method"] for r in self.api.requests], ["POST", "POST"])
 
     def test_complete_400_is_permanent_and_not_retried(self) -> None:
         self.api.route("POST", self.path(), (400, {"error": "segments must be an array"}))
-        ref = runner._ConnRef(self.conn)
         with self.assertRaises(runner._ApiError) as cm:
-            runner._mark_done_with_retry(ref, self.JOB, "f", "c", self.result())
+            runner._mark_done_with_retry(self.conn, self.JOB, "f", self.result())
         self.assertIsNone(runner._classify_failure(cm.exception))
         self.assertEqual(len(self.api.requests), 1)
 
-    def test_write_run_metrics_is_a_no_op(self) -> None:
-        # Not a swallowed failure (the SQL path would hit cursor() and warn).
-        with self.assertNoLogs(runner.log, "WARNING"):
-            runner._write_run_metrics(self.conn, self.JOB, self.result())
-        self.assertEqual(self.api.requests, [])
-
     def test_unserializable_metrics_are_dropped_not_the_transcript(self) -> None:
         self.api.route("POST", self.path(), self.done())
-        runner._mark_done(self.conn, self.JOB, "f", "c", self.result(caps_applied={"x": object()}))
+        runner._mark_done(self.conn, self.JOB, "f", self.result(caps_applied={"x": object()}))
         self.assertIsNone(self.api.last()["body"]["metrics"])
 
 
 class _ParkedLoopProvider(_RecordingProvider):
     """A provider main() can drive (load/capabilities) that records park and
-    unpark calls; it starts parked, as during an arbiter yield."""
+    unpark calls; it starts parked, as during an analyze phase."""
 
     def load(self) -> None:
         pass
@@ -5986,7 +5092,7 @@ class _ParkedLoopProvider(_RecordingProvider):
 
 
 class ApiMainLoopTests(unittest.TestCase):
-    """main() in HTTP API mode against the fake server, for the behaviours that
+    """main() against the fake server, for the behaviours that
     only show at the loop level (an outage must not unpark the GPU; an auth
     failure on complete must not throw a finished job away)."""
 
@@ -6008,10 +5114,9 @@ class ApiMainLoopTests(unittest.TestCase):
             return True
 
         for p in (
-            mock.patch.object(runner, "API_MODE", True),
             mock.patch.object(runner, "EARMARK_API_URL", self.api.url.rstrip("/")),
             mock.patch.object(runner, "EARMARK_RUNNER_TOKEN", _TOKEN),
-            mock.patch.object(runner, "_connect", side_effect=lambda **kw: self.api.conn()),
+            mock.patch.object(runner, "_connect", side_effect=lambda: self.api.conn()),
             mock.patch.object(runner, "_maybe_self_update", return_value=False),
             mock.patch.object(runner, "_init_checkpoint_dir"),
             mock.patch.object(runner, "_keep_awake", self.keep_awake),
@@ -6031,8 +5136,8 @@ class ApiMainLoopTests(unittest.TestCase):
         return [r["path"] for r in self.api.requests if method in (None, r["method"])]
 
     def test_control_outage_neither_unparks_nor_claims(self) -> None:
-        # The model is parked (arbiter yield); then the control plane goes down.
-        # A degraded read would say "not paused, idle, no yield" and unpark.
+        # The model is parked (analyze phase); then the control plane goes down.
+        # A degraded read would say "not paused, idle" and unpark.
         self.api.route("GET", "/control", (502, b"<html>Bad Gateway</html>"))
         self.api.route("POST", "/heartbeat", (204, None))
         provider = _ParkedLoopProvider()
@@ -6047,9 +5152,9 @@ class ApiMainLoopTests(unittest.TestCase):
         self.assertNotIn("/api/v1/asr/claim", self._paths())
         self.assertNotIn("/api/v1/asr/gpu-parked", self._paths(), "no gpu-parked stamp")
         self.keep_awake.release.assert_called()
-        self.assertEqual(self.waits, 1, "waited one poll, like a DB connect failure")
+        self.assertEqual(self.waits, 1, "waited one poll")
         self.assertIn("API error during claim", "\n".join(logs.output))
-        # The self-report: the ring is installed in API mode (assertLogs swapped
+        # The self-report: the ring is installed (assertLogs swapped
         # the handlers meanwhile) and the outage is the last error.
         ring.assert_called_once()
         last = runner._last_error_snapshot()
@@ -6058,9 +5163,9 @@ class ApiMainLoopTests(unittest.TestCase):
         self.assertIn("HTTP 502", last["message"])
 
     def test_control_ok_still_gates_normally(self) -> None:
-        # Control: the same loop with a healthy /control and arbiter yield parks.
+        # Control: the same loop with a healthy /control in analyze parks.
         self.api.route("GET", "/control", (200, {"paused": False, "runLimit": None,
-                                                  "phase": "idle", "arbiterYield": True}))
+                                                  "phase": "analyze"}))
         self.api.route("PUT", "/gpu-parked", (204, None))
         provider = _ParkedLoopProvider()
         with mock.patch.object(runner, "_make_provider", return_value=provider), \
@@ -6072,13 +5177,12 @@ class ApiMainLoopTests(unittest.TestCase):
     def test_401_on_complete_keeps_the_checkpoint_and_releases_transiently(self) -> None:
         job = {"id": self.JOB, "filePath": "A/B/01.mp3", "checksum": "abc", "biasTerms": None}
         self.api.route("GET", "/control", (200, {"paused": False, "runLimit": None,
-                                                  "phase": "idle", "arbiterYield": False}))
+                                                  "phase": "idle"}))
         self.api.route("PUT", "/gpu-parked", (204, None))
         self.api.route("POST", "/claim", (200, {"job": job, "reason": "claimed"}),
                        (200, {"job": None, "reason": "empty"}))
         self.api.route("POST", f"/jobs/{self.JOB}/heartbeat", (204, None))
         self.api.route("POST", f"/jobs/{self.JOB}/complete", (401, {"error": "unauthorized"}))
-        self.api.route("GET", f"/jobs/{self.JOB}", (200, {"id": self.JOB, "status": "claimed"}))
         self.api.route("POST", f"/jobs/{self.JOB}/release-transient", (200, {"status": "pending"}))
         result = ApiMarkDoneTests.result(self)  # type: ignore[arg-type]
         runner._api_hint_logged.clear()
@@ -6134,7 +5238,7 @@ class AsrWireContractGuardTests(_APITestCase):
             return doc
 
         real_decode = runner._ApiConn._decode
-        control = {"paused": False, "runLimit": None, "phase": "idle", "arbiterYield": False,
+        control = {"paused": False, "runLimit": None, "phase": "idle",
                    "pendingWork": True, "desiredRunnerVersion": None, "runnerUpdateState": None}
         job = {"id": self.JOB, "filePath": "/b/x.m4b", "checksum": "c", "biasTerms": ["x"]}
         for method, path, reply in (
@@ -6151,7 +5255,6 @@ class AsrWireContractGuardTests(_APITestCase):
             ("POST", f"/jobs/{self.JOB}/release", {"released": True}),
             ("POST", f"/jobs/{self.JOB}/release-transient", {"status": "pending"}),
             ("POST", f"/jobs/{self.JOB}/fail", {"failed": True}),
-            ("GET", f"/jobs/{self.JOB}", {"id": self.JOB, "status": "claimed"}),
         ):
             self.api.route(method, path, (200, reply) if reply is not None else (204, None))
 
@@ -6170,19 +5273,17 @@ class AsrWireContractGuardTests(_APITestCase):
             runner._api_info(self.conn)
             runner._read_gate_inputs(self.conn)
             runner._read_gate_inputs(self.conn, strict=True)
-            runner._read_update_request(self.conn)
             runner._pending_work_exists(self.conn)
             runner._runner_heartbeat(self.conn)
             runner._stamp_gpu_parked(self.conn, True)
             runner._set_update_state(self.conn, runner.UPDATE_STATE_FAILED, "e")
             runner._claim_job(self.conn)
             runner._heartbeat(self.conn, self.JOB)
-            runner._mark_done(self.conn, self.JOB, "f", "c",
+            runner._mark_done(self.conn, self.JOB, "f",
                               ApiMarkDoneTests.result(self))  # type: ignore[arg-type]
             runner._release_job(self.conn, self.JOB)
             runner._release_job_transient(self.conn, self.JOB, "e")
             runner._mark_failed(self.conn, self.JOB, "e")
-            runner._job_status(self.conn, self.JOB)
 
         sent: set[str] = set()
         for req in self.api.requests:
@@ -6200,12 +5301,14 @@ class AsrWireContractGuardTests(_APITestCase):
         self.assertTrue({"runner", "gpu", "vramUsedMb", "lastError", "kind", "logTail", "logger"} <= sent,
                         "the heartbeat self-report was exercised")
         self.assertTrue({"paused", "runLimit", "job", "filePath", "alreadyDone"} <= read)
+        # The self-update keys come from the same control document.
+        self.assertTrue({"desiredRunnerVersion", "runnerUpdateState"} <= set(control) & self.server_keys)
         self.assertEqual(sent - self.server_keys, set(), "sent keys the server does not declare")
         self.assertEqual(read - self.server_keys, set(), "read keys the server does not declare")
 
 
 
-# ── Self-report on the HTTP heartbeat (CONTRACT §1.12) ─────────────────────────
+# ── Self-report on the runner heartbeat (CONTRACT §1.12) ─────────────────────────
 
 
 def _reset_self_report_state() -> None:
@@ -6573,33 +5676,3 @@ class GpuProbeTests(_SelfReportCase):
             self.assertIsNone(runner._gpu_stats(now=5000.0))
             self.assertIsNone(runner._gpu_stats(now=5001.0))
             self.assertEqual(probe.call_count, 1, "a failure is cached too")
-
-
-class DBModeSendsNothingNewTests(_MainLoopHarness):
-    """DB mode is unchanged: the same heartbeat SQL, no self-report, no ring."""
-
-    control_row = (False, None)
-    job_row = None
-
-    def test_db_heartbeat_unchanged(self) -> None:
-        conn = FakeConn(control_row=None, job_row=None)
-        with mock.patch.object(runner, "_self_report") as report:
-            runner._runner_heartbeat(conn)
-        report.assert_not_called()
-        self.assertEqual(conn.executed[0][1], (runner.RUNNER_VERSION,))
-
-    def test_db_main_installs_no_ring(self) -> None:
-        def stop(_conn: Any) -> None:
-            runner._shutdown.set()
-            return None
-
-        with mock.patch.object(runner, "API_MODE", False), \
-                mock.patch.object(runner, "_make_provider", return_value=_LoopProvider()), \
-                mock.patch.object(runner, "_claim_job", side_effect=stop), \
-                mock.patch.object(runner, "_install_log_ring") as install, \
-                mock.patch.object(runner, "_self_report") as report, \
-                self.assertLogs(runner.log, "INFO"):
-            runner.main()
-        install.assert_not_called()
-        report.assert_not_called()
-        self.assertNotIn(runner._log_ring, runner.log.handlers)

@@ -97,8 +97,7 @@ func (db *DB) RunnerDesiredVersion(ctx context.Context) (RunnerDesired, error) {
 // the runner is not mid-attempt (an 'updating' stamp younger than
 // RunnerUpdateInFlightBound — so an attempt starting between the read and the
 // write also makes it a no-op). It never writes updated_at / updated_by: those
-// belong to the pause, bounded-run and phase writers, and gpu-arbiter's legacy
-// resume reads updated_by. A missing row is created, as every control writer
+// belong to the pause, bounded-run and phase writers. A missing row is created, as every control writer
 // does.
 const followRunnerVersionBase = `
 	INSERT INTO runner_control (id, desired_runner_version, desired_runner_version_source,

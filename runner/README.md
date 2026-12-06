@@ -6,20 +6,19 @@ producer side of the [`docs/CONTRACT.md`](../docs/CONTRACT.md) interface.
 
 ## What it does
 
-Polls the `transcription_jobs` Postgres queue (`FOR UPDATE SKIP LOCKED`), claims
-pending jobs, transcribes the audio file with NVIDIA NeMo Parakeet-TDT (word-level
-timestamps native — no separate alignment stage), and writes `transcripts` +
-`run_metrics` rows in the JSON shape `docs/CONTRACT.md` specifies — either
-directly in Postgres or through the earmark server's runner API (see
-[Transport](#transport-http-api-or-direct-postgres)). The Go service never
-transcribes; it only enqueues jobs and indexes the results.
+Claims pending jobs from the `transcription_jobs` queue through the earmark
+server's runner API (see [Transport](#transport-the-runner-api)), transcribes
+the audio file with NVIDIA NeMo Parakeet-TDT (word-level timestamps native — no
+separate alignment stage), and hands back the transcript and its `run_metrics`
+in the JSON shape `docs/CONTRACT.md` specifies; the server writes the
+`transcripts` + `run_metrics` rows. The runner has no database connection. The
+Go service never transcribes; it only enqueues jobs and indexes the results.
 
 It also reacts to the `runner_control` gate (CONTRACT §1.4): besides the
 `paused`/`run_limit` claim gate, when `paused` or `phase='analyze'` it **parks its
 GPU model to host RAM** (`asr_model.cpu()` + `torch.cuda.empty_cache()`) so a
 different GPU tenant can use the card, and restores it (`asr_model.cuda()`) when
-active again. The `phase` column is read defensively — a DB without it behaves
-exactly as before.
+active again. A missing or NULL `phase` reads as `idle`.
 
 Each transcript row also carries what produced it and the book's embedded
 identity (CONTRACT §1.2, migration 00006): the ASIN tag ffprobe reports in the
@@ -29,8 +28,7 @@ the asr recipe from — `asr_model_sha256` (sha256 of the `.nemo` the HF cache h
 `try_to_load_from_cache`, as NeMo does — streamed and computed once per
 process at model load), `asr_runner_version` (NULL when the version is
 unknown, so the row is not stamped), and `asr_params` (compute type, chunk/segment geometry,
-diarization, biasing). Against a database without those columns the runner
-writes the original row, so it can update before earmark migrates.
+diarization, biasing).
 OpenTelemetry in the runner is not implemented yet.
 
 `docs/CONTRACT.md` is **authoritative** for column names, env-var names, the
@@ -41,8 +39,8 @@ capability vocabulary (§2.13), and the result shape. This file is just orientat
 Not deployed from this repo: the runner is a native host service on a GPU
 machine, not a Kubernetes pod. The host install owns the host concerns — a
 Python 3.12 venv, the cu130 torch + NeMo install (see `requirements.txt`), a
-service unit, the env file (the `DATABASE_URL` DSN, or the `EARMARK_API_URL` +
-`EARMARK_RUNNER_TOKEN` pair for the HTTP API), a read-only mount of the books
+service unit, the env file (the `EARMARK_API_URL` + `EARMARK_RUNNER_TOKEN`
+pair), a read-only mount of the books
 library, and optional GPU-arbiter wiring. Pin `runner.py` to the same earmark
 tag as the server, so the contract, runner, and tests version together.
 
@@ -51,16 +49,13 @@ docstring in `runner.py` for the full variable list. There are no secrets or
 host-specific values baked into the source — the code defaults are generic and
 the host install supplies the real values.
 
-## Transport: HTTP API or direct Postgres
+## Transport: the runner API
 
-The runner reaches the queue and `runner_control` one of two ways, chosen at
-startup and logged once (the URL, never the token or the DSN):
-
-| `EARMARK_API_URL` | `EARMARK_RUNNER_TOKEN` | Mode |
-|---|---|---|
-| set | set | **HTTP API**: every claim, heartbeat, control read, completion, release and failure goes through the earmark server's authenticated `/api/v1/asr/*` routes (CONTRACT §2.12.3). `DATABASE_URL` is not needed and is ignored (logged once if set). |
-| unset | unset | **Direct Postgres** with psycopg2 against `DATABASE_URL`, exactly as before (`DATABASE_URL` required). |
-| one set | | Startup error, also reported by `--self-check`. |
+The runner reaches the queue and `runner_control` only through the earmark
+server's authenticated `/api/v1/asr/*` routes (CONTRACT §2.12.3): every claim,
+heartbeat, control read, completion, release and failure. Both variables are
+**required**; the runner refuses to start (and `--self-check` fails) naming
+both when either is unset. The URL is logged once at startup, never the token.
 
 - `EARMARK_API_URL` — the earmark base URL, e.g. `https://earmark.example`
   (a trailing `/` is fine). It must be **`https://`**: the token is on every
@@ -79,36 +74,28 @@ startup and logged once (the URL, never the token or the DSN):
   A `401` or `503` logs a hint naming both variables (`503` also covers a server
   with no runner token configured).
 
-HTTP mode keeps the runner's behaviour: the claim gate (`paused`, `run_limit`)
-runs server-side in one transaction, the transcript, its provenance and the
-`run_metrics` fields go in one `complete` request (so the separate metrics write
-is a no-op), and a lost claim is still a `409` → the job is left alone. A lost
-*claim response* costs nothing but an attempt: the server hands a job still
+The claim gate (`paused`, `run_limit`) and the 3-attempt cap run server-side in
+one transaction; the transcript, its provenance and the `run_metrics` fields go
+in one `complete` request, which is idempotent (a retry after a lost response is
+answered `alreadyDone`); and a lost claim is a `409` → the job is left alone. A
+lost *claim response* costs nothing but an attempt: the server hands a job still
 claimed by this `RUNNER_IDENTITY` back on the next poll (`resumed`, logged as
 "resumed claim"; run budget not spent again — CONTRACT §1.3 "Claim recovery"),
 and the job resumes from its checkpoint. Errors
 are classified by status code only: `400`, `413`, `422` (a bad request) are
 permanent; every other status (a `3xx` — redirects are never followed — and
-`401`/`403`/`404` included) and every transport failure is `TRANSIENT_DB` —
-retried, then released with the checkpoint kept, never marked failed. A failed `/control` read at the
-between-jobs gate skips the cycle (no park/unpark change, no claim), like an
-unreachable DB. The client is stdlib only
-(`urllib`, default TLS verification), so there is no new dependency. The request timeout is
-30 s, 300 s for `complete`. On startup the runner logs the server's
+`401`/`403`/`404` included) and every transport failure is transient
+(`TRANSIENT_DB` in the code) — retried, then released with the checkpoint kept,
+never marked failed. A failed `/control` read at the between-jobs gate skips the
+cycle (no park/unpark change, no claim). The client is stdlib only (`urllib`,
+default TLS verification), so the runner needs no database driver. The request
+timeout is 30 s, 300 s for `complete`. On startup the runner logs the server's
 `GET /api/v1/asr/info` (API version, server version, schema, features).
-
-**Deploy order is free**: the modes are chosen per host, so the server (with
-`RUNNER_API_TOKEN` set) and the runner can ship in either order. Switch a host
-over by setting both variables (the ansible role renders them) once the server
-release that serves `/api/v1/asr/*` is live; until then, or to roll back, leave
-both unset and the runner stays on `DATABASE_URL`. **Cutover:** once HTTP mode is
-verified on a host, remove `DATABASE_URL` from its service env — otherwise a
-self-update rollback to a pre-HTTP runner tag would silently fall back to the DB.
 
 ## Failures, retries and resume
 
 Failures are classified (`_classify_failure`, CONTRACT §1.3 "Transient vs
-permanent failures"). **Transient** ones — a lost DB connection, CUDA OOM, an
+permanent failures"). **Transient** ones — an unreachable control plane, CUDA OOM, an
 unreachable books share or an SMB/ffmpeg I/O error, an ffmpeg/ffprobe timeout —
 are retried in place with exponential backoff and jitter; when those retries run
 out the job goes back to `pending` **without** its attempt refunded (so the
@@ -120,8 +107,8 @@ share, undecodable audio, a bad path — mark the job failed, as before.
 Long (chunked) jobs write a local checkpoint after every window, so a
 restart, a crash, an exhausted retry or a mid-job GPU yield resumes at the next
 window instead of 0 s (CONTRACT §1.3 "Resume checkpoints"). Between windows the
-runner re-checks the park gate — `paused`, `phase='analyze'`, or gpu-arbiter's
-`arbiter_yield` (migration 00018, CONTRACT §1.4) — and, if it closed, releases
+runner re-checks the park gate — `paused` or `phase='analyze'` (CONTRACT §1.4)
+— and, if it closed, releases
 the job (attempt refunded) and parks: an eviction costs at most one window.
 Pausing therefore also stops a long job at its next window boundary. Single-pass
 files (≤ `ASR_CHUNK_THRESHOLD_SECONDS`) and jobs whose checkpoint is disabled
@@ -136,7 +123,7 @@ self-update check and GPU gate keep running every poll.
 | `RUNNER_RETRY_JITTER` | `0.2` | ± fraction of random jitter on each delay |
 | `RUNNER_RETRY_IO_ATTEMPTS` | `3` | retries for SMB/ffmpeg/ffprobe I/O errors and timeouts |
 | `RUNNER_RETRY_OOM_ATTEMPTS` | `2` | retries per window after a CUDA OOM (`gc` + `torch.cuda.empty_cache()`, no sleep) |
-| `RUNNER_RETRY_DB_ATTEMPTS` | `3` | reconnect-and-retry for a DB error while writing the transcript |
+| `RUNNER_RETRY_DB_ATTEMPTS` | `3` | retries for a control-plane error while handing back the transcript |
 | `RUNNER_TRANSIENT_BACKOFF_MAX_SECONDS` | `600` | cap on the main-loop wait after consecutive transient releases |
 | `RUNNER_FFMPEG_TIMEOUT_FLOOR_SECONDS` | `120` | minimum ffmpeg timeout; the ffprobe timeout |
 | `RUNNER_FFMPEG_TIMEOUT_FACTOR` | `0.5` | ffmpeg timeout = max(floor, factor × seconds of audio decoded) |
@@ -151,7 +138,7 @@ version it runs (`VERSION` file, else `RUNNER_VERSION`) with
 `raw.githubusercontent.com/<RUNNER_SOURCE_REPO>/<ref>/`, runs the candidate's
 `--self-check`, swaps it in atomically (keeping `runner.py.backup`), writes
 `VERSION` and restarts, reporting `updating` → `success` | `failed` (CONTRACT
-§1.4). It works the same in DB and HTTP mode. `RUNNER_SELF_UPDATE_ENABLED=false`
+§1.4). `RUNNER_SELF_UPDATE_ENABLED=false`
 pins a host to its deployment tooling.
 
 **Following the server.** With `RUNNER_FOLLOW_SERVER_VERSION=true` on the
@@ -206,19 +193,22 @@ host's deployment tooling installs stays as that tooling last applied it:
 - the gpu-arbiter gate helper, the stop/reap helpers, and the service wrapper's
   configuration and environment (including `RUNNER_VERSION`).
 
-Rolling an HTTP-mode host back to a runner tag **older than the HTTP API**
-silently returns it to direct Postgres if `DATABASE_URL` is still in its service
-env. Once it is removed (the cutover step above), such a candidate cannot import
-and its `--self-check` refuses it.
+A candidate's `--self-check` runs with the host's environment, so it must accept
+`EARMARK_API_URL` + `EARMARK_RUNNER_TOKEN`. A runner tag **older than the HTTP
+API** needs `DATABASE_URL` instead: on a host without it, that candidate cannot
+import, its `--self-check` refuses it and the update ends `failed`.
 
 ## Running the tests
 
 ```bash
-pip install psycopg2-binary pytest
+pip install pytest
 python -m pytest runner/test_runner.py -v
 ```
 
-`test_runner.py` exercises the queue logic, the capability descriptor, path
-re-rooting, and the busy/pause gates with mocked Postgres. It imports only stdlib
-+ psycopg2 — **no torch/NeMo**, so it runs on any machine with no GPU. earmark CI
-runs this suite on every push.
+`test_runner.py` exercises the claim/complete logic, the capability descriptor,
+path re-rooting, and the busy/pause gates against an in-process fake and a local
+fake HTTP server. It imports only the stdlib — **no torch/NeMo, no psycopg2** —
+so it runs on any machine with no GPU. earmark CI runs this suite on every push.
+
+The one-off `resegment.py` backfill is the exception: it connects to Postgres
+directly (`DATABASE_URL`) and needs `pip install -r runner/requirements-resegment.txt`.

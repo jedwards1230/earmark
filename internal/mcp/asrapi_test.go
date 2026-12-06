@@ -38,7 +38,6 @@ type fakeASRStore struct {
 	transient  *string
 	failed     bool
 	status     string
-	resume     db.ArbiterResumeResult
 	schemaVer  int64
 	staleState bool  // SetRunnerUpdateState reports a target mismatch (not applied)
 	err        error // returned by every method when set
@@ -114,11 +113,6 @@ func (f *fakeASRStore) FailJob(_ context.Context, id, runner, e string) (bool, e
 func (f *fakeASRStore) JobStatus(_ context.Context, id string) (string, error) {
 	f.rec("JobStatus", id)
 	return f.status, f.err
-}
-
-func (f *fakeASRStore) ArbiterResume(context.Context) (db.ArbiterResumeResult, error) {
-	f.rec("ArbiterResume")
-	return f.resume, f.err
 }
 
 func (f *fakeASRStore) SchemaVersion(context.Context) (int64, error) {
@@ -223,13 +217,18 @@ func TestASRAuth(t *testing.T) {
 }
 
 // TestASRStoreUnavailable: a database without the runner capability (the
-// demo, the plain mocks) answers 503 after authentication, never panics.
+// demo, the plain mocks) answers 503 after authentication, never panics —
+// except the arbiter resume, a no-op that never touches the store.
 func TestASRStoreUnavailable(t *testing.T) {
 	_, h := asrServer(&SimpleMockDB{})
 	for _, rt := range runnerRoutes(t) {
+		want := http.StatusServiceUnavailable
+		if rt.Pattern == "/api/v1/asr/arbiter/resume" {
+			want = http.StatusOK
+		}
 		w := asrDo(t, h, rt.Method, concrete(rt.Pattern), testRunnerToken, `{"runner":"r"}`)
-		if w.Code != http.StatusServiceUnavailable {
-			t.Errorf("%s %s: %d, want 503", rt.Method, rt.Pattern, w.Code)
+		if w.Code != want {
+			t.Errorf("%s %s: %d, want %d", rt.Method, rt.Pattern, w.Code, want)
 		}
 	}
 }
@@ -506,10 +505,9 @@ func TestASRReadDeadlineClearedAfterBody(t *testing.T) {
 func TestASRControlMapping(t *testing.T) {
 	f := newFakeASR()
 	limit, age, parked := 3, 12.5, true
-	at := time.Date(2026, 11, 30, 10, 0, 0, 0, time.FixedZone("x", 3600))
 	ver, state, src := "v1.2.3", "requested", db.RunnerVersionSourceFollow
 	f.control = db.RunnerControlState{
-		Paused: true, RunLimit: &limit, Phase: "analyze", ArbiterYield: true, ArbiterYieldAt: &at,
+		Paused: true, RunLimit: &limit, Phase: "analyze",
 		DesiredRunnerVersion: &ver, DesiredRunnerVersionSource: &src, RunnerUpdateState: &state, RunnerVersion: &ver,
 		GPUParked: &parked, HeartbeatAgeSeconds: &age, PendingWork: true,
 	}
@@ -523,8 +521,7 @@ func TestASRControlMapping(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := map[string]any{
-		"paused": true, "runLimit": 3.0, "phase": "analyze", "arbiterYield": true,
-		"arbiterYieldAt": "2026-11-30T09:00:00Z", "pendingWork": true,
+		"paused": true, "runLimit": 3.0, "phase": "analyze", "pendingWork": true,
 		"desiredRunnerVersion": "v1.2.3", "runnerUpdateState": "requested", "runnerVersion": "v1.2.3",
 		"gpuParked": true, "heartbeatAgeSeconds": 12.5, "desiredRunnerVersionSource": "follow",
 	}
@@ -542,7 +539,7 @@ func TestASRControlMapping(t *testing.T) {
 	w = asrDo(t, h, "GET", "/api/v1/asr/control", testRunnerToken, "")
 	got = nil
 	_ = json.Unmarshal(w.Body.Bytes(), &got)
-	for _, k := range []string{"runLimit", "arbiterYieldAt", "gpuParked", "heartbeatAgeSeconds", "runnerVersion", "desiredRunnerVersionSource"} {
+	for _, k := range []string{"runLimit", "gpuParked", "heartbeatAgeSeconds", "runnerVersion", "desiredRunnerVersionSource"} {
 		if v, ok := got[k]; !ok || v != nil {
 			t.Errorf("%s = %v (present %v), want null", k, v, ok)
 		}
@@ -782,18 +779,24 @@ func TestASRUpdateStateVersion(t *testing.T) {
 	}
 }
 
-func TestASRArbiterResumeMapping(t *testing.T) {
+// TestASRArbiterResumeNoOp: the resume route is a compatibility no-op — 200
+// with the keys the deployed gpu_gate hook logs, all false, and no store call,
+// so even a failing database cannot make the arbiter retry it.
+func TestASRArbiterResumeNoOp(t *testing.T) {
 	f := newFakeASR()
+	f.err = errors.New("database down")
 	_, h := asrServer(f)
-	f.resume = db.ArbiterResumeResult{YieldCleared: true, LegacyReleased: true}
-	w := asrDo(t, h, "POST", "/api/v1/asr/arbiter/resume", testRunnerToken, `{}`)
-	if w.Code != 200 || w.Body.String() != `{"rowMissing":false,"yieldCleared":true,"legacyReleased":true}`+"\n" {
-		t.Errorf("%d %s", w.Code, w.Body)
+	for _, body := range []string{``, `{}`, `{"actor":"gpu-arbiter"}`} {
+		w := asrDo(t, h, "POST", "/api/v1/asr/arbiter/resume", testRunnerToken, body)
+		if w.Code != 200 || w.Body.String() != `{"rowMissing":false,"yieldCleared":false,"legacyReleased":false}`+"\n" {
+			t.Errorf("body %q: %d %s", body, w.Code, w.Body)
+		}
 	}
-	f.err = db.ErrRunnerControlBusy
-	w = asrDo(t, h, "POST", "/api/v1/asr/arbiter/resume", testRunnerToken, `{}`)
-	if w.Code != 503 || decodeBody[errorEnvelope](t, w).Error != "runner_control busy" {
-		t.Errorf("busy: %d %s", w.Code, w.Body)
+	if len(f.calls) != 0 {
+		t.Errorf("store calls %v, want none", f.calls)
+	}
+	if w := asrDo(t, h, "POST", "/api/v1/asr/arbiter/resume", "", `{}`); w.Code != http.StatusUnauthorized {
+		t.Errorf("no token: %d, want 401", w.Code)
 	}
 }
 
@@ -858,7 +861,6 @@ func TestASRDataErrors(t *testing.T) {
 		{"GET", "/api/v1/asr/info", ""},
 		{"GET", "/api/v1/asr/control", ""},
 		{"GET", base, ""},
-		{"POST", "/api/v1/asr/arbiter/resume", `{}`},
 	}
 	pgErr := func(code string) error {
 		return fmt.Errorf("complete: insert transcript: %w",

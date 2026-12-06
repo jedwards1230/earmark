@@ -67,10 +67,10 @@ var apiRoutes = []apiRoute{
 	{Method: "POST", Pattern: "/api/v1/runner/update", auth: authControl, handler: (*MCPServer).handleAPIRunnerUpdate},
 
 	// ASR runner API (CONTRACT §2.12 "ASR runner API") — the runner's database
-	// protocol over HTTP, plus gpu-arbiter's resume. Every route, reads
-	// included, needs RUNNER_API_TOKEN and fails closed (503) without it. The
-	// prefix is /api/v1/asr/, apart from the control-token
-	// /api/v1/runner/update an operator uses to REQUEST an update.
+	// protocol over HTTP, plus gpu-arbiter's resume (a compatibility no-op).
+	// Every route, reads included, needs RUNNER_API_TOKEN and fails closed
+	// (503) without it. The prefix is /api/v1/asr/, apart from the
+	// control-token /api/v1/runner/update an operator uses to REQUEST an update.
 	{Method: "GET", Pattern: "/api/v1/asr/info", auth: authRunner, handler: (*MCPServer).handleASRInfo},
 	{Method: "GET", Pattern: "/api/v1/asr/control", auth: authRunner, handler: (*MCPServer).handleASRControl},
 	{Method: "POST", Pattern: "/api/v1/asr/heartbeat", auth: authRunner, handler: (*MCPServer).handleASRHeartbeat},

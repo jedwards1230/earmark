@@ -78,8 +78,6 @@ func runVersion(cmd *cobra.Command, args []string) {
 			} else if result.LatestCommit != "" {
 				fmt.Printf("Latest commit: %s\n", result.LatestCommit[:7])
 			}
-
-			fmt.Printf("\nRun 'earmark update' to update.\n")
 		} else {
 			fmt.Printf("\n✅ You are running the latest version.\n")
 		}

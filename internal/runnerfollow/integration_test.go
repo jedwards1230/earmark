@@ -126,9 +126,8 @@ func TestIntegrationFollowLifecycle(t *testing.T) {
 	d, conn := integrationDB(t)
 	ctx := context.Background()
 
-	// Another writer's state the follower must leave alone: a legacy
-	// gpu-arbiter hold (phase + updated_by, which its resume reads) and an
-	// old updated_at.
+	// Another writer's state the follower must leave alone: phase, updated_by
+	// and an old updated_at.
 	exec(t, conn, `UPDATE runner_control SET phase = 'analyze', updated_by = 'gpu-arbiter:yield:transcribe',
 		updated_at = '2026-01-01T00:00:00Z' WHERE id = 1`)
 

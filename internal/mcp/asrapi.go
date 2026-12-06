@@ -22,10 +22,10 @@ import (
 // ASR runner API (/api/v1/asr/*, CONTRACT §2.12 "ASR runner API").
 //
 // The Python ASR runner's database protocol — gated claim, job and liveness
-// heartbeats, done/fail/release, self-update state, the GPU-parked stamp — and
-// gpu-arbiter's resume, served over HTTP so the runner host needs no route to
-// Postgres. Each handler is a thin shell over one internal/db call that runs
-// the runner's own SQL (internal/db/runnerapi.go).
+// heartbeats, done/fail/release, self-update state, the GPU-parked stamp —
+// served over HTTP so the runner host needs no route to Postgres. Each handler
+// is a thin shell over one internal/db call (internal/db/runnerapi.go), apart
+// from the arbiter resume, a compatibility no-op.
 //
 // Posture, for every route:
 //
@@ -72,10 +72,6 @@ const (
 	// can be tens of megabytes.
 	asrBodyReadTimeout     = 10 * time.Second
 	asrCompleteReadTimeout = 2 * time.Minute
-	// asrArbiterTimeout bounds the arbiter resume: the arbiter kills its hook
-	// after 10 s, and the transaction's own lock/statement timeouts stay
-	// inside this.
-	asrArbiterTimeout = 8 * time.Second
 )
 
 // asrFeatures are the route groups this server supports, advertised by GET
@@ -100,7 +96,6 @@ type asrRunnerStore interface {
 	ReleaseJobTransient(ctx context.Context, jobID, runner, errMsg string) (*string, error)
 	FailJob(ctx context.Context, jobID, runner, errMsg string) (bool, error)
 	JobStatus(ctx context.Context, jobID string) (string, error)
-	ArbiterResume(ctx context.Context) (db.ArbiterResumeResult, error)
 	SchemaVersion(ctx context.Context) (int64, error)
 }
 
@@ -128,8 +123,6 @@ type asrControl struct {
 	Paused               bool     `json:"paused"`
 	RunLimit             *int     `json:"runLimit"`
 	Phase                string   `json:"phase"`
-	ArbiterYield         bool     `json:"arbiterYield"`
-	ArbiterYieldAt       *string  `json:"arbiterYieldAt"`
 	PendingWork          bool     `json:"pendingWork"`
 	DesiredRunnerVersion *string  `json:"desiredRunnerVersion"`
 	RunnerUpdateState    *string  `json:"runnerUpdateState"`
@@ -362,7 +355,7 @@ type asrArbiterResumeRequest struct {
 	Actor *string `json:"actor"`
 }
 
-// asrArbiterResumeResponse reports what the resume changed.
+// asrArbiterResumeResponse keeps the keys gpu-arbiter's gate logs; all false.
 type asrArbiterResumeResponse struct {
 	RowMissing     bool `json:"rowMissing"`
 	YieldCleared   bool `json:"yieldCleared"`
@@ -617,7 +610,6 @@ func (s *MCPServer) handleASRControl(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, asrControl{
 		Paused: c.Paused, RunLimit: c.RunLimit, Phase: c.Phase,
-		ArbiterYield: c.ArbiterYield, ArbiterYieldAt: rfc3339OrNil(c.ArbiterYieldAt),
 		PendingWork:          c.PendingWork,
 		DesiredRunnerVersion: c.DesiredRunnerVersion, RunnerUpdateState: c.RunnerUpdateState,
 		RunnerVersion: c.RunnerVersion, GPUParked: c.GPUParked,
@@ -972,36 +964,17 @@ func (s *MCPServer) handleASRFail(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, asrFailResponse{Failed: failed})
 }
 
-// handleASRArbiterResume serves POST /api/v1/asr/arbiter/resume: gpu-arbiter's
-// resume transition. 503 "runner_control busy" when the row stays locked; the
-// arbiter retries.
+// handleASRArbiterResume serves POST /api/v1/asr/arbiter/resume as a
+// compatibility no-op: no database access, always 200 with every flag false.
+// runner_control has no arbiter yield any more (migration 00024), but the
+// deployed gpu_gate resume hook still calls this route and treats a non-200 as
+// a failure the arbiter retries forever. It is retained so that hook keeps
+// exiting 0, and can be removed once homelab-ansible drops the call.
 func (s *MCPServer) handleASRArbiterResume(w http.ResponseWriter, r *http.Request) {
-	st, ok := s.asrStore(w)
-	if !ok {
-		return
-	}
 	var body asrArbiterResumeRequest
 	if err := s.decodeASRBody(w, r, asrSmallBody, &body); err != nil {
 		writeDecodeError(w, err)
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), asrArbiterTimeout)
-	defer cancel()
-	res, err := st.ArbiterResume(ctx)
-	if errors.Is(err, db.ErrRunnerControlBusy) {
-		s.logger.Warn("arbiter resume: runner_control busy", "error", err)
-		writeJSONError(w, http.StatusServiceUnavailable, "runner_control busy")
-		return
-	}
-	if err != nil {
-		s.asrInternalError(w, "arbiter resume", err)
-		return
-	}
-	if res.YieldCleared || res.LegacyReleased {
-		s.logger.Info("gpu-arbiter resume applied", "yield_cleared", res.YieldCleared,
-			"legacy_released", res.LegacyReleased)
-	}
-	writeJSON(w, http.StatusOK, asrArbiterResumeResponse{
-		RowMissing: res.RowMissing, YieldCleared: res.YieldCleared, LegacyReleased: res.LegacyReleased,
-	})
+	writeJSON(w, http.StatusOK, asrArbiterResumeResponse{})
 }

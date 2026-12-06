@@ -99,7 +99,6 @@ This renders the full status dashboard against synthetic data — no Postgres, n
 | `earmark batch` | Two-phase pipeline coordinator that time-shares a GPU with other tenants |
 | `earmark backfill-metadata` | Re-derive book metadata for existing jobs without re-transcribing |
 | `earmark version` | Version, commit, build time |
-| `earmark update` | Self-update from the latest GitHub release. **Not usable today** — releases publish a container image and a Helm chart, not binary assets, so this cannot find one to download |
 
 Run `earmark <command> --help` for the full flag list.
 

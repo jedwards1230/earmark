@@ -2,8 +2,8 @@ package db
 
 // Postgres proofs for the ASR runner API's SQL (runnerapi.go; CONTRACT §2.12
 // "ASR runner API", §1.3, §1.4, §1.5): the gated claim, the claim guards, the
-// one-transaction complete with its metrics savepoint, the releases, and
-// gpu-arbiter's resume. Skipped unless EARMARK_TEST_DATABASE_URL is set (see
+// one-transaction complete with its metrics savepoint, and the releases.
+// Skipped unless EARMARK_TEST_DATABASE_URL is set (see
 // migrate_integration_test.go).
 
 import (
@@ -771,108 +771,12 @@ func TestIntegrationRunnerCompleteReplayLocksJob(t *testing.T) {
 	}
 }
 
-type controlRow struct {
-	Yield     bool
-	YieldAt   *time.Time
-	Phase     *string
-	UpdatedBy *string
-	UpdatedAt time.Time
-}
-
-func readControl(t *testing.T, d *DB) controlRow {
-	t.Helper()
-	var c controlRow
-	if err := d.pool.QueryRow(context.Background(), `
-		SELECT arbiter_yield, arbiter_yield_at, phase, updated_by, updated_at FROM runner_control WHERE id = 1`).
-		Scan(&c.Yield, &c.YieldAt, &c.Phase, &c.UpdatedBy, &c.UpdatedAt); err != nil {
-		t.Fatal(err)
-	}
-	return c
-}
-
-func TestIntegrationRunnerArbiterResume(t *testing.T) {
-	d := integrationDB(t, newTestDatabase(t))
-	ctx := context.Background()
-	past := `now() - interval '1 hour'`
-
-	// Nothing held: a no-op that writes nothing at all.
-	setControl(t, d, `UPDATE runner_control SET updated_by = 'api', updated_at = `+past)
-	before := readControl(t, d)
-	res, err := d.ArbiterResume(ctx)
-	if err != nil || res != (ArbiterResumeResult{}) {
-		t.Fatalf("nothing held: %+v, %v", res, err)
-	}
-	if after := readControl(t, d); !after.UpdatedAt.Equal(before.UpdatedAt) || after.YieldAt != nil {
-		t.Fatalf("a no-op resume wrote: %+v", after)
-	}
-
-	// A yield is cleared, stamping arbiter_yield_at — and never updated_by.
-	setControl(t, d, `UPDATE runner_control SET arbiter_yield = true, arbiter_yield_at = `+past+`, phase = 'transcribe'`)
-	before = readControl(t, d)
-	res, err = d.ArbiterResume(ctx)
-	if err != nil || !res.YieldCleared || res.LegacyReleased || res.RowMissing {
-		t.Fatalf("yield: %+v, %v", res, err)
-	}
-	after := readControl(t, d)
-	if after.Yield || after.YieldAt == nil || !after.YieldAt.After(*before.YieldAt) {
-		t.Fatalf("yield not cleared: %+v", after)
-	}
-	if after.UpdatedBy == nil || *after.UpdatedBy != "api" || !after.UpdatedAt.Equal(before.UpdatedAt) ||
-		after.Phase == nil || *after.Phase != "transcribe" {
-		t.Fatalf("the yield path touched updated_by/updated_at/phase: %+v", after)
-	}
-
-	// Legacy holds: restore 'transcribe' verbatim, anything else to NULL.
-	for prior, want := range map[string]*string{"transcribe": ptr("transcribe"), "idle": nil, "weird": nil} {
-		setControl(t, d, `UPDATE runner_control SET phase = 'analyze', updated_by = $1`, ArbiterOwnerPrefix+prior)
-		res, err := d.ArbiterResume(ctx)
-		if err != nil || !res.LegacyReleased || res.YieldCleared {
-			t.Fatalf("legacy %s: %+v, %v", prior, res, err)
-		}
-		c := readControl(t, d)
-		if (want == nil) != (c.Phase == nil) || (want != nil && *c.Phase != *want) ||
-			c.UpdatedBy == nil || *c.UpdatedBy != ArbiterResumeActor {
-			t.Fatalf("legacy %s: phase %v by %v", prior, c.Phase, c.UpdatedBy)
-		}
-	}
-
-	// A coordinator's analyze (no marker) is left alone.
-	setControl(t, d, `UPDATE runner_control SET phase = 'analyze', updated_by = 'batch'`)
-	if res, err := d.ArbiterResume(ctx); err != nil || res.LegacyReleased {
-		t.Fatalf("coordinator analyze: %+v, %v", res, err)
-	}
-	if c := readControl(t, d); c.Phase == nil || *c.Phase != "analyze" || *c.UpdatedBy != "batch" {
-		t.Fatalf("coordinator analyze touched: %+v", c)
-	}
-
-	// Busy: the row held elsewhere → ErrRunnerControlBusy within the lock timeout.
-	tx, err := d.pool.Begin(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := tx.Exec(ctx, `SELECT 1 FROM runner_control WHERE id = 1 FOR UPDATE`); err != nil {
-		t.Fatal(err)
-	}
-	start := time.Now()
-	_, err = d.ArbiterResume(ctx)
-	_ = tx.Rollback(ctx)
-	if !errors.Is(err, ErrRunnerControlBusy) || time.Since(start) > 4*time.Second {
-		t.Fatalf("held row: %v after %v (want ErrRunnerControlBusy within ~2s)", err, time.Since(start))
-	}
-
-	// Row missing: a no-op success.
-	setControl(t, d, `DELETE FROM runner_control`)
-	if res, err := d.ArbiterResume(ctx); err != nil || !res.RowMissing {
-		t.Fatalf("row missing: %+v, %v", res, err)
-	}
-}
-
 func TestIntegrationRunnerControlRead(t *testing.T) {
 	d := integrationDB(t, newTestDatabase(t))
 	ctx := context.Background()
 
 	st, err := d.RunnerControl(ctx)
-	if err != nil || st.Paused || st.RunLimit != nil || st.Phase != PhaseIdle || st.ArbiterYield ||
+	if err != nil || st.Paused || st.RunLimit != nil || st.Phase != PhaseIdle ||
 		st.GPUParked != nil || st.HeartbeatAgeSeconds != nil || st.RunnerVersion != nil || st.PendingWork {
 		t.Fatalf("fresh: %+v, %v", st, err)
 	}
@@ -890,7 +794,7 @@ func TestIntegrationRunnerControlRead(t *testing.T) {
 		t.Fatal("the runner must not write 'requested'")
 	}
 	setControl(t, d, `UPDATE runner_control SET paused = true, run_limit = 4, phase = 'analyze',
-		arbiter_yield = true, arbiter_yield_at = now(), desired_runner_version = 'v2'`)
+		desired_runner_version = 'v2'`)
 	capped, _ := seedJob(t, d, "pending", 3, nil, 0)
 	if st, _ = d.RunnerControl(ctx); st.PendingWork {
 		t.Fatal("a pending job at the attempt cap is not claimable work")
@@ -900,7 +804,7 @@ func TestIntegrationRunnerControlRead(t *testing.T) {
 
 	st, err = d.RunnerControl(ctx)
 	if err != nil || !st.Paused || st.RunLimit == nil || *st.RunLimit != 4 || st.Phase != PhaseAnalyze ||
-		!st.ArbiterYield || st.ArbiterYieldAt == nil || st.GPUParked == nil || !*st.GPUParked ||
+		st.GPUParked == nil || !*st.GPUParked ||
 		st.RunnerVersion == nil || *st.RunnerVersion != "v1.2.3" || st.DesiredRunnerVersion == nil ||
 		st.RunnerUpdateState == nil || *st.RunnerUpdateState != "failed" || !st.PendingWork ||
 		st.HeartbeatAgeSeconds == nil || *st.HeartbeatAgeSeconds < 0 || *st.HeartbeatAgeSeconds > 60 {
@@ -925,7 +829,7 @@ func TestIntegrationRunnerControlRead(t *testing.T) {
 	// Missing row: the defaults, and pendingWork still read.
 	setControl(t, d, `DELETE FROM runner_control`)
 	st, err = d.RunnerControl(ctx)
-	if err != nil || st.Paused || st.RunLimit != nil || st.Phase != PhaseIdle || st.ArbiterYield || !st.PendingWork {
+	if err != nil || st.Paused || st.RunLimit != nil || st.Phase != PhaseIdle || !st.PendingWork {
 		t.Fatalf("missing row: %+v, %v", st, err)
 	}
 }

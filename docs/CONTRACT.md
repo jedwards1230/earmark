@@ -174,7 +174,9 @@ Rules:
   in gap-less speech. Each segment always retains its `words[]`, so per-second
   precision is available regardless of segment size. Transcripts produced before
   this scheme (one ~600 s segment per window) can be upgraded in place by
-  `runner/resegment.py` — it re-derives segments from the already-stored words
+  `runner/resegment.py` — a workstation tool, not part of the runner service: it
+  connects to Postgres itself via `DATABASE_URL` (its own `psycopg2` dependency,
+  `runner/requirements-resegment.txt`) and re-derives segments from the already-stored words
   with no re-transcription — followed by `earmark requeue --reembed "" --yes` to
   rebuild chunks. Before segmenting, the runner normalizes the word stream
   (sorts by start time, drops overlapping-window duplicate boundary words), so a
@@ -184,13 +186,13 @@ Rules:
 
 ### 1.3 Claim Semantics
 
-These are the runner's statements. The same claim, heartbeat, mark-done,
-mark-failed and release semantics are also served over HTTP by the ASR runner
-API (§2.12.3), which runs exactly this SQL server-side for a runner in HTTP mode
-(`EARMARK_API_URL`, §2.4) — plus the claim recovery below; a runner in either
-mode drives the same rows the same way.
+The claim, heartbeat, mark-done, mark-failed and release semantics below are
+served over HTTP by the ASR runner API (§2.12.3), which runs exactly this SQL
+server-side — plus the claim recovery below. The runner talks only to that API
+(`EARMARK_API_URL` + `EARMARK_RUNNER_TOKEN`, §2.4); it never holds a database
+connection.
 
-#### Atomic claim (Python runner, on startup of each claim cycle)
+#### Atomic claim (the server's claim, on each claim cycle)
 
 ```sql
 -- Claim up to one pending job atomically
@@ -242,8 +244,7 @@ runner's claims are never candidates. No schema change, and no client retry: a
 lost claim response is recovered by the runner's next poll. `RUNNER_IDENTITY`
 must therefore be unique per runner process (the default,
 `earmark-runner-pid-<pid>`, is; a restart under the default gets a new identity
-and leaves the old claim to the stale sweep). The direct-Postgres claim above is
-unchanged.
+and leaves the old claim to the stale sweep).
 
 #### Heartbeat
 
@@ -306,8 +307,7 @@ included — is rolled back and the runner leaves the row alone (its checkpoint
 stays, for whoever holds the claim now). A reconnect-retried write can therefore
 never overwrite a job another claim finished or reset.
 
-Both writes MUST be in a single transaction. A lost connection is retried on a
-fresh one (see "Transient vs permanent failures" below); if the write still
+Both writes MUST be in a single transaction (the server's `complete` handler runs them in one). A failed call is retried (see "Transient vs permanent failures" below); if the write still
 cannot land, the job is released to `pending` (attempt kept), and if even that
 fails it stays `claimed` until the stale sweep expires it back to `pending`.
 
@@ -328,7 +328,7 @@ The runner classifies every job failure:
 
 | Class | What | Handling |
 |---|---|---|
-| transient `db` | a lost connection: psycopg2 `InterfaceError`, or `OperationalError` with no SQLSTATE (client-side loss) or SQLSTATE class `08` / `57P01`–`57P03`; any other `OperationalError` (statement or lock timeout, disk full) is permanent | in `_mark_done`: reconnect and retry up to `RUNNER_RETRY_DB_ATTEMPTS` (3) times; before re-writing, a job already `done` means the earlier commit landed |
+| transient `db` | a failed runner API call: a transport failure (refused, reset, timed out) or any status but `400` / `413` / `422` (a `3xx`, `401`/`403`, `404`, `408`, `429` and `5xx` included — control-plane trouble or misconfiguration, never the job's fault); `400` / `413` / `422` mean the request itself is bad and are permanent | in `_mark_done`: retry up to `RUNNER_RETRY_DB_ATTEMPTS` (3) times; before re-writing, a job already `done` means the earlier commit landed |
 | transient `oom` | `torch.cuda.OutOfMemoryError` (or `CUDA out of memory` in the text) | per window (or single pass): `gc.collect()` + `torch.cuda.empty_cache()`, retry up to `RUNNER_RETRY_OOM_ATTEMPTS` (2) times |
 | transient `io` | network `OSError` (WinError 53/59/64/67/1231, `ETIMEDOUT`, `EHOSTUNREACH`, `ECONNRESET`, `EIO`, …), an ffmpeg/ffprobe I/O error, or any file/ffmpeg error **while the books share is unreachable** — "reachable" means `BOOKS_MOUNT` lists at least one entry within 10 s (the probe runs in a daemon thread, so a hung mount cannot stall the loop), so a dropped Linux mount (an empty mountpoint dir) counts as down | retry up to `RUNNER_RETRY_IO_ATTEMPTS` (3) times with backoff |
 | transient `timeout` | an ffmpeg/ffprobe call outlived its timeout (`max(RUNNER_FFMPEG_TIMEOUT_FLOOR_SECONDS, RUNNER_FFMPEG_TIMEOUT_FACTOR × audio seconds)`; ffprobe gets the floor) | as `io` |
@@ -421,8 +421,6 @@ CREATE TABLE IF NOT EXISTS runner_control (
                                             ('idle','requested','updating','success','failed')),
     runner_update_error    TEXT,         -- failure detail for the last update attempt
     runner_update_at       TIMESTAMPTZ,  -- when the update state last changed
-    arbiter_yield    BOOLEAN NOT NULL DEFAULT false, -- gpu-arbiter's yield request (00018)
-    arbiter_yield_at TIMESTAMPTZ,                    -- when gpu-arbiter last wrote it
     updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_by TEXT
 );
@@ -440,7 +438,7 @@ INSERT INTO runner_control (id, paused) VALUES (1, false) ON CONFLICT (id) DO NO
   job is *claimed*), it stays fresh on a drained queue, so it distinguishes
   "alive but idle" from "down" (§1.7). The Go collector exposes it as
   `earmark_runner_alive_seconds` (§2.16). `NULL` until the first stamp; writes
-  are best-effort and never block the claim path. A runner in HTTP mode also
+  are best-effort and never block the claim path. The runner also
   carries its self-report (host, GPU, latest error, recent warnings) on this
   heartbeat; the server keeps it in `runner_reports` (§1.12).
 - **`runner_version` / `desired_runner_version`** — the runner self-update
@@ -475,7 +473,7 @@ INSERT INTO runner_control (id, paused) VALUES (1, false) ON CONFLICT (id) DO NO
   it, so an attempt at a target that was replaced meanwhile (by the follower or
   an operator) never marks the new target `updating` / `success` / `failed` — the
   new target stays `requested` and is picked up on the next poll. A runner that
-  predates this stamps unconditionally (HTTP mode: no `version` field, §2.12.3). **Precondition:** the
+  predates this stamps unconditionally (no `version` field, §2.12.3). **Precondition:** the
   runner's install dir must be writable by the runner's user (the swap renames
   `runner.py.new` into it); a non-writable dir fails fast with an actionable
   `failed` error before any fetch, rather than a cryptic mid-swap `EACCES`.
@@ -683,9 +681,8 @@ never momentarily unbounded.
 With `RUNNER_FOLLOW_SERVER_VERSION=true` (§2.4; chart `mcp.runnerFollowServerVersion`)
 the server's own release becomes the runner's desired version, so merge → release →
 chart/image bump → the runner updates itself, with no re-pin on the runner host. It
-works for DB-mode and HTTP-mode runners alike because it is **materialised in
-`runner_control`**: the runner's self-update above is unchanged and reads the same
-`desired_runner_version` / `runner_update_state` either way.
+is **materialised in `runner_control`**: the runner's self-update above is unchanged
+and reads the same `desired_runner_version` / `runner_update_state`.
 
 - **Writer.** `earmark mcp` with the HTTP transport (the deployed pod that also serves
   the runner API; a stdio session never writes) runs one tick at startup and one every
@@ -698,8 +695,8 @@ works for DB-mode and HTTP-mode runners alike because it is **materialised in
   `desired_runner_version_source = 'follow'`, `runner_update_state = 'requested'`,
   `runner_update_error = NULL`, `runner_update_at = now()` — **never** `paused`,
   `run_limit`, `phase`, `updated_at` or `updated_by`. `updated_by` is the other writers'
-  audit column (the batch coordinator, the pause controls, gpu-arbiter's legacy hold,
-  which its resume reads), so it is not the ownership marker; the source column is.
+  audit column (the batch coordinator, the pause controls), so it is not the
+  ownership marker; the source column is.
 - **Ownership — an operator request wins.** The operator writes
   (`POST /api/v1/runner/update`, `/actions/runner-update`) set
   `desired_runner_version_source = 'operator'`; a clear sets the version **and** the
@@ -785,47 +782,28 @@ Everything the runner host's deployment tooling installs stays at whatever that 
 last applied: the Python venv and its packages (a `runner.py` that needs a new
 dependency cannot self-update into it — its `--self-check` fails the import and the
 update ends `failed`, the running file untouched), the gpu-arbiter gate helper, the
-stop/reap helpers, and the service wrapper's configuration and environment. A
-self-update **rollback to a runner tag that predates the HTTP API** (§2.12.3) on a host
-in HTTP mode silently falls back to `DATABASE_URL` if that is still set in the service
-env — it ignores `EARMARK_API_URL` / `EARMARK_RUNNER_TOKEN` and talks to Postgres
-directly again. With `DATABASE_URL` removed (the cutover step), such a candidate cannot
-even import (it reads `DATABASE_URL` at import time), so its `--self-check` fails and
-the update ends `failed` with the running file untouched. Remove `DATABASE_URL` after
-the HTTP cutover.
+stop/reap helpers, and the service wrapper's configuration and environment.
 
-#### gpu-arbiter yield — `runner_control.arbiter_yield` (migration 00018)
+#### Parking between windows
 
-`arbiter_yield` is gpu-arbiter's **own** request that the ASR runner step off the GPU (a
-higher-priority tenant — a game, ComfyUI — wants the card). It is written **only** by
-gpu-arbiter's `gpu_gate` (the GPU gate script beside the runner): yield sets it `true` and `arbiter_yield_at = now()`;
-resume sets it `false` and `arbiter_yield_at = now()`. With it, `phase` has one writer again —
-`earmark batch` and operators — instead of the gate borrowing `phase='analyze'` (the legacy
-hold, `updated_by LIKE 'gpu-arbiter:yield:%'`, which the new gate's resume still undoes so an
-in-flight old-style hold is released after the upgrade; the new gate never writes `phase`).
-
-The runner parks when **paused OR phase='analyze' (any non-GPU phase) OR arbiter_yield** — at
+The runner parks when **paused OR phase='analyze' (any non-GPU phase)** — at
 the gate between jobs and, for a chunked job, **between windows** (the checkpoint keeps the
 finished windows; the job is released with its attempt refunded, as on a stop, and the next gate
-parks). An eviction therefore costs at most one window. This applies to `paused` too: pausing
-now stops a long job at its next window boundary (≤ `ASR_CHUNK_WINDOW_SECONDS` of audio) instead
+parks). A park therefore costs at most one window. This applies to `paused` too: pausing
+stops a long job at its next window boundary (≤ `ASR_CHUNK_WINDOW_SECONDS` of audio) instead
 of after the whole file; it resumes from the checkpoint on unpause. Two cases still finish
 before parking: a single-pass file (at or under `ASR_CHUNK_THRESHOLD_SECONDS`, one window
-anyway), and a chunked job whose checkpoint is disabled or failed to save — yielding without one
-would discard the finished windows, so a flapping gate could cycle the job with no progress. The
-mid-job check reconnects the job connection if it was lost (a dead connection would otherwise
-read "keep going"). A yield refunds the job's **attempt** but not `run_limit`: the claim
-decremented it, so a bounded run (`earmark batch`) spends one more unit when the yielded job is
-claimed again — a bounded run counts claims, not books. A runner reads the column defensively:
-absent (a database older than 00018), a missing row or a read error is `false`. The Go service
-only reads it — `/api/v1/status` `pipeline.arbiterYield` / `arbiterYieldAt` ("held by
-gpu-arbiter"). **Deploy order:** an earmark release containing 00018 and a runner pin bump
-first; the `gpu_gate` change that writes
-`arbiter_yield` ships with or after that pin bump, never before (the gate does not tolerate a
-schema without the column). The gate's `resume`, `busy` and `heartbeat-age` are
-also served over HTTP (`POST /api/v1/asr/arbiter/resume`, `GET /api/v1/asr/control`,
-§2.12.3), with the same transaction and timeouts, for a gate configured with the
-runner API's credentials.
+anyway), and a chunked job whose checkpoint is disabled or failed to save — parking without one
+would discard the finished windows, so a flapping gate could cycle the job with no progress.
+A park refunds the job's **attempt** but not `run_limit`: the claim
+decremented it, so a bounded run (`earmark batch`) spends one more unit when the parked job is
+claimed again — a bounded run counts claims, not books. A runner reads the control row
+defensively: a missing row or a read error is the defaults (not paused, `phase` `idle`).
+
+The gpu-arbiter gate helper beside the runner reads `gpuParked` and
+`heartbeatAgeSeconds` from `GET /api/v1/asr/control` (§2.12.3). Its `resume`
+transition is kept as a compatibility no-op (`POST /api/v1/asr/arbiter/resume`,
+§2.12.3).
 
 #### GPU phase control + self-parking — `runner_control.phase`
 
@@ -866,10 +844,10 @@ Phase values **as the runner interprets them**:
 | any other value | unrecognised → fail safe (treat as "do not use the GPU") | **parked to CPU** |
 
 **Self-parking rule.** Between jobs — and between the windows of a chunked job, which then
-yields (see `arbiter_yield` above) — the runner decides:
+parks (see "Parking between windows" above) — the runner decides:
 
 ```
-park the model OFF the GPU  iff  paused  OR  phase NOT IN (NULL, 'idle', 'transcribe')  OR  arbiter_yield
+park the model OFF the GPU  iff  paused  OR  phase NOT IN (NULL, 'idle', 'transcribe')
 ```
 
 When parking, the runner moves its model to host RAM (`asr_model.cpu()` +
@@ -1521,11 +1499,12 @@ there is no other schema code. The version is recorded in `goose_db_version`.
 | 14 | `00014_finding_labels_scorecard.sql` | Model quality over time (§2.15 "Labels and scorecards"): the append-only `finding_labels` table (UPDATE/DELETE refused by a row trigger, TRUNCATE by a statement trigger; generated `correction_key` and `target`), the `finding_correction_key()` function (13's `correction_key` expression verbatim), and the read-only views `finding_label_current`, `recipe_scorecard` and `decide_scorecard`. One new table, three views, two functions; no ALTER, no backfill, no lock beyond the ACCESS SHARE a view takes (`lock_timeout` 5s). Down refuses while `finding_labels` has rows unless the session sets `earmark.allow_data_loss = 'on'`. |
 | 15 | `00015_decide_duplicates.sql` | The decide step records agreement and conflict (§2.17 "Version history", §2.19 "Agreeing and conflicting findings"): `finding_events.outcome` gains `duplicate` (a duplicate decision must name its representative), and `finding_events.related_finding_id` — a plain column, no foreign key on the append-only log — names a duplicate's representative or an `overlap_dup` loser's winner, with a partial index. Locks only `finding_events` (ACCESS EXCLUSIVE, `lock_timeout` 5s); no rewrite. The representative CHECK is added `NOT VALID`, so Up after an opted-in Down (which keeps the append-only log's `duplicate` decisions and drops their pointer) succeeds. Down refuses while any event names a related finding unless `earmark.allow_data_loss = 'on'`, and restores the old outcome CHECK `NOT VALID` (recorded `duplicate` decisions are kept). Its Down takes the lock before the refusal check. 14 (jedwards1230/earmark#193) must be merged first (versions are applied strictly in order). |
 | 17 | `00017_asr_pilot.sql` | The second-ASR pilot (§1.11): `pilot_transcripts` (one row per track × model × revision × scope, written by `runner/pilot.py`; `production_transcript_id` → `transcripts(id) ON DELETE CASCADE`) and `finding_asr_votes` (one asr_vote per finding × pilot transcript — `heard_replacement`, `heard_original`, `neither`, `unmappable` or `style_only` — written by `earmark asr-pilot vote --yes`; cascades from both the finding and the pilot transcript). Two new tables, no ALTER, no backfill; the two foreign keys take SHARE ROW EXCLUSIVE on `transcript_findings` then `transcripts`, locked up front (`lock_timeout` 5s) in the order that cannot deadlock against a requeue (which row-locks transcripts, writes findings, then deletes transcripts). Down refuses while `pilot_transcripts` has rows unless `earmark.allow_data_loss = 'on'`. `pilot_transcripts` is replaced by `pilot_texts` in 23. |
-| 18 | `00018_runner_arbiter_yield.sql` | (Version 16 is unused: it was planned for this migration, which merged after 17.) gpu-arbiter's own yield request (§1.4 "gpu-arbiter yield"): `runner_control.arbiter_yield BOOLEAN NOT NULL DEFAULT false` and `arbiter_yield_at TIMESTAMPTZ`, both `ADD COLUMN IF NOT EXISTS` (Down `DROP COLUMN IF EXISTS`). A constant default rewrites nothing; ACCESS EXCLUSIVE on the one-row `runner_control` only, `lock_timeout` 5s. |
+| 18 | `00018_runner_arbiter_yield.sql` | (Version 16 is unused: it was planned for this migration, which merged after 17.) gpu-arbiter's own yield request (retired; the columns are dropped by 00024): `runner_control.arbiter_yield BOOLEAN NOT NULL DEFAULT false` and `arbiter_yield_at TIMESTAMPTZ`, both `ADD COLUMN IF NOT EXISTS` (Down `DROP COLUMN IF EXISTS`). A constant default rewrites nothing; ACCESS EXCLUSIVE on the one-row `runner_control` only, `lock_timeout` 5s. |
 | 19 | `00019_finding_events_detail.sql` | The audio-vote rung's audit record (§2.17 "Version history", §2.19 "Audio-vote rung"): `finding_events.detail JSONB`, nullable, with `CHECK (detail IS NULL OR jsonb_typeof(detail) = 'object')` added `NOT VALID` (every existing row is NULL, so a validating scan under the lock would prove nothing). No default, no rewrite, no backfill; neither statement is `IF NOT EXISTS`-guarded (goose applies the version once, in one transaction); ACCESS EXCLUSIVE on `finding_events` for a moment, `lock_timeout` 5s; the append-only triggers are row triggers and do not fire for DDL. Ends 17's "nothing reads it in decide": the rung reads `finding_asr_votes`. Down refuses while any row carries a detail unless `earmark.allow_data_loss = 'on'`. |
 | 21 | `00021_runner_desired_version_source.sql` | (There is no version 20; goose allows gaps, as with 16. Versions are applied in order, so merge order is jedwards1230/earmark#242 → #243 (this, 21) → #244 (22) → #245 (23).) Who set the runner's desired version (§1.4 "Following the server version"): `runner_control.desired_runner_version_source TEXT`, nullable, `CHECK (… IS NULL OR … IN ('operator','follow'))`, `ADD COLUMN IF NOT EXISTS` (Down `DROP COLUMN IF EXISTS`). No default, no rewrite, no backfill — `NULL` reads as an operator's (or no) request. ACCESS EXCLUSIVE on the one-row `runner_control` only, `lock_timeout` 5s. |
 | 22 | `00022_runner_reports.sql` | The runner self-report (§1.12): `runner_reports` — the latest report per runner identity (`runner` PK, `version`, `host`, `pid`, `started_at`, `gpu`/`last_error` JSONB objects, `log_tail` JSONB array, `reported_at`) plus `runner_reports_reported_at_idx`. New table only: no ALTER, no lock on an existing table, nothing backfilled (`lock_timeout` 5s by convention). Down drops it without a guard — every row is re-sent by the next heartbeat. Versions apply strictly in order and there is no version 20 (goose allows gaps), so the merge order is jedwards1230/earmark#242 → #243 (21) → #244 (this, 22) → #245 (23). |
 | 23 | `00023_pilot_texts.sql` | (Follows 21 and 22, jedwards1230/earmark#243 and #244.) Retires the second-ASR pilot's bulk (§1.11): `pilot_texts` (`id` = the `pilot_transcripts` id, `file_path`, `production_transcript_id` → `transcripts(id) ON DELETE CASCADE`, `model_id`, `model_revision`, `scope` with 17's CHECK, `raw_text`, `created_at`; 17's unique key and production index) filled from `pilot_transcripts` verbatim, so the spelling pass reads the same rows; `finding_asr_votes.model_revision TEXT NOT NULL` (and `model_id`) set from each vote's pilot row; the votes' foreign key moves from `pilot_transcripts` to `pilot_texts` (same ids, `ON DELETE CASCADE`); `DROP TABLE pilot_transcripts` (547 MB, 415 MB of it segments; the files are returned at once). Locks `transcripts`, `pilot_transcripts`, `finding_asr_votes` ACCESS EXCLUSIVE up front, in that order (dropping a table with a foreign key locks the referenced table's RI triggers; a requeue locks `transcripts` first), `lock_timeout` 5s; readers of `transcripts` wait for the ~100 MB copy (about 2 s on a local disk). Down recreates `pilot_transcripts` empty with 17's schema and foreign key, and refuses while `pilot_texts` or `finding_asr_votes` has rows unless `earmark.allow_data_loss = 'on'` (then the votes are deleted); the data comes back only from a `pg_dump` taken before applying. |
+| 24 | `00024_drop_runner_arbiter_yield.sql` | Drops `runner_control.arbiter_yield` and `arbiter_yield_at` (added by 00018; nothing sets or reads them any more). `DROP COLUMN IF EXISTS`, `lock_timeout` 5s; Down re-adds them as 00018 did. |
 
 **Rules.** Schema changes are new numbered files; a migration that has shipped
 is never edited. **Migrations are merged and deployed strictly in version
@@ -2341,14 +2320,14 @@ CREATE TABLE finding_asr_votes (
 
 ### 1.12 Runner self-report — `runner_reports` (migration 22)
 
-Checking the GPU host needs no remote shell. A runner in **HTTP mode**
+Checking the GPU host needs no remote shell. The runner
 (§2.12.3) carries a self-report on its liveness heartbeat
 (`POST /api/v1/asr/heartbeat`, every poll cycle): who and where it is, the GPU
 it sees, its latest failure, and its most recent WARNING-and-above log lines.
 The server keeps the **latest copy per runner identity** and serves it
 read-only: a summary per runner in `GET /api/v1/status` (`runnerReports[]`)
 and the full report, log tail included, at `GET /api/v1/runner/report`
-(§2.12). A runner in DB mode sends nothing new; its row never appears.
+(§2.12).
 
 ```sql
 CREATE TABLE runner_reports (
@@ -2719,7 +2698,7 @@ All env var names are fixed. No synonyms, no alternatives.
 | `EMBED_BATCH_SIZE` | no | `32`. Max transcripts the embed worker selects **per poll cycle** for BOTH gated-flow (`EVAL_GATES_EMBED`) passes — the eval pass and the embed pass each `… ORDER BY t.created_at ASC LIMIT $1`. Bounds the worker's per-cycle memory: an unbounded selection loads every matching transcript's `segments` JSONB into one slice, which OOM-kills the pod on a large backlog (e.g. a full re-embed after re-segmentation). The worker drains a backlog across cycles — a transcript that gets eval'd/embedded drops out of the next cycle's selection — and **loops immediately (no `pollInterval` sleep) whenever a pass returns a full batch**, so a multi-thousand-item backlog drains in back-to-back cycles rather than one batch per poll interval. Must be a **positive integer** — a non-positive or non-numeric value is fatal at startup (the OOM guard must never silently round-trip to unbounded). The ungated single-pass selection (`GetCompletedTranscripts`) is bounded by the same value but **keyset-paged** (`ORDER BY created_at, id`, `(created_at, id) > cursor`, `LIMIT`): each cycle walks every page, embedding one page before loading the next, so memory is bounded by one page while transcripts that keep failing to embed can never starve the ones behind them; the worker then sleeps `pollInterval` unless something was embedded (no hot retry of a failing transcript). |
 | `LIBRARY_COLLECTIONS` | no | JSON array describing each library root's shape, for the dashboard's author/title labels (see below). Empty → generic fallback. |
 | `CONTROL_API_TOKEN` | no | Bearer token required on the mutating control-API endpoints (§2.7). Empty → those endpoints fail closed (`503`); read endpoints are always open. |
-| `RUNNER_API_TOKEN` | no | Bearer token required on **every** ASR runner API route (`/api/v1/asr/*`, §2.12.3) — the runner's job protocol and gpu-arbiter's resume over HTTP. A separate secret from `CONTROL_API_TOKEN`; neither opens the other's routes, and `earmark mcp` **refuses to start** when both are set to the same value (the error names the two variables, never the value). Empty → every runner route fails closed (`503`) and runners stay on `DATABASE_URL`. Read by `earmark mcp` (chart: `secrets.runnerApiToken`). |
+| `RUNNER_API_TOKEN` | no | Bearer token required on **every** ASR runner API route (`/api/v1/asr/*`, §2.12.3) — the runner's job protocol (and the gpu-arbiter gate's compatibility `resume`) over HTTP. A separate secret from `CONTROL_API_TOKEN`; neither opens the other's routes, and `earmark mcp` **refuses to start** when both are set to the same value (the error names the two variables, never the value). Empty → every runner route fails closed (`503`) and the runner cannot run. Read by `earmark mcp` (chart: `secrets.runnerApiToken`). |
 | `RUNNER_FOLLOW_SERVER_VERSION` | no | `false`. When `true`, `earmark mcp` (HTTP transport only) makes **its own release tag** the runner's desired version: at startup and every 60 s it writes `desired_runner_version = v<X.Y.Z>`, `desired_runner_version_source = 'follow'`, `runner_update_state = 'requested'` into `runner_control`, so a release deployed to the cluster updates the runner with no runner-host re-pin (§1.4 "Following the server version"). Only a release build follows: a version that is not `X.Y.Z` / `vX.Y.Z` (a `dev` or dirty build) writes nothing. An operator request (`POST /api/v1/runner/update`, the dashboard) always wins until it is cleared. **Enable only once every `earmark mcp` replica runs a release ≥ the one that added it** (§1.4 "Following the server version", "Rollout"). Accepts `strconv.ParseBool` values; anything else is **fatal** at startup. Chart: `mcp.runnerFollowServerVersion`. |
 | `EVAL_MAX_FINDINGS_PER_CHUNK` | no | `12`. Cap on findings kept per chunk by the eval judge (highest-confidence retained; the judge over-flags). `<= 0` disables the cap. See §2.15. |
 | `EVAL_REASONING_EFFORT` | no | `auto`. The judge request's `reasoning_effort`, for every judge model. `auto`: `"none"` for local models, omitted when the model id contains `anthropic/`, `openrouter/` or `openai/` (aliases that hide the provider need `omit`); `omit`: never sent; any other value is sent verbatim. A propose model setting's `reasoning_effort` param outranks it. See §2.15. |
@@ -2798,9 +2777,8 @@ vars are new and **optional** — see §2.13 for the vocabulary.
 
 | Variable | Required | Default / Notes |
 |----------|----------|-----------------|
-| `DATABASE_URL` | yes unless `EARMARK_API_URL` + `EARMARK_RUNNER_TOKEN` set | Same DSN as Go service — DB mode: the runner connects directly to the CNPG rw endpoint (or a LAN route to it). Ignored (logged once) in HTTP mode. |
-| `EARMARK_API_URL` | no | Base URL of the earmark MCP pod's HTTP surface, e.g. `https://earmark.example.com` (a trailing `/` is tolerated). With `EARMARK_RUNNER_TOKEN` it switches the runner to **HTTP mode**: every claim / heartbeat / done / fail / release / control read goes through the ASR runner API (§2.12.3) instead of Postgres. Setting exactly one of the pair is a startup (and `--self-check`) error; neither = DB mode exactly as before, so the server and the runner deploy in either order. Must be **`https://`** — the bearer token rides on every request, so `http://` is a startup and `--self-check` error unless `EARMARK_API_ALLOW_HTTP=1`. Also an error: credentials (`user:pass@`), a query (`?`) or a fragment (`#`) — the runner appends the route to the base, so either would swallow it and every call would 404 forever. The errors never echo the value. |
-| `EARMARK_RUNNER_TOKEN` | no | The bearer token for the runner API — the server's `RUNNER_API_TOKEN` (in the chart, the Secret named by `secrets.runnerApiToken.existingSecret`). Required with `EARMARK_API_URL` (see above). Printable ASCII without spaces only (`!`–`~`): anything else — whitespace inside it, a control character, non-ASCII — cannot be sent as a header and is a startup and `--self-check` error that never echoes the value (surrounding whitespace is trimmed). |
+| `EARMARK_API_URL` | yes | Base URL of the earmark MCP pod's HTTP surface, e.g. `https://earmark.example.com` (a trailing `/` is tolerated). Every claim / heartbeat / done / fail / release / control read goes through the ASR runner API (§2.12.3); the runner has no database connection. With `EARMARK_RUNNER_TOKEN` it is required: if either is unset the runner exits at startup (and `--self-check` fails) naming both variables. Must be **`https://`** — the bearer token rides on every request, so `http://` is a startup and `--self-check` error unless `EARMARK_API_ALLOW_HTTP=1`. Also an error: credentials (`user:pass@`), a query (`?`) or a fragment (`#`) — the runner appends the route to the base, so either would swallow it and every call would 404 forever. The errors never echo the value. |
+| `EARMARK_RUNNER_TOKEN` | yes | The bearer token for the runner API — the server's `RUNNER_API_TOKEN` (in the chart, the Secret named by `secrets.runnerApiToken.existingSecret`). Required with `EARMARK_API_URL` (see above). Printable ASCII without spaces only (`!`–`~`): anything else — whitespace inside it, a control character, non-ASCII — cannot be sent as a header and is a startup and `--self-check` error that never echoes the value (surrounding whitespace is trimmed). |
 | `EARMARK_API_ALLOW_HTTP` | no | `1` lets `EARMARK_API_URL` be `http://` — the token then crosses the network in cleartext (the runner logs a warning at startup). For a trusted local test setup only; any other value, or unset, refuses `http://`. |
 | `RUNNER_IDENTITY` | no | `asr-runner` (included in `claimed_by`) |
 | `RUNNER_POLL_INTERVAL_SECONDS` | no | `30` |
@@ -3031,7 +3009,7 @@ actions (`/actions/*`, guarded by the `HX-Request` header). It writes the
 | `DELETE` | `/api/v1/pipeline/run` | bearer | — | `200` clears the bounded run (`run_limit→NULL`) |
 | `POST` | `/api/v1/runner/update` | bearer | `{"version":"<tag or 40-char SHA>"}` (empty/omitted clears) | `202 {runningVersion,desiredVersion,desiredSource,state,updateAvailable,…}` — request the runner self-update to that ref (sets `desired_runner_version` + `'requested'`, source `operator`); the runner performs the swap (§1.4). An operator request wins over `RUNNER_FOLLOW_SERVER_VERSION` until cleared; clearing resumes following (§1.4 "Following the server version") |
 | `GET` | `/api/v1/openapi.yaml` | none | — | `200` this API's OpenAPI 3.1 contract (`application/yaml`), served verbatim from bytes embedded in the binary so a deployed instance is self-describing |
-| `*` | `/api/v1/asr/*` | runner bearer | JSON | The ASR runner API — the runner's claim / heartbeat / done / fail / release protocol and gpu-arbiter's resume, 13 operations under `RUNNER_API_TOKEN`: §2.12.3 |
+| `*` | `/api/v1/asr/*` | runner bearer | JSON | The ASR runner API — the runner's claim / heartbeat / done / fail / release protocol plus the gpu-arbiter gate's compatibility `resume`, 13 operations under `RUNNER_API_TOKEN`: §2.12.3 |
 
 **`pipeline` object** — a derived 3-stage lifecycle view (Transcribe → Eval → Embed) computed at read-time from already-fetched signals:
 
@@ -3046,8 +3024,6 @@ actions (`/actions/*`, guarded by the `HX-Request` header). It writes the
   "embedBacklog":    3,     // completed transcripts not yet embedded
   "gpuCommitted":    true,  // pipeline currently owns the GPU (transcribing or evaluating)
   "gpuProbed":       true,  // gpu-arbiter probe is configured and reachable
-  "arbiterYield":    false, // gpu-arbiter holds the ASR runner off the GPU (runner_control.arbiter_yield, §1.4)
-  "arbiterYieldAt":  "2026-11-03T11:00:00Z", // last gpu-arbiter yield/resume write; omitted until one
   "fullyDone":       false, // all stages complete (pending==0 && claimed==0 && embedBacklog==0 && eval covered)
 
   // Per-track stage bucket counts for the segmented pipeline bar.
@@ -3484,16 +3460,14 @@ role.
 
 #### 2.12.3 ASR runner API — `/api/v1/asr/*`
 
-The ASR runner's database protocol (§1.3, §1.4, §1.5) and gpu-arbiter's resume
-transition, served over HTTP by the same MCP pod, so the runner host needs no
-route to Postgres. Every statement is the runner's own SQL moved server-side
-(`internal/db/runnerapi.go`) with the same semantics, so a runner in HTTP mode
-and a runner still on `DATABASE_URL` drive the same rows the same way and can be
-deployed in either order; the API itself needs no schema change (the
-heartbeat's optional self-report is stored in `runner_reports`, §1.12). The one addition is the claim's
-recovery of the caller's own orphaned claim (§1.3 "Claim recovery"). The runner
-picks the mode from its environment (§2.4): `EARMARK_API_URL` +
-`EARMARK_RUNNER_TOKEN` → HTTP. **HTTPS only**: the runner refuses an `http://`
+The ASR runner's job protocol (§1.3, §1.4, §1.5), served over HTTP by the same MCP
+pod, so the runner host needs no route to Postgres. It is the runner's only
+interface: the runner reads `EARMARK_API_URL` + `EARMARK_RUNNER_TOKEN` from its
+environment (§2.4) and exits at startup if either is unset. Every statement is
+the runner's SQL running server-side (`internal/db/runnerapi.go`); the API
+needs no schema change (the heartbeat's optional self-report is stored in
+`runner_reports`, §1.12). The claim also recovers the caller's own orphaned
+claim (§1.3 "Claim recovery"). **HTTPS only**: the runner refuses an `http://`
 base URL unless `EARMARK_API_ALLOW_HTTP=1` (the token is on every request, so it
 would cross the network in cleartext before any redirect could help — and the
 runner never follows a redirect anyway).
@@ -3551,13 +3525,12 @@ the status code alone, never the body (see Auth):
   and must not fail work that is otherwise fine.
 - The routes' documented outcomes are answers, not errors: `409 claim lost`
   (job heartbeat, complete — stop working on the job), `404` on
-  `GET /api/v1/asr/jobs/{id}` (no such job), `503 runner_control busy` on the
-  arbiter resume (retry).
+  `GET /api/v1/asr/jobs/{id}` (no such job).
 
 | Method | Path | Body | Success |
 |---|---|---|---|
-| `GET` | `/api/v1/asr/info` | — | `200 {"apiVersion":1,"serverVersion":"<build>","schemaVersion":<goose version>,"features":[…]}` — discovery; `features` names the supported route groups: `control`, `heartbeat`, `gpu-parked`, `update-state`, `claim`, `jobs`, `arbiter-resume`. Replaces a client's direct check for migration 00018's columns (any server serving this route is far past 00018). |
-| `GET` | `/api/v1/asr/control` | — | `200 {"paused","runLimit","phase","arbiterYield","arbiterYieldAt","pendingWork","desiredRunnerVersion","runnerUpdateState","runnerVersion","gpuParked","heartbeatAgeSeconds","desiredRunnerVersionSource"}` — one unlocked read of `runner_control` (missing row → not paused, `runLimit` null, `phase` `"idle"`, no yield, versions null; NULL phase → `"idle"`) plus `EXISTS (pending AND attempts < 3)`. `gpuParked` is `runner_gpu_parked` (only a definite `true` means parked); `heartbeatAgeSeconds` is `now() - runner_heartbeat_at` (null = never stamped); `arbiterYieldAt` RFC 3339; `desiredRunnerVersionSource` (added with migration 00021) is `operator`, `follow` or null — who set `desiredRunnerVersion` (§1.4 "Following the server version"), informational. Advisory, like the runner's own reads. |
+| `GET` | `/api/v1/asr/info` | — | `200 {"apiVersion":1,"serverVersion":"<build>","schemaVersion":<goose version>,"features":[…]}` — discovery; `features` names the supported route groups: `control`, `heartbeat`, `gpu-parked`, `update-state`, `claim`, `jobs`, `arbiter-resume`. |
+| `GET` | `/api/v1/asr/control` | — | `200 {"paused","runLimit","phase","pendingWork","desiredRunnerVersion","runnerUpdateState","runnerVersion","gpuParked","heartbeatAgeSeconds","desiredRunnerVersionSource"}` — one unlocked read of `runner_control` (missing row → not paused, `runLimit` null, `phase` `"idle"`, versions null; NULL phase → `"idle"`) plus `EXISTS (pending AND attempts < 3)`. `gpuParked` is `runner_gpu_parked` (only a definite `true` means parked); `heartbeatAgeSeconds` is `now() - runner_heartbeat_at` (null = never stamped); `desiredRunnerVersionSource` (added with migration 00021) is `operator`, `follow` or null — who set `desiredRunnerVersion` (§1.4 "Following the server version"), informational. Advisory, like the runner's own reads. |
 | `POST` | `/api/v1/asr/heartbeat` | `{"version":string}` + the optional self-report `{"runner","host","pid","startedAt","gpu","lastError","logTail"}` (§1.12) | `204` — `runner_heartbeat_at = now()`, plus `runner_version` when `version` is non-empty (empty/absent = liveness only). That UPDATE alone decides the response. With `runner` set, the self-report is then upserted into `runner_reports` best-effort: a malformed report is skipped and a failed upsert logged, never turning the `204` into an error (§1.12). |
 | `PUT` | `/api/v1/asr/gpu-parked` | `{"parked":bool}` (required) | `204` — `runner_gpu_parked = parked` (§1.4 "Acknowledgement"). |
 | `PUT` | `/api/v1/asr/update-state` | `{"state":"updating"\|"success"\|"failed","error":string\|null,"version"?:string\|null}` | `204` — `runner_update_state`, `runner_update_error` (NUL bytes dropped, truncated to 2000 characters), `runner_update_at = now()`. Any other state, `requested` and `idle` included (the control API's), → `400`. `version` (optional, additive) is the target the transition belongs to: when present the write applies only `WHERE desired_runner_version IS NOT DISTINCT FROM version` and is otherwise a **no-op that still answers `204`** (the target was replaced meanwhile; nothing to retry — §1.4 "Following the server version"); absent or `null` is the legacy unconditional write (older runners). A server that predates the field ignores it (unknown fields are ignored) and writes unconditionally. |
@@ -3568,7 +3541,7 @@ the status code alone, never the body (see Auth):
 | `POST` | `/api/v1/asr/jobs/{id}/release` | `{"runner"}` | `200 {"released":bool}` — back to `pending`, attempt refunded (`GREATEST(attempts-1,0)`), guarded on the claim; `false` = not this runner's claim, nothing changed. |
 | `POST` | `/api/v1/asr/jobs/{id}/release-transient` | `{"runner","error"}` | `200 {"status":"pending"\|"failed"\|null}` — §1.3 "Transient vs permanent failures" (attempt kept; `failed` with `max attempts reached; last transient error: …` at 3 attempts; error NUL-stripped and truncated to 2000); `null` = not this runner's claim. |
 | `POST` | `/api/v1/asr/jobs/{id}/fail` | `{"runner","error"}` | `200 {"failed":bool}` — §1.3 "Mark failed" (error NUL-stripped and truncated to 2000 — a NUL, which Postgres text rejects, must not turn a fail into a `422` that leaves the job claimed), guarded on the claim. |
-| `POST` | `/api/v1/asr/arbiter/resume` | `{}` (optional `{"actor":string}`, ignored for now; empty body allowed) | `200 {"rowMissing":bool,"yieldCleared":bool,"legacyReleased":bool}` — see "gpu-arbiter resume" below; **`503 {"error":"runner_control busy"}`** when the row stays locked (the arbiter retries). |
+| `POST` | `/api/v1/asr/arbiter/resume` | `{}` (optional `{"actor":string}`, ignored; empty body allowed) | `200 {"rowMissing":false,"yieldCleared":false,"legacyReleased":false}` — a compatibility no-op, see "gpu-arbiter resume" below. |
 
 **complete.** Body `{"runner", "language" (required, non-empty), "modelName" (required,
 non-empty), "durationSeconds" (required),
@@ -3615,21 +3588,15 @@ metrics (`metricsWritten:false`), not the transcript. Locking the row first
 changes no outcome — the only triggers involved are `transcription_jobs`'
 `BEFORE UPDATE` stamps (`updated_at`, `completed_at`).
 
-**gpu-arbiter resume.** The port of the gate's `resume` (the `gpu_gate`
-script, §1.4 "gpu-arbiter yield"): one transaction with
-`SET LOCAL lock_timeout = 2000ms`, `statement_timeout = 2500ms` (750 ms for the
-statements after the lock), around
-`SELECT arbiter_yield, phase, updated_by FROM runner_control WHERE id = 1 FOR UPDATE`.
-Row missing → no-op success (`rowMissing:true`). `arbiter_yield` true →
-`arbiter_yield = false, arbiter_yield_at = now()`. Legacy hold — phase (NULL/''
-→ `idle`) is `analyze` AND `updated_by` starts `gpu-arbiter:yield:` — restores
-the suffix if it is `transcribe`, else NULL, with `updated_at = now(),
-updated_by = 'gpu-arbiter:resume'`. `updated_by` is written on that path only.
-A lock or statement timeout — or the handler's 8 s deadline expiring
-mid-statement or while waiting for a pooled connection — → `503 runner_control
-busy` (the arbiter kills a hook after 10 s). The gate's `busy` reads
-`gpuParked` from `GET /api/v1/asr/control` (definitely `true` → released,
-anything else → busy) and `heartbeat-age` reads `heartbeatAgeSeconds`.
+**gpu-arbiter resume.** `POST /api/v1/asr/arbiter/resume` is kept only so the
+deployed gpu-arbiter gate's `resume` keeps exiting 0 (it expects `200` and
+retries forever on anything else); it can be removed once the gate stops
+calling it. It touches no database state: it answers `200` with
+`rowMissing`, `yieldCleared` and `legacyReleased` all `false` (the gate logs
+those keys), runner auth and the bounded body decode unchanged. The gate's
+`busy` reads `gpuParked` from `GET /api/v1/asr/control` (definitely `true` →
+released, anything else → busy) and `heartbeat-age` reads
+`heartbeatAgeSeconds`.
 
 **Extensibility (binding on both sides).** Every `/api/v1/asr/*` response
 object is **additive-only within `apiVersion` 1**: clients MUST ignore unknown
@@ -3652,14 +3619,12 @@ server logs claim, complete, fail and both releases at Info.
 for its own body (10 s; complete 2 min → `408`, above), cleared once the body
 is read, so a slow client cannot hold a request open while a long complete
 transaction is never cut by it. Each handler bounds its own database work
-(30 s; complete 2 min; resume 8 s). Memory: one
+(30 s; complete 2 min). Memory: one
 complete request peaks at roughly **3–4× its body size** (the body is decoded
 whole, `segments` held verbatim, then bound as a query parameter) — ~40 MB for
 the largest measured transcript, ~250 MB at the 64 MiB cap; size the MCP pod's
 memory limit for the concurrent completes it may see. No migration for the
 API itself; the heartbeat self-report is migration 22 (§1.12).
-The runner's direct database route stays until a separate deployment change
-removes it after cutover.
 
 ### 2.13 ASR Backend Capability Vocabulary
 
