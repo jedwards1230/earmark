@@ -118,7 +118,7 @@ CREATE TABLE transcripts (
     asr_params         JSONB,  -- runner output-shaping settings
     lexicon_id         BIGINT REFERENCES book_lexicons (id) ON DELETE SET NULL,
                                -- 00026: the lexicon the ASR was biased with; NULL = none (CONTRACT §2.21 "Coverage");
-                               -- the complete's lexiconId, kept only when it is the book's current lexicon
+                               -- the complete's lexiconId, kept when it is one of the book's lexicons
 
     CONSTRAINT transcripts_job_id_unique UNIQUE (job_id)
 );

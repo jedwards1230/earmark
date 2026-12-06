@@ -18,6 +18,10 @@ import (
 // runner applies lexicons, so Dune is not_applied instead of a redo. The empty
 // scenario has no books and no runner.
 func (d demoDB) LexiconCoverage(_ context.Context, bookDir string, limit int) (db.LexiconCoverage, error) {
+	bookDir, err := db.CleanBookDir(bookDir) // the real read's normalisation
+	if err != nil {
+		return db.LexiconCoverage{}, err
+	}
 	c := db.LexiconCoverage{List: []db.LexiconBook{}}
 	if d.scenario == "empty" {
 		return c, nil

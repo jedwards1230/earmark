@@ -548,7 +548,7 @@ type TranscriptResult struct {
 	Metrics *RunnerMetrics
 	// LexiconID is the lexicon the runner boosted with (CONTRACT §2.21
 	// "Coverage"); nil when it applied none. CompleteJob stores it only when
-	// it is the book's current lexicon, else NULL.
+	// it is one of the book's lexicons (any version), else NULL.
 	LexiconID *int64
 }
 
@@ -696,7 +696,7 @@ func (db *DB) CompleteJob(ctx context.Context, jobID string, r TranscriptResult)
 		return CompleteResult{}, fmt.Errorf("complete: insert transcript: %w", err)
 	}
 	if err == nil && r.LexiconID != nil && lexiconID == nil {
-		db.log.Warn("complete: lexicon_id is not the book's current lexicon; transcript stored with NULL",
+		db.log.Warn("complete: lexiconId is not a lexicon of this book; transcript stored with NULL",
 			"job_id", jobID, "lexicon_id", *r.LexiconID, "book_dir", path.Dir(filePath))
 	}
 	tag, err := tx.Exec(ctx, `
@@ -722,19 +722,19 @@ func (db *DB) CompleteJob(ctx context.Context, jobID string, r TranscriptResult)
 }
 
 // insertTranscriptSQL is CompleteJob's transcript INSERT. lexicon_id ($15) is
-// kept only when it is the current (newest) lexicon of the track's book
-// directory ($14), else NULL (CONTRACT §2.21 "Coverage": a stale or foreign id
-// is not refused — that would lose a finished transcript — and the caller
-// logs it). RETURNING the stored value; no row on ON CONFLICT.
+// kept when it names a lexicon of the track's book directory ($14), any
+// version: a lexicon regenerated mid-job leaves the transcript recording the
+// one it was made with, and coverage counts it stale against the current one.
+// Another book's id or an unknown one is stored as NULL, never refused — that
+// would lose a finished transcript — and the caller logs it (CONTRACT §1.2).
+// RETURNING the stored value; no row on ON CONFLICT.
 const insertTranscriptSQL = `
 	INSERT INTO transcripts
 	    (job_id, file_path, checksum, language, duration_seconds,
 	     speaker_count, segments, raw_text, model_name,
 	     embedded_asin, asr_model_sha256, asr_runner_version, asr_params, lexicon_id)
 	VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, $9, $10, $11, $12, $13::jsonb,
-	        (SELECT cur.id
-	           FROM (SELECT id FROM book_lexicons WHERE book_dir = $14::text ORDER BY id DESC LIMIT 1) cur
-	          WHERE cur.id = $15::bigint))
+	        (SELECT id FROM book_lexicons WHERE id = $15::bigint AND book_dir = $14::text))
 	ON CONFLICT (job_id) DO NOTHING
 	RETURNING lexicon_id`
 

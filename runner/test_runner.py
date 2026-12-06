@@ -1845,16 +1845,25 @@ class BiasConfigTests(unittest.TestCase):
         file_lines = [ln for ln in written_content[0].splitlines() if ln]
         self.assertEqual(file_lines, terms)
 
-        # Multi-word terms reach the boosting tree as single words, deduplicated
-        # ignoring case (_boosting_words).
-        written_content.clear()
-        with mock.patch.object(runner, "_audio_probe", return_value=self._fake_probe()), \
-             mock.patch.object(runner, "_to_mono_wav", return_value=mono_path), \
-             mock.patch.object(runner.Path, "unlink"), \
-             mock.patch.object(runner, "_apply_boosting_config", side_effect=capture_apply), \
-             mock.patch.object(runner, "_clear_boosting_config"):
-            provider.transcribe(Path("/fake/file.wav"), bias_terms=["Kwisatz Haderach", "kwisatz", "Usul"])
-        self.assertEqual([ln for ln in written_content[0].splitlines() if ln], ["Kwisatz", "Haderach", "Usul"])
+        # A lexicon's multi-word terms reach the boosting tree as single words,
+        # deduplicated ignoring case (_boosting_words); bias_terms (no lexicon,
+        # no active job) go in whole, as they always did.
+        phrases = ["Kwisatz Haderach", "kwisatz", "Usul"]
+        for source, want in (
+            (runner.BIAS_SOURCE_LEXICON, ["Kwisatz", "Haderach", "Usul"]),
+            (runner.BIAS_SOURCE_BIAS_TERMS, phrases),
+            (None, phrases),
+        ):
+            written_content.clear()
+            ctx = None if source is None else runner._JobContext("j", "/b/x.m4b", bias_terms=phrases, bias_source=source)
+            with mock.patch.object(runner, "_active_job", ctx), \
+                 mock.patch.object(runner, "_audio_probe", return_value=self._fake_probe()), \
+                 mock.patch.object(runner, "_to_mono_wav", return_value=mono_path), \
+                 mock.patch.object(runner.Path, "unlink"), \
+                 mock.patch.object(runner, "_apply_boosting_config", side_effect=capture_apply), \
+                 mock.patch.object(runner, "_clear_boosting_config"):
+                provider.transcribe(Path("/fake/file.wav"), bias_terms=phrases)
+            self.assertEqual([ln for ln in written_content[0].splitlines() if ln], want, source)
 
         # Boosting config must always be cleared afterward.
         mock_clear.assert_called_once()
@@ -5343,6 +5352,13 @@ class LexiconMainLoopTests(unittest.TestCase):
         tr, body = self._run(enabled=False, applied=False)
         self.assertIsNone(tr.call_args.args[2], "no terms with ASR_BIASING_ENABLED off")
         self.assertIsNone(body["lexiconId"])
+
+    def test_unreadable_terms_never_fail_the_job(self) -> None:
+        with mock.patch.object(runner, "_job_bias", side_effect=RuntimeError("boom")):
+            tr, body = self._run(enabled=True, applied=False)
+        self.assertIsNone(tr.call_args.args[2], "the job runs unbiased")
+        self.assertIsNone(body["lexiconId"])
+        self.assertFalse(any(r["path"].endswith("/fail") for r in self.api.requests))
 
 
 class AsrWireContractGuardTests(_APITestCase):

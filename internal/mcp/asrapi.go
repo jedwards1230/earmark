@@ -255,7 +255,7 @@ type asrCompleteRequest struct {
 	Metrics          *asrRunMetrics  `json:"metrics"`
 	// LexiconID is the lexicon the runner boosted with: the claim's
 	// lexicon.id when word-boosting ran with its terms, else null or absent.
-	// Stored only when it is still the book's current lexicon (else NULL,
+	// Stored when it is a lexicon of the job's book, any version (else NULL,
 	// logged; db.CompleteJob).
 	LexiconID *int64 `json:"lexiconId"`
 }

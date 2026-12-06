@@ -359,16 +359,20 @@ func TestIntegrationRunnerCompleteLexicon(t *testing.T) {
 	}
 	other := storeLexicon(t, d, "/books/Other", "m")
 
+	// An older lexicon of the same book is kept (regenerated mid-job: the
+	// transcript records the lexicon it was made with) and coverage still
+	// counts it stale against the current one; anything else is NULL.
 	for _, tc := range []struct {
-		name string
-		pick func(old, cur int64) *int64
-		want func(cur int64) *int64
+		name  string
+		pick  func(old, cur int64) *int64
+		want  func(old, cur int64) *int64
+		stale int64
 	}{
-		{"current", func(_, cur int64) *int64 { return &cur }, func(cur int64) *int64 { return &cur }},
-		{"absent", func(_, _ int64) *int64 { return nil }, func(int64) *int64 { return nil }},
-		{"an older lexicon", func(old, _ int64) *int64 { return &old }, func(int64) *int64 { return nil }},
-		{"another book's", func(_, _ int64) *int64 { return &other }, func(int64) *int64 { return nil }},
-		{"unknown", func(_, _ int64) *int64 { return ptr(int64(1 << 40)) }, func(int64) *int64 { return nil }},
+		{"current", func(_, cur int64) *int64 { return &cur }, func(_, cur int64) *int64 { return &cur }, 0},
+		{"absent", func(_, _ int64) *int64 { return nil }, func(_, _ int64) *int64 { return nil }, 1},
+		{"an older lexicon", func(old, _ int64) *int64 { return &old }, func(old, _ int64) *int64 { return &old }, 1},
+		{"another book's", func(_, _ int64) *int64 { return &other }, func(_, _ int64) *int64 { return nil }, 1},
+		{"unknown", func(_, _ int64) *int64 { return ptr(int64(1 << 40)) }, func(_, _ int64) *int64 { return nil }, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			id, dir := seed()
@@ -379,9 +383,16 @@ func TestIntegrationRunnerCompleteLexicon(t *testing.T) {
 			if _, err := d.CompleteJob(ctx, id, r); err != nil {
 				t.Fatalf("complete: %v", err)
 			}
-			got, want := stored(id), tc.want(cur)
+			got, want := stored(id), tc.want(old, cur)
 			if (got == nil) != (want == nil) || (got != nil && *got != *want) {
 				t.Errorf("lexicon_id = %v, want %v", got, want)
+			}
+			cov, err := d.LexiconCoverage(ctx, dir, 1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(cov.List) != 1 || cov.List[0].Stale != tc.stale {
+				t.Errorf("coverage %+v, want %d stale", cov.List, tc.stale)
 			}
 			if j := readJob(t, d, id); j.Status != "done" {
 				t.Errorf("job %+v, want done", j)

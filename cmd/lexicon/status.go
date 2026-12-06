@@ -59,7 +59,7 @@ Examples:
 
 func initStatusFlags() {
 	f := statusCmd.Flags()
-	f.StringVar(&stFlags.book, "book", "", "one book directory (default: the whole library)")
+	f.StringVar(&stFlags.book, "book", "", "one book directory, absolute; a trailing slash is ignored (default: the whole library)")
 	f.BoolVar(&stFlags.json, "json", false, "print JSON")
 	f.IntVar(&stFlags.limit, "limit", 50, fmt.Sprintf("books to list, 0..%d (0: counts only)", db.MaxLexiconCoverageBooks))
 	f.DurationVar(&stFlags.timeout, "timeout", 30*time.Second, "deadline of the read")

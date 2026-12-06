@@ -8,6 +8,7 @@ package db
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"reflect"
 	"strings"
 	"testing"
@@ -307,6 +308,22 @@ func TestIntegrationLexiconCoverageOneBook(t *testing.T) {
 	}
 	if one.Books != 1 || len(one.List) != 1 || one.List[0].Transcripts != 2 || one.List[0].Stale != 1 || one.List[0].Status != LexiconRedo {
 		t.Errorf("one book: %+v (list %+v)", one, one.List)
+	}
+	// The same book named with a trailing slash, a doubled slash or spaces
+	// reads the same row; a relative path or the root is refused.
+	for _, dir := range []string{"/b/Ok/", "/b//Ok", " /b/Ok/ "} {
+		got, err := d.LexiconCoverage(ctx, dir, 50)
+		if err != nil {
+			t.Fatalf("%q: %v", dir, err)
+		}
+		if !reflect.DeepEqual(got, one) {
+			t.Errorf("%q: %+v, want %+v", dir, got, one)
+		}
+	}
+	for _, dir := range []string{"/", "b/Ok", "./b/Ok"} {
+		if _, err := d.LexiconCoverage(ctx, dir, 50); !errors.Is(err, ErrInvalidBookDir) {
+			t.Errorf("%q: err %v, want ErrInvalidBookDir", dir, err)
+		}
 	}
 	all, err := d.LexiconCoverage(ctx, "", 50)
 	if err != nil {

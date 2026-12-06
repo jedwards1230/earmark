@@ -3303,7 +3303,8 @@ class _JobContext:
         self.job_id = job_id
         self.file_path = file_path
         self.bias_terms = bias_terms
-        # Where bias_terms came from (BIAS_SOURCE_*), for caps_skipped_reason.
+        # Where bias_terms came from (BIAS_SOURCE_*): caps_skipped_reason names
+        # it, and the NeMo path splits only a lexicon's terms into words.
         self.bias_source = bias_source
         self.should_yield = should_yield
         # The job's content checksum (transcription_jobs.checksum): a same-size,
@@ -4592,8 +4593,9 @@ class NeMoParakeetProvider(ASRProvider):
 
         When ASR_BIASING_ENABLED is true and *bias_terms* is non-empty, applies
         the boosting_tree word-boosting recipe to the model before inference:
-          1. Writes the single words of bias_terms (_boosting_words) to a temp
-             file, one per line.
+          1. Writes bias_terms to a temp file, one per line — split into single
+             words (_boosting_words) when they are the book lexicon's
+             (_active_job.bias_source), as given when they are bias_terms.
           2. Calls _apply_boosting_config() to mutate model.cfg.decoding.greedy
              and re-initialise the TDT decoder via change_decoding_strategy().
           3. Runs transcription (single-pass or chunked — model config is already
@@ -4609,9 +4611,13 @@ class NeMoParakeetProvider(ASRProvider):
                 "NeMoParakeetProvider.load() must be called before transcribe()"
             )
 
-        # Single name words, not phrases (_boosting_words) — in this NeMo path
-        # only, so a backend that reads phrases can take the terms whole.
-        active_terms = _boosting_words(bias_terms) if (bias_terms and ASR_BIASING_ENABLED) else None
+        # A lexicon's terms reach the boosting tree as single words, not phrases
+        # (_boosting_words) — in this NeMo path only, so a backend that reads
+        # phrases can take them whole. bias_terms (no lexicon) go in as before.
+        active_terms = None
+        if bias_terms and ASR_BIASING_ENABLED:
+            source = _active_job.bias_source if _active_job is not None else None
+            active_terms = _boosting_words(bias_terms) if source == BIAS_SOURCE_LEXICON else bias_terms
 
         # Capability descriptor signals (CONTRACT §2.13):
         #   requested_biasing = the book had non-empty bias_terms (it asked for it),
@@ -4930,7 +4936,13 @@ def main() -> None:
         lexicon_id: int | None = None
         bias_source: str | None = None
         if ASR_BIASING_ENABLED and "biasing" in provider.capabilities():
-            bias_terms, lexicon_id, bias_source = _job_bias(conn, file_path)
+            try:
+                bias_terms, lexicon_id, bias_source = _job_bias(conn, file_path)
+            except Exception:  # the terms must never fail or stall the job
+                log.exception(
+                    "Bias terms unreadable for job %s; transcribing unbiased", job_id
+                )
+                bias_terms, lexicon_id, bias_source = None, None, None
 
         # Heartbeat thread with its OWN API handle (_heartbeat_loop).
         stop_hb = threading.Event()

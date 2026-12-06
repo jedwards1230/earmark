@@ -16,7 +16,9 @@ package db
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"path"
 	"strings"
 	"time"
 
@@ -180,12 +182,37 @@ const lexiconCoverageListSQL = lexiconCoverageCTE + `
 	 ORDER BY failed DESC, (lexicon_id IS NULL) DESC, stale DESC, book_dir
 	 LIMIT $3`
 
+// ErrInvalidBookDir: a LexiconCoverage bookDir that is not an absolute book
+// directory (relative, or the root).
+var ErrInvalidBookDir = errors.New("book_dir must be an absolute book directory")
+
+// CleanBookDir is the book_dir LexiconCoverage reads: trimmed and
+// path.Clean'ed, so "/b/Ok/" and "/b//Ok" name /b/Ok (the directory
+// transcripts and book_lexicons store) rather than building a byte range that
+// matches nothing. "" (the whole library) stays "". A relative path or "/" is
+// ErrInvalidBookDir.
+func CleanBookDir(bookDir string) (string, error) {
+	bookDir = strings.TrimSpace(bookDir)
+	if bookDir == "" {
+		return "", nil
+	}
+	clean := path.Clean(bookDir)
+	if !strings.HasPrefix(clean, "/") || clean == "/" {
+		return "", fmt.Errorf("%w: %q", ErrInvalidBookDir, bookDir)
+	}
+	return clean, nil
+}
+
 // LexiconCoverage classifies the library's books (or the one book bookDir
 // names) and lists, worst first, up to limit of those that need work (0: the
 // counts only; over MaxLexiconCoverageBooks: that). The redo gate and both
 // reads run in one read-only snapshot, so the list agrees with the counts.
+// bookDir goes through CleanBookDir.
 func (db *DB) LexiconCoverage(ctx context.Context, bookDir string, limit int) (LexiconCoverage, error) {
-	bookDir = strings.TrimSpace(bookDir)
+	bookDir, err := CleanBookDir(bookDir)
+	if err != nil {
+		return LexiconCoverage{}, fmt.Errorf("lexicon coverage: %w", err)
+	}
 	limit = min(max(limit, 0), MaxLexiconCoverageBooks)
 	tx, err := db.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
 	if err != nil {

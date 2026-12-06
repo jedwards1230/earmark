@@ -110,7 +110,8 @@ from the claim (CONTRACT §2.21 "How the runner uses it"):
   skipped ("lexicon terms" / "bias terms"). `complete` carries `lexiconId` —
   the claim's lexicon id — only when `capsApplied.context_biasing` is true and
   the terms were the lexicon's; otherwise null. The server keeps it as
-  `transcripts.lexicon_id` when it is still the book's current lexicon.
+  `transcripts.lexicon_id` when it is one of the book's lexicons (an older
+  one, regenerated mid-job, is kept and counts as stale).
 - **The gate.** The self-report on every heartbeat carries `appliesLexicons`
   (= `ASR_BIASING_ENABLED`). The server counts a book whose transcripts predate
   its lexicon as a `redo` only while a runner reporting `true` was seen in the

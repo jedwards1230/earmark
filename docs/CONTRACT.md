@@ -120,14 +120,16 @@ the lexicon the ASR was actually biased with; NULL means "transcribed without
 a lexicon". The claim hands the runner the book's current lexicon (`lexicon:
 {id, asrTerms}`, §2.12.3); a runner that word-boosted with those terms sends
 `lexiconId` on complete, any other runner sends `null` or omits it (an older
-runner), and the server stores it here. The server keeps the id only when it
-is the **current** lexicon of the job's book directory (the newest
-`book_lexicons` row whose `book_dir` is the job's directory) at the time of
-the `INSERT`; anything else — another book's lexicon, an older one, an
-unknown id — is stored as NULL and logged (`complete: lexiconId not stored`),
-never rejected: refusing the complete would throw away a finished transcript
-over a provenance field. A book whose transcripts do not all carry its
-current lexicon's id is a `redo` while a runner applies lexicons, else
+runner), and the server stores it here. The server keeps the id when it is
+**a lexicon of the job's book directory** (a `book_lexicons` row whose
+`book_dir` is the job's directory), any version: a lexicon regenerated while
+the job ran leaves the transcript recording the one it was actually made
+with, which coverage then counts as stale against the current one. Anything
+else — another book's lexicon, an unknown id — is stored as NULL and logged
+(`complete: lexiconId is not a lexicon of this book`), never rejected:
+refusing the complete would throw away a finished transcript over a
+provenance field. A book whose transcripts do not all carry its current
+lexicon's id is a `redo` while a runner applies lexicons, else
 `not_applied` (`GET /api/v1/status` `lexicons`, `earmark lexicon status`).
 
 **Runner-reported provenance (SHOULD, migration 00006).** A runner writes four
@@ -3587,8 +3589,8 @@ jsonb), "rawText", "embeddedAsin"|null, "asrModelSha256"|null,
 "asrRunnerVersion"|null, "asrParams" (object|null), "metrics" (object|null),
 "lexiconId" (integer|null, optional)}`. `lexiconId` is the claim's
 `lexicon.id` when the runner word-boosted with that lexicon's terms, else
-null or absent; the `INSERT` keeps it only when it is still the job's book
-directory's current lexicon, else stores NULL and logs a warning — never a
+null or absent; the `INSERT` keeps it when it is a lexicon of the job's book
+directory (any version), else stores NULL and logs a warning — never a
 rejection (§1.2 `lexicon_id`).
 **U+0000 is dropped** before the write, from every text field (`rawText`,
 `language`, `modelName`, the provenance and metrics strings) and from every
@@ -7599,7 +7601,7 @@ an index read (`pipeline_events_lexicon_idx`).
 book transcribed without its lexicon is flagged for a redo, visibly. Each
 transcript records the lexicon it was biased with (`transcripts.lexicon_id`,
 §1.2 — NULL = none; the runner echoes the claim's lexicon id when it boosted
-with it, and the server keeps only the current one), and
+with it, and the server keeps it when it is one of the book's lexicons), and
 a failed generation is a `lexicon` / `error` pipeline event ("Failures"
 above). Every book with a transcript, a stored lexicon or a recorded failure
 is classified, worst first:
@@ -7642,7 +7644,9 @@ adds `needing_work`, the whole worklist's length, plus
 `runner_applies_lexicons` and `not_applied_books`; the text says when
 `--limit` cut it, and with the gate closed names the not-applied count and why
 they are not listed). `--book` shows one book in any state, `not_applied`
-included.
+included; the directory is trimmed and cleaned (`db.CleanBookDir`: a trailing
+or doubled slash names the same book) and must be absolute — a relative path
+or `/` is an error, never an empty answer.
 
 **API** (§2.12): `POST /api/v1/books/lexicon` (control token, fails closed) —
 synchronous, one generation at a time (`429` while one runs); `GET

@@ -1436,9 +1436,9 @@ components:
         lexiconId:
           description: |
             The claim's `lexicon.id`, sent only when word-boosting actually ran with that lexicon's terms; `null`
-            or absent otherwise (an older runner omits it). Stored in `transcripts.lexicon_id` only while it is
-            still the book's current lexicon; anything else is stored as NULL and logged, never refused (CONTRACT
-            §2.21 "Coverage").
+            or absent otherwise (an older runner omits it). Stored in `transcripts.lexicon_id` when it is a lexicon
+            of the job's book (any version; an older one counts as stale in coverage); another book's or an
+            unknown id is stored as NULL and logged, never refused (CONTRACT §1.2).
           type:
             - integer
             - "null"
