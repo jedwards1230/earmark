@@ -156,6 +156,10 @@ class ASRTermsTests(unittest.TestCase):
         data = {"terms": [{"term": "Murtagh", "aliases": ["murtagh", "MURTAGH"]}, {"term": "Oromis"}]}
         self.assertEqual(asr_terms(data, 2), ["Murtagh", "Oromis"])
 
+    def test_bad_term_drops_its_aliases(self):
+        data = {"terms": [{"term": "<b>x</b>", "aliases": ["Ok"]}, {"term": "Brom"}]}
+        self.assertEqual(asr_terms(data, 10), ["Brom"])
+
     def test_many_aliases_bounded(self):
         data = {"terms": [{"term": "A", "aliases": [f"Alias{i:04d}" for i in range(1000)]}]}
         self.assertEqual(len(asr_terms(data, 150)), 150)
