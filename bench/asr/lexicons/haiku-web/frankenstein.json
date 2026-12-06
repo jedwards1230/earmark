@@ -1,0 +1,539 @@
+{
+  "id": null,
+  "stored": false,
+  "title": "Frankenstein",
+  "recipe_id": "1134ee111c30999862050773cff353683f7ef6a910366736f6a79954d72d1c47",
+  "created_at": null,
+  "created_by": null,
+  "terms": [
+    {
+      "term": "Victor Frankenstein",
+      "kind": "character",
+      "aliases": [
+        "Frankenstein",
+        "Victor",
+        "Dr. Frankenstein"
+      ],
+      "sounds_like": [
+        "Victor Frank-en-stine"
+      ],
+      "confidence": 0.98,
+      "source": "web"
+    },
+    {
+      "term": "Creature",
+      "kind": "character",
+      "aliases": [
+        "the Creature",
+        "the monster",
+        "the daemon",
+        "the fiend",
+        "the wretch",
+        "the being"
+      ],
+      "sounds_like": [
+        "the Kree-cher",
+        "the creature"
+      ],
+      "confidence": 0.95,
+      "source": "web"
+    },
+    {
+      "term": "Robert Walton",
+      "kind": "character",
+      "aliases": [
+        "Walton",
+        "Captain Walton"
+      ],
+      "sounds_like": [
+        "Wawl-ton"
+      ],
+      "confidence": 0.95,
+      "source": "web"
+    },
+    {
+      "term": "Elizabeth Lavenza",
+      "kind": "character",
+      "aliases": [
+        "Elizabeth",
+        "Cousin Elizabeth"
+      ],
+      "sounds_like": [
+        "la-VEN-za",
+        "Lavenza"
+      ],
+      "confidence": 0.95,
+      "source": "web"
+    },
+    {
+      "term": "Henry Clerval",
+      "kind": "character",
+      "aliases": [
+        "Clerval"
+      ],
+      "sounds_like": [
+        "Clair-val",
+        "Clare-vahl"
+      ],
+      "confidence": 0.93,
+      "source": "web"
+    },
+    {
+      "term": "Alphonse Frankenstein",
+      "kind": "character",
+      "aliases": [
+        "Alphonse",
+        "Mr. Frankenstein",
+        "my father"
+      ],
+      "sounds_like": [
+        "Al-fonse Frank-en-stine"
+      ],
+      "confidence": 0.85,
+      "source": "web"
+    },
+    {
+      "term": "Caroline Beaufort",
+      "kind": "character",
+      "aliases": [
+        "Caroline",
+        "my mother",
+        "Mrs. Frankenstein"
+      ],
+      "sounds_like": [
+        "Carrolyn Bow-fort"
+      ],
+      "confidence": 0.8,
+      "source": "web"
+    },
+    {
+      "term": "William Frankenstein",
+      "kind": "character",
+      "aliases": [
+        "William",
+        "little William"
+      ],
+      "sounds_like": [
+        "Wil-yum Frank-en-stine"
+      ],
+      "confidence": 0.8,
+      "source": "web"
+    },
+    {
+      "term": "Ernest Frankenstein",
+      "kind": "character",
+      "aliases": [
+        "Ernest"
+      ],
+      "sounds_like": [
+        "Ur-nest"
+      ],
+      "confidence": 0.75,
+      "source": "web"
+    },
+    {
+      "term": "Justine Moritz",
+      "kind": "character",
+      "aliases": [
+        "Justine"
+      ],
+      "sounds_like": [
+        "Jus-teen Mor-itz"
+      ],
+      "confidence": 0.85,
+      "source": "web"
+    },
+    {
+      "term": "Margaret Saville",
+      "kind": "character",
+      "aliases": [
+        "Mrs. Saville",
+        "Margaret",
+        "my sister"
+      ],
+      "sounds_like": [
+        "Sa-vil",
+        "Saville"
+      ],
+      "confidence": 0.9,
+      "source": "knowledge"
+    },
+    {
+      "term": "M. De Lacey",
+      "kind": "character",
+      "aliases": [
+        "De Lacey",
+        "old De Lacey",
+        "the old man"
+      ],
+      "sounds_like": [
+        "de La-see"
+      ],
+      "confidence": 0.85,
+      "source": "web"
+    },
+    {
+      "term": "Felix De Lacey",
+      "kind": "character",
+      "aliases": [
+        "Felix"
+      ],
+      "sounds_like": [
+        "Fee-lix"
+      ],
+      "confidence": 0.8,
+      "source": "web"
+    },
+    {
+      "term": "Agatha De Lacey",
+      "kind": "character",
+      "aliases": [
+        "Agatha"
+      ],
+      "sounds_like": [
+        "Ag-a-tha"
+      ],
+      "confidence": 0.75,
+      "source": "web"
+    },
+    {
+      "term": "Safie",
+      "kind": "character",
+      "aliases": [],
+      "sounds_like": [
+        "Saff-ee",
+        "Safi"
+      ],
+      "confidence": 0.8,
+      "source": "web"
+    },
+    {
+      "term": "M. Krempe",
+      "kind": "character",
+      "aliases": [
+        "Krempe",
+        "Professor Krempe"
+      ],
+      "sounds_like": [
+        "Kremp"
+      ],
+      "confidence": 0.8,
+      "source": "knowledge"
+    },
+    {
+      "term": "M. Waldman",
+      "kind": "character",
+      "aliases": [
+        "Waldman",
+        "Professor Waldman"
+      ],
+      "sounds_like": [
+        "Wald-man"
+      ],
+      "confidence": 0.8,
+      "source": "knowledge"
+    },
+    {
+      "term": "Mr. Kirwin",
+      "kind": "character",
+      "aliases": [
+        "Kirwin"
+      ],
+      "sounds_like": [
+        "Ker-win"
+      ],
+      "confidence": 0.8,
+      "source": "knowledge"
+    },
+    {
+      "term": "Clerval senior",
+      "kind": "character",
+      "aliases": [
+        "Mr. Clerval"
+      ],
+      "sounds_like": [
+        "Clair-val"
+      ],
+      "confidence": 0.5,
+      "source": "knowledge"
+    },
+    {
+      "term": "Ingolstadt",
+      "kind": "place",
+      "aliases": [
+        "the Ingolstadt"
+      ],
+      "sounds_like": [
+        "Ing-ol-shtat",
+        "In-gol-stat"
+      ],
+      "confidence": 0.85,
+      "source": "knowledge"
+    },
+    {
+      "term": "Geneva",
+      "kind": "place",
+      "aliases": [
+        "the city of Geneva",
+        "Genevese"
+      ],
+      "sounds_like": [
+        "Jen-eh-va",
+        "Juh-nee-va"
+      ],
+      "confidence": 0.9,
+      "source": "knowledge"
+    },
+    {
+      "term": "Mont Blanc",
+      "kind": "place",
+      "aliases": [
+        "the summit of Mont Blanc"
+      ],
+      "sounds_like": [
+        "Mon Blonk",
+        "Mont Blahn"
+      ],
+      "confidence": 0.8,
+      "source": "knowledge"
+    },
+    {
+      "term": "Chamonix",
+      "kind": "place",
+      "aliases": [
+        "Chamouni",
+        "Chamounix"
+      ],
+      "sounds_like": [
+        "Sham-oo-nee"
+      ],
+      "confidence": 0.75,
+      "source": "knowledge"
+    },
+    {
+      "term": "Montanvert",
+      "kind": "place",
+      "aliases": [],
+      "sounds_like": [
+        "Mon-tan-vair"
+      ],
+      "confidence": 0.65,
+      "source": "knowledge"
+    },
+    {
+      "term": "Mer de Glace",
+      "kind": "place",
+      "aliases": [
+        "the sea of ice"
+      ],
+      "sounds_like": [
+        "mair duh glass"
+      ],
+      "confidence": 0.6,
+      "source": "knowledge"
+    },
+    {
+      "term": "Arve",
+      "kind": "place",
+      "aliases": [
+        "the Arve"
+      ],
+      "sounds_like": [
+        "Arv"
+      ],
+      "confidence": 0.55,
+      "source": "knowledge"
+    },
+    {
+      "term": "Belrive",
+      "kind": "place",
+      "aliases": [],
+      "sounds_like": [
+        "Bel-reev"
+      ],
+      "confidence": 0.5,
+      "source": "knowledge"
+    },
+    {
+      "term": "Plainpalais",
+      "kind": "place",
+      "aliases": [],
+      "sounds_like": [
+        "Plain-pa-lay"
+      ],
+      "confidence": 0.5,
+      "source": "knowledge"
+    },
+    {
+      "term": "Leman",
+      "kind": "place",
+      "aliases": [
+        "Lake Leman",
+        "the lake"
+      ],
+      "sounds_like": [
+        "Lay-man",
+        "Leh-man"
+      ],
+      "confidence": 0.6,
+      "source": "knowledge"
+    },
+    {
+      "term": "Saint Petersburgh",
+      "kind": "place",
+      "aliases": [
+        "St. Petersburgh",
+        "Petersburgh"
+      ],
+      "sounds_like": [
+        "Saint Pee-ters-burg"
+      ],
+      "confidence": 0.85,
+      "source": "knowledge"
+    },
+    {
+      "term": "Archangel",
+      "kind": "place",
+      "aliases": [],
+      "sounds_like": [
+        "Ark-ange-el"
+      ],
+      "confidence": 0.8,
+      "source": "knowledge"
+    },
+    {
+      "term": "Orkney",
+      "kind": "place",
+      "aliases": [
+        "the Orkneys"
+      ],
+      "sounds_like": [
+        "Ork-nees"
+      ],
+      "confidence": 0.45,
+      "source": "knowledge"
+    },
+    {
+      "term": "Perth",
+      "kind": "place",
+      "aliases": [],
+      "sounds_like": [],
+      "confidence": 0.35,
+      "source": "knowledge"
+    },
+    {
+      "term": "Prometheus",
+      "kind": "term",
+      "aliases": [
+        "Modern Prometheus",
+        "The Modern Prometheus"
+      ],
+      "sounds_like": [
+        "Pro-mee-thee-us"
+      ],
+      "confidence": 0.85,
+      "source": "knowledge"
+    },
+    {
+      "term": "Paradise Lost",
+      "kind": "thing",
+      "aliases": [],
+      "sounds_like": [],
+      "confidence": 0.6,
+      "source": "knowledge"
+    },
+    {
+      "term": "Ossian",
+      "kind": "thing",
+      "aliases": [
+        "the poems of Ossian"
+      ],
+      "sounds_like": [
+        "Oss-ee-an",
+        "Os-see-an"
+      ],
+      "confidence": 0.7,
+      "source": "knowledge"
+    },
+    {
+      "term": "Cornelius Agrippa",
+      "kind": "character",
+      "aliases": [
+        "Agrippa"
+      ],
+      "sounds_like": [
+        "Cor-neel-ee-us A-grip-a"
+      ],
+      "confidence": 0.7,
+      "source": "knowledge"
+    },
+    {
+      "term": "Paracelsus",
+      "kind": "character",
+      "aliases": [],
+      "sounds_like": [
+        "Par-a-sel-sus"
+      ],
+      "confidence": 0.65,
+      "source": "knowledge"
+    },
+    {
+      "term": "Albertus Magnus",
+      "kind": "character",
+      "aliases": [],
+      "sounds_like": [
+        "Al-bert-us Mag-nus"
+      ],
+      "confidence": 0.6,
+      "source": "knowledge"
+    },
+    {
+      "term": "Montblanc",
+      "kind": "thing",
+      "aliases": [
+        "Mont Blanc"
+      ],
+      "sounds_like": [
+        "Mon Blonk"
+      ],
+      "confidence": 0.3,
+      "source": "knowledge"
+    },
+    {
+      "term": "Frankenstein family",
+      "kind": "organization",
+      "aliases": [
+        "the Frankenstein family",
+        "the Frankensteins"
+      ],
+      "sounds_like": [
+        "Frank-en-stine"
+      ],
+      "confidence": 0.7,
+      "source": "knowledge"
+    },
+    {
+      "term": "Saint Clair",
+      "kind": "other",
+      "aliases": [
+        "the Saint Clair"
+      ],
+      "sounds_like": [
+        "Sin Clair"
+      ],
+      "confidence": 0.2,
+      "source": "knowledge"
+    }
+  ],
+  "provider": "litellm",
+  "model_alias": "anthropic/claude-haiku-5-5",
+  "model_resolved": "anthropic/claude-haiku-5-5",
+  "web_search": true,
+  "prompt_version": "lexicon@v1",
+  "prompt_sha256": "43d038a0c567d435afb412a3d391929221eb9df94ae2cb2da311696c03ba4a03",
+  "usage": {
+    "input_tokens": 15262,
+    "output_tokens": 6332,
+    "cost_usd": 0.01472008
+  }
+}
