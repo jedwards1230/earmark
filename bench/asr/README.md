@@ -84,6 +84,11 @@ lists:
 - `lex/judge-names-heldout`: the same lists without the scored tracks. This is the
   honest estimate.
 
+An arm missing a result for any manifest clip fails (`INCOMPLETE`), and the missing
+clips are listed in `gate0.json` and `gate0.md`. `fetch` exits with an error when two
+tracks get the same clip id (per-disc track numbers) before it reads any cache, and
+`fetch`/`names` warn when a query returns exactly its row cap.
+
 ## Workflow
 
 ```bash
@@ -106,6 +111,10 @@ python bench/asr/score.py --manifest work/manifest.json --results work/results -
 the same reference range per clip, which is the intersection of what each one aligned
 to. Audible credits and chapter announcements fall outside it and are counted
 separately as `unaligned_hyp_words`.
+A passage a model skips mid-clip still counts: the aligner keeps both sides of the
+skip and aligns the skipped reference words as deletions. Gaps too large for exact
+alignment are paired word by word instead; they are counted per clip as `coarse_gaps`
+(report.json) and listed in report.md.
 
 ## Backends
 

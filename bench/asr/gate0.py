@@ -49,21 +49,24 @@ from prepare import cut, silences
 from textnorm import name_key, norm_words
 
 DB_PREFIX = "/books/"
+# Row caps keep every query bounded; hitting one is reported (warn_cap), never silent.
+FINDINGS_CAP = 100
+NAMES_CAP = 100
 FINDINGS_SQL = (
     "SELECT coalesce(json_agg(json_build_object('id', id, 'start', start_sec, 'end', end_sec, "
     "'type', issue_type, 'orig', original_text, 'fix', suggested_correction)), '[]')::text "
     "FROM (SELECT * FROM transcript_findings WHERE file_path = :'fp' AND patch_state = 'applied' "
-    "ORDER BY start_sec LIMIT 100) f;\n")
+    f"ORDER BY start_sec LIMIT {FINDINGS_CAP}) f;\n")
 WORDS_SQL = ("SELECT json_build_object('model', model_name, 'segments', segments)::text "
              "FROM transcripts WHERE file_path = :'fp' LIMIT 1;\n")
 # Distinct applied name corrections of one book, most frequent first (bounded:
-# one row, at most 100 names). n_out leaves out the tracks Gate 0 scores.
+# one row, at most NAMES_CAP names). n_out leaves out the tracks Gate 0 scores.
 NAMES_SQL = (
     "SELECT coalesce(json_agg(r), '[]')::text FROM (SELECT suggested_correction AS fix, "
     "count(*) AS n, count(*) FILTER (WHERE file_path <> ALL (ARRAY(SELECT "
     "jsonb_array_elements_text(:'ex'::jsonb)))) AS n_out FROM transcript_findings "
     "WHERE patch_state = 'applied' AND issue_type = 'misheard_proper_noun' "
-    "AND starts_with(file_path, :'dir' || '/') GROUP BY 1 ORDER BY 2 DESC, 1 LIMIT 100) r;\n")
+    f"AND starts_with(file_path, :'dir' || '/') GROUP BY 1 ORDER BY 2 DESC, 1 LIMIT {NAMES_CAP}) r;\n")
 NAME_TYPES = {"misheard_proper_noun"}
 
 
@@ -75,6 +78,21 @@ def psql(cmd: str, sql: str, fp: str | None = None, **params: str) -> str:
         argv += ["-v", f"{k}={v}"]
     res = subprocess.run(argv, input=sql, capture_output=True, text=True, check=True)
     return res.stdout.strip()
+
+
+def warn_cap(n: int, cap: int, what: str) -> None:
+    """A capped query that returned exactly ``cap`` rows was probably truncated."""
+    if n >= cap:
+        print(f"warning: {what}: {n} rows = the LIMIT {cap} cap, the rest were dropped",
+              file=sys.stderr)
+
+
+def duplicate_ids(clips: list[dict]) -> dict[str, list[str]]:
+    """Clip ids shared by more than one track (multi-disc books number per disc)."""
+    files: dict[str, list[str]] = defaultdict(list)
+    for c in clips:
+        files[c["id"]].append(c["file"])
+    return {cid: fs for cid, fs in files.items() if len(fs) > 1}
 
 
 def clip_id(key: str, file_path: str) -> str:
@@ -101,8 +119,16 @@ def cmd_fetch(args: argparse.Namespace) -> int:
         if key is None:
             print(f"skip (no book entry): {book_dir}")
             continue
-        cid = clip_id(key, fp)
-        clips.append({"id": cid, "book": key, "file": fp})
+        clips.append({"id": clip_id(key, fp), "book": key, "file": fp})
+    # The caches below are keyed by clip id: a shared id would serve one track's
+    # findings and words for another. Refuse before any cache is read.
+    dups = duplicate_ids(clips)
+    if dups:
+        for cid, fs in sorted(dups.items()):
+            print(f"error: clip id {cid} is shared by: {' | '.join(fs)}", file=sys.stderr)
+        return 2
+    for c in clips:
+        cid, fp = c["id"], c["file"]
         fdst, pdst = work / "findings" / f"{cid}.json", work / "prod" / f"{cid}.json"
         if not fdst.exists():
             fdst.write_text(psql(args.psql, FINDINGS_SQL, fp), encoding="utf-8")
@@ -113,7 +139,9 @@ def cmd_fetch(args: argparse.Namespace) -> int:
             pdst.write_text(json.dumps({"clip": cid, "model": row["model"],
                                         "text": " ".join(w for w, _, _ in words), "words": words}),
                             encoding="utf-8")
-        print(f"{cid}: {len(json.loads(fdst.read_text()))} applied findings")
+        n = len(json.loads(fdst.read_text()))
+        warn_cap(n, FINDINGS_CAP, f"{cid} applied findings")
+        print(f"{cid}: {n} applied findings")
     (work / "clips.json").write_text(json.dumps({"books": books, "clips": clips}, indent=1),
                                      encoding="utf-8")
     return 0
@@ -178,6 +206,7 @@ def cmd_names(args: argparse.Namespace) -> int:
             raw.write_text(psql(args.psql, NAMES_SQL, dir=d, ex=json.dumps(scored[key])),
                            encoding="utf-8")
         rows = json.loads(raw.read_text(encoding="utf-8"))
+        warn_cap(len(rows), NAMES_CAP, f"{key} applied name fixes")
         if not rows:
             print(f"warning: no applied name fixes under {d}/ for {key}", file=sys.stderr)
         for tag, col in (("judge-names", "n"), ("judge-names-heldout", "n_out")):
@@ -290,7 +319,9 @@ def score_arm(work: Path, arm: str | None, spec: dict) -> dict:
     per_book: dict[str, Counter] = defaultdict(Counter)
     name_counts: dict[str, Counter] = defaultdict(Counter)  # book:name -> exact/near counts
     content = {"tracks": 0, "prod_words": 0, "hyp_words": 0, "longest_del_run": 0,
-               "del_runs_ge20": 0, "del_runs_ge20_at": [], "ratio_out_of_band": [], "unaligned_frac": []}
+               "del_runs_ge20": 0, "del_runs_ge20_at": [], "ratio_out_of_band": [], "unaligned_frac": [],
+               "coarse_gaps": []}
+    missing: list[str] = []            # manifest clips with no result file for this arm
     misses: list[dict] = []
     book_rules: dict[str, list[dict]] = defaultdict(list)
     clip_rules: dict[str, list[dict]] = {}
@@ -307,6 +338,7 @@ def score_arm(work: Path, arm: str | None, spec: dict) -> dict:
         else:
             hp = work / "results" / arm / f"{c['id']}.json"
             if not hp.exists():
+                missing.append(c["id"])
                 continue
             htoks = keys(json.loads(hp.read_text())["text"])
         al = align(ptoks, htoks)
@@ -328,6 +360,8 @@ def score_arm(work: Path, arm: str | None, spec: dict) -> dict:
             content["ratio_out_of_band"].append([c["id"], round(ratio, 3)])
         cov = sum(1 for op in al.ops if op.ref is not None) / max(1, len(ptoks))
         content["unaligned_frac"].append([c["id"], round(1 - cov, 3)])
+        if al.coarse_gaps:
+            content["coarse_gaps"].append([c["id"], al.coarse_gaps])
 
         # fix sites
         def add_site(i: int, rule: dict, kind: str, c: dict = c, r2h: dict = r2h,
@@ -408,6 +442,7 @@ def score_arm(work: Path, arm: str | None, spec: dict) -> dict:
         "consistency": {"pooled": round(tot_exact / tot_all, 4) if tot_all else None,
                         "names": dict(sorted(cons.items()))},
         "content": content,
+        "missing_clips": missing,
         "misses": misses,
     }
 
@@ -427,18 +462,39 @@ def verdict(arm: dict, prod: dict) -> dict:
     p2 = pc >= 0.90 and pc >= pp
     c = arm["content"]
     p3 = c["del_runs_ge20"] == 0 and not c["ratio_out_of_band"]
-    return {"P1": p1, "P1_books_below_60": books_ok, "P2": p2, "P3": p3, "pass": p1 and p2 and p3}
+    # Scoring a subset (a crashed run, a misspelled tag) proves nothing: fail it.
+    complete = not arm["missing_clips"]
+    return {"P1": p1, "P1_books_below_60": books_ok, "P2": p2, "P3": p3,
+            "complete": complete, "pass": complete and p1 and p2 and p3}
+
+
+def verdict_text(v: dict | None, missing: list[str]) -> str:
+    if v is None:
+        return "-"
+    if v["pass"]:
+        return "PASS"
+    failed = [k for k in ("P1", "P2", "P3") if not v[k]]
+    if missing:
+        failed.append(f"INCOMPLETE ({len(missing)} missing)")
+    return "FAIL " + " ".join(failed)
 
 
 def cmd_score(args: argparse.Namespace) -> int:
     work = args.work
     spec = json.loads((work / "manifest.json").read_text(encoding="utf-8"))
+    dups = duplicate_ids(spec["clips"])
+    if dups:
+        print(f"error: duplicate clip ids in the manifest: {', '.join(sorted(dups))}", file=sys.stderr)
+        return 2
     out = work / "report"
     out.mkdir(exist_ok=True)
     prod = score_arm(work, None, spec)
     arms = [score_arm(work, a, spec) for a in args.arms.split(",") if a]
     for a in arms:
         a["verdict"] = verdict(a, prod)
+        if a["missing_clips"]:
+            print(f"error: {a['arm']}: no result for {len(a['missing_clips'])} of "
+                  f"{len(spec['clips'])} clips: {', '.join(a['missing_clips'])}", file=sys.stderr)
     (out / "gate0.json").write_text(json.dumps({"criteria": CRITERIA, "production": prod,
                                                 "arms": arms}, indent=1), encoding="utf-8")
 
@@ -456,7 +512,7 @@ def cmd_score(args: argparse.Namespace) -> int:
             f"| {a['arm']} | {pct(s['fixed'])} of {s['n']} | {pct(s['name_fixed'])} of {s['name_n']} "
             f"| {pct(b['fixed'])} of {b['n']} | {pct(a['consistency']['pooled'])} "
             f"| {c['longest_del_run']} | {c['hyp_words'] / max(1, c['prod_words']):.3f} "
-            f"| {'-' if v is None else ('PASS' if v['pass'] else 'FAIL ' + ' '.join(k for k in ('P1', 'P2', 'P3') if not v[k]))} |")
+            f"| {verdict_text(v, a['missing_clips'])} |")
     if any("judge-names" in a["arm"] and "heldout" not in a["arm"] for a in arms):
         lines += ["", ("judge-names arms are biased with the very fixes the strict sites come "
                   "from: their P1 is an upper bound. Read judge-names-heldout for the estimate.")]
@@ -468,6 +524,12 @@ def cmd_score(args: argparse.Namespace) -> int:
             lines.append(f"| {k} | {pct(b['strict_fixed'])} of {b['strict_n']} "
                          f"| {pct(b['book_fixed'])} of {b['book_n']} | {pct(pb.get('strict_fixed'))} |")
         lines += ["", "Verdicts (strict): " + json.dumps(a["sites"]["strict"]["verdicts"])]
+        if a["missing_clips"]:
+            lines += ["", f"Missing results ({len(a['missing_clips'])} of {len(spec['clips'])} "
+                          "clips, scored without them): " + ", ".join(a["missing_clips"])]
+        if a["content"]["coarse_gaps"]:
+            lines += ["", "Coarse alignment gaps (paired by position, approximate): "
+                      + ", ".join(f"{cid} ({n})" for cid, n in a["content"]["coarse_gaps"])]
     (out / "gate0.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
     print("\n".join(lines))
     return 0
