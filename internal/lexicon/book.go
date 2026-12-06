@@ -178,9 +178,8 @@ type GenerateOptions struct {
 	// CreatedBy is the actor stored with the row ("api", "cli:<login>").
 	CreatedBy string
 	// Events, when set, records a failed generation that would have been
-	// stored (not a dry run's) as a pipeline_events row (FailureEvent), so
-	// `earmark lexicon status` and GET /api/v1/status can count the book as
-	// failed. Best-effort.
+	// stored (not a dry run's) as a pipeline_events row (FailureEvent).
+	// Best-effort.
 	Events db.EventAppender
 }
 

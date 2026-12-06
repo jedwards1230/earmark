@@ -248,8 +248,7 @@ func statusKeys(t *testing.T, store DBInterface) map[string]json.RawMessage {
 	return m
 }
 
-// TestStatusRunnerReportsAdditive: runnerReports (and the later lexicons
-// block, CONTRACT §2.21) are the only new keys; every
+// TestStatusRunnerReportsAdditive: runnerReports is the only new key; every
 // other key is one that existed before, and with or without a report store the
 // old keys are the same set.
 func TestStatusRunnerReportsAdditive(t *testing.T) {
@@ -273,9 +272,8 @@ func TestStatusRunnerReportsAdditive(t *testing.T) {
 				extra = append(extra, k)
 			}
 		}
-		slices.Sort(extra)
-		if !slices.Equal(extra, []string{"lexicons", "runnerReports"}) {
-			t.Errorf("%s: new top-level keys %v, want only lexicons and runnerReports (both additive)", name, extra)
+		if !slices.Equal(extra, []string{"runnerReports"}) {
+			t.Errorf("%s: new top-level keys %v, want only runnerReports", name, extra)
 		}
 	}
 	for k := range plain {

@@ -12,7 +12,7 @@ import (
 )
 
 // Error classes of a failed generation (ErrorClass): pipeline_events.reason
-// of a lexicon failure event, and what `earmark lexicon status` shows.
+// of a lexicon failure event.
 const (
 	ClassInvalidReply   = "invalid_reply"
 	ClassEmpty          = "empty"
@@ -62,7 +62,7 @@ func ErrorClass(err error) string {
 const failureEventTimeout = 5 * time.Second
 
 // FailureEvent is the pipeline_events row recording a failed generation
-// (CONTRACT §1.7, §2.21 "Coverage"): stage lexicon, event error, the error
+// (CONTRACT §1.7, §2.21 "Failures"): stage lexicon, event error, the error
 // class as reason, the book in detail.book_dir (and detail.asin).
 func FailureEvent(req Request, model, actor string, took time.Duration, err error) db.PipelineEvent {
 	detail := map[string]any{"book_dir": req.BookDir, "error_class": ErrorClass(err)}

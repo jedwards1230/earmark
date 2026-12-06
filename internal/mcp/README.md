@@ -55,9 +55,7 @@ each book to its `#book-findings` section.
   time, `429` otherwise) and stores it unless `dry_run`; `GET` reads the
   current one with its `asr_terms` (the cleaned, capped list the ASR reads) and
   `dropped` counts; `503` on a database without the lexicon capability (the
-  demo). A stored-mode failure is recorded as a `lexicon` pipeline event, and
-  `statusLexicons` is `GET /api/v1/status`'s `lexicons` coverage block (the
-  demo serves `demo_lexicon.go`'s fixture)
+  demo). A stored-mode failure is recorded as a `lexicon` pipeline event
 - `tools.go` — tool handlers (`ToolHandlers`, `DBInterface`)
 - `types.go` — shared result formatters
 - `demo.go` — in-memory fixture for `--demo` mode

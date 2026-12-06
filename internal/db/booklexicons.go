@@ -41,7 +41,7 @@ type BookLexiconWrite struct {
 	TermCount     int
 	CreatedBy     string
 	// DroppedTerms / DroppedVariants count the reply's entries the sanitiser
-	// refused (CONTRACT §2.21 "Sanitising"; migration 25).
+	// refused (CONTRACT §2.21 "Sanitising").
 	DroppedTerms    int
 	DroppedVariants int
 }
@@ -62,8 +62,7 @@ type BookLexicon struct {
 	TermCount     int
 	CreatedAt     time.Time
 	CreatedBy     string
-	// DroppedTerms / DroppedVariants: see BookLexiconWrite. 0 on rows stored
-	// before migration 25 (whose decoder refused a reply instead of dropping).
+	// DroppedTerms / DroppedVariants: see BookLexiconWrite.
 	DroppedTerms    int
 	DroppedVariants int
 }

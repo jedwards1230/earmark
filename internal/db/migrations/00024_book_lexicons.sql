@@ -13,9 +13,16 @@
 --     by term_count (1..500), which the CHECK ties to the array's length, so a
 --     reader never scans an unbounded document. recipe_id names the lexicon
 --     recipe (§1.9) the answer was made under.
+--     dropped_terms / dropped_variants count the terms, and the aliases /
+--     sounds_like entries, the sanitiser dropped from the reply.
 --   * The step is a new recipe step and a new runtime-settable step: the
 --     recipes / current_recipes / model_settings / model_setting_events step
 --     CHECKs are widened to admit 'lexicon'. Nothing else about them changes.
+--   * pipeline_events.stage admits 'lexicon': a failed generation that would
+--     have been stored appends stage lexicon / event error, the error class as
+--     reason and the book in detail.book_dir. pipeline_events_lexicon_idx is a
+--     partial index over those rows only, so the newest failure per book is an
+--     index read whatever the size of the event log.
 --
 -- Locks. Widening a CHECK takes ACCESS EXCLUSIVE on its table and re-checks
 -- the rows. All four tables are small (one row per recipe / per step / per
@@ -26,11 +33,14 @@
 -- on the next boot). recipes is referenced by the stamped tables' foreign keys,
 -- so a chunk or finding insert waits for the brief lock too. book_lexicons is
 -- new: its foreign key to recipes takes SHARE ROW EXCLUSIVE on recipes, which
--- the ACCESS EXCLUSIVE already held covers.
+-- the ACCESS EXCLUSIVE already held covers. pipeline_events is locked last (no
+-- writer of it takes any of the other four afterwards); re-adding its stage
+-- CHECK scans the event log once (one short text column per row), and event
+-- appends wait for it.
 
 -- +goose Up
 SET LOCAL lock_timeout = '5s';
-LOCK TABLE recipes, current_recipes, model_settings, model_setting_events IN ACCESS EXCLUSIVE MODE;
+LOCK TABLE recipes, current_recipes, model_settings, model_setting_events, pipeline_events IN ACCESS EXCLUSIVE MODE;
 
 ALTER TABLE recipes
     DROP CONSTRAINT recipes_step_valid,
@@ -67,6 +77,10 @@ CREATE TABLE book_lexicons (
     created_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
     created_by     TEXT        NOT NULL
                    CONSTRAINT book_lexicons_created_by_valid CHECK (created_by <> '' AND char_length(created_by) <= 256),
+    dropped_terms    INTEGER   NOT NULL DEFAULT 0
+                     CONSTRAINT book_lexicons_dropped_terms_valid CHECK (dropped_terms >= 0),
+    dropped_variants INTEGER   NOT NULL DEFAULT 0
+                     CONSTRAINT book_lexicons_dropped_variants_valid CHECK (dropped_variants >= 0),
     CONSTRAINT book_lexicons_terms_array CHECK (jsonb_typeof(terms) = 'array' AND jsonb_array_length(terms) = term_count)
 );
 CREATE INDEX book_lexicons_book_dir_idx ON book_lexicons (book_dir, id DESC);
@@ -85,14 +99,23 @@ CREATE TRIGGER book_lexicons_append_only
     BEFORE UPDATE OR DELETE ON book_lexicons
     FOR EACH ROW EXECUTE FUNCTION book_lexicons_append_only();
 
+ALTER TABLE pipeline_events
+    DROP CONSTRAINT pipeline_events_stage_check,
+    ADD CONSTRAINT pipeline_events_stage_check CHECK (stage IN
+        ('discover','enqueue','claim','transcribe','chunk','embed','eval',
+         'done','fail','requeue','heartbeat','runner_availability','lexicon'));
+CREATE INDEX pipeline_events_lexicon_idx ON pipeline_events ((detail ->> 'book_dir'), id DESC)
+    WHERE stage = 'lexicon';
+
 -- +goose Down
 -- Lexicons are paid model answers, and the narrowed CHECKs cannot hold while a
--- 'lexicon' recipe, setting or settings event exists. Down therefore REFUSES
--- while any of them has a row, unless the session sets earmark.allow_data_loss
--- = 'on' (14's guard); then it deletes them (model_setting_events' append-only
--- trigger is disabled for that DELETE only). Back them up first.
+-- 'lexicon' recipe, setting, settings event or pipeline event exists. Down
+-- therefore REFUSES while any of them has a row, unless the session sets
+-- earmark.allow_data_loss = 'on' (14's guard); then it deletes them
+-- (model_setting_events' append-only trigger is disabled for that DELETE
+-- only). Back them up first.
 SET LOCAL lock_timeout = '5s';
-LOCK TABLE recipes, current_recipes, model_settings, model_setting_events, recipe_builds, book_lexicons
+LOCK TABLE recipes, current_recipes, model_settings, model_setting_events, pipeline_events, recipe_builds, book_lexicons
     IN ACCESS EXCLUSIVE MODE;
 
 -- +goose StatementBegin
@@ -101,15 +124,25 @@ BEGIN
     IF (EXISTS (SELECT 1 FROM book_lexicons)
         OR EXISTS (SELECT 1 FROM recipes WHERE step = 'lexicon')
         OR EXISTS (SELECT 1 FROM model_settings WHERE step = 'lexicon')
-        OR EXISTS (SELECT 1 FROM model_setting_events WHERE step = 'lexicon'))
+        OR EXISTS (SELECT 1 FROM model_setting_events WHERE step = 'lexicon')
+        OR EXISTS (SELECT 1 FROM pipeline_events WHERE stage = 'lexicon'))
        AND COALESCE(current_setting('earmark.allow_data_loss', true), '') <> 'on' THEN
-        RAISE EXCEPTION 'refusing to roll back migration 24: book_lexicons has % row(s); % lexicon recipe(s), % lexicon setting event(s)',
+        RAISE EXCEPTION 'refusing to roll back migration 24: book_lexicons has % row(s); % lexicon recipe(s), % lexicon setting event(s), % lexicon failure event(s)',
             (SELECT count(*) FROM book_lexicons), (SELECT count(*) FROM recipes WHERE step = 'lexicon'),
-            (SELECT count(*) FROM model_setting_events WHERE step = 'lexicon')
+            (SELECT count(*) FROM model_setting_events WHERE step = 'lexicon'),
+            (SELECT count(*) FROM pipeline_events WHERE stage = 'lexicon')
             USING HINT = 'back the rows up, then set earmark.allow_data_loss = ''on'' for the session running the rollback';
     END IF;
 END $$;
 -- +goose StatementEnd
+
+DROP INDEX pipeline_events_lexicon_idx;
+DELETE FROM pipeline_events WHERE stage = 'lexicon';
+ALTER TABLE pipeline_events
+    DROP CONSTRAINT pipeline_events_stage_check,
+    ADD CONSTRAINT pipeline_events_stage_check CHECK (stage IN
+        ('discover','enqueue','claim','transcribe','chunk','embed','eval',
+         'done','fail','requeue','heartbeat','runner_availability'));
 
 DROP TABLE book_lexicons;
 DROP FUNCTION book_lexicons_append_only();

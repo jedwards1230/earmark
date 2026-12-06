@@ -3,7 +3,8 @@ package db
 // Postgres proofs for book_lexicons (booklexicons.go; CONTRACT §2.21,
 // migration 24): the insert registers the lexicon recipe, the current read
 // returns the newest row by book_dir and by asin, the table is append-only,
-// its CHECKs bound the terms, and the widened step CHECKs admit 'lexicon'.
+// its CHECKs bound the terms and the drop counts, and the widened step and
+// pipeline_events stage CHECKs admit 'lexicon'.
 // Skipped unless EARMARK_TEST_DATABASE_URL is set.
 
 import (
@@ -62,7 +63,7 @@ func TestIntegrationBookLexicons(t *testing.T) {
 		`{"term":"Witchland","kind":"place","aliases":[],"sounds_like":[],"confidence":1,"source":"web"}]`)
 	second, err := d.InsertBookLexicon(ctx, lexiconRecipe("m2"), BookLexiconWrite{
 		BookDir: "/b/Worm", ASIN: "B1", Provider: "litellm", ModelAlias: "m2", WebSearch: true,
-		Terms: two, TermCount: 2, CreatedBy: "api",
+		Terms: two, TermCount: 2, CreatedBy: "api", DroppedTerms: 3, DroppedVariants: 4,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -77,7 +78,8 @@ func TestIntegrationBookLexicons(t *testing.T) {
 			t.Fatal(err)
 		}
 		if cur.ID != second.ID || cur.TermCount != 2 || !cur.WebSearch || cur.ModelResolved != "" ||
-			cur.PromptVersion != "lexicon@v1" || cur.RecipeID != second.RecipeID || cur.CreatedBy != "api" || cur.ASIN != "B1" {
+			cur.PromptVersion != "lexicon@v1" || cur.RecipeID != second.RecipeID || cur.CreatedBy != "api" || cur.ASIN != "B1" ||
+			cur.DroppedTerms != 3 || cur.DroppedVariants != 4 {
 			t.Errorf("current by %v = %+v", by, cur)
 		}
 		var got []map[string]any
@@ -113,6 +115,8 @@ func TestIntegrationBookLexicons(t *testing.T) {
 			VALUES ('/b/Worm', $1, 'litellm', 'm', false, '[]', 0, 'x')`,
 		"bad provider": `INSERT INTO book_lexicons (book_dir, recipe_id, provider, model_alias, web_search, terms, term_count, created_by)
 			VALUES ('/b/Worm', $1, 'Lite LLM', 'm', false, '[{}]', 1, 'x')`,
+		"negative drops": `INSERT INTO book_lexicons (book_dir, recipe_id, provider, model_alias, web_search, terms, term_count, created_by, dropped_terms)
+			VALUES ('/b/Worm', $1, 'litellm', 'm', false, '[{}]', 1, 'x', -1)`,
 	} {
 		if _, err := d.pool.Exec(ctx, sql, second.RecipeID); err == nil {
 			t.Errorf("%s: insert must be refused", name)
@@ -133,6 +137,14 @@ func TestIntegrationBookLexicons(t *testing.T) {
 	}
 	if _, err := d.pool.Exec(ctx, `INSERT INTO current_recipes (step, recipe_id) VALUES ('lexicon', $1)`, second.RecipeID); err != nil {
 		t.Errorf("current_recipes refuses step lexicon: %v", err)
+	}
+	// A failed generation's event (lexicon.FailureEvent's shape).
+	if err := d.AppendEvent(ctx, PipelineEvent{Stage: StageLexicon, Event: EventError, RunnerHost: "api", Reason: "invalid_reply",
+		Detail: map[string]any{"book_dir": "/b/Worm", "error_class": "invalid_reply"}}); err != nil {
+		t.Errorf("pipeline_events refuses stage lexicon: %v", err)
+	}
+	if n := countRowsPool(t, d, `SELECT count(*) FROM pg_indexes WHERE indexname = 'pipeline_events_lexicon_idx'`); n != 1 {
+		t.Error("pipeline_events_lexicon_idx is missing")
 	}
 }
 
@@ -156,6 +168,10 @@ func TestIntegrationBookLexiconsDown(t *testing.T) {
 	// so the append-only trigger has a row to refuse afterwards).
 	if _, err := d.pool.Exec(ctx, `INSERT INTO model_setting_events (step, action, new_value, actor)
 		VALUES ('lexicon', 'set', '{}', 'x'), ('propose', 'set', '{}', 'x')`); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.AppendEvent(ctx, PipelineEvent{Stage: StageLexicon, Event: EventError, Reason: "timeout",
+		Detail: map[string]any{"book_dir": "/b/Worm"}}); err != nil {
 		t.Fatal(err)
 	}
 	_, err := providerFor(t, dbURL).DownTo(ctx, 23)
@@ -183,6 +199,7 @@ func TestIntegrationBookLexiconsDown(t *testing.T) {
 		`SELECT count(*) FROM recipes WHERE step = 'lexicon'`,
 		`SELECT count(*) FROM model_settings WHERE step = 'lexicon'`,
 		`SELECT count(*) FROM model_setting_events WHERE step = 'lexicon'`,
+		`SELECT count(*) FROM pipeline_events WHERE stage = 'lexicon'`,
 	} {
 		if n := countRows(t, conn, q); n != 0 {
 			t.Errorf("%s = %d after Down", q, n)
@@ -190,6 +207,9 @@ func TestIntegrationBookLexiconsDown(t *testing.T) {
 	}
 	if _, err := conn.Exec(ctx, `INSERT INTO model_settings (step, endpoint_id, model, updated_by) VALUES ('lexicon', 'lex', 'm', 'x')`); err == nil {
 		t.Error("the narrowed CHECK must refuse step lexicon")
+	}
+	if _, err := conn.Exec(ctx, `INSERT INTO pipeline_events (stage, event) VALUES ('lexicon', 'error')`); err == nil {
+		t.Error("the narrowed stage CHECK must refuse stage lexicon")
 	}
 	if n := countRows(t, conn, `SELECT count(*) FROM model_setting_events WHERE step = 'propose'`); n != 1 {
 		t.Errorf("%d propose events after Down, want the one kept", n)

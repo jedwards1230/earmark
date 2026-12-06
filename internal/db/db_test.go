@@ -1559,7 +1559,7 @@ func TestRequeueTxSupersedesFindingsAndClearsRunMetrics(t *testing.T) {
 	// The archive keeps every transcripts column worth keeping, and the whole
 	// run_metrics row.
 	for _, col := range []string{"t.raw_text", "t.segments", "t.model_name", "t.recipe_id",
-		"t.asr_model_sha256", "t.asr_runner_version", "t.asr_params", "t.embedded_asin", "t.lexicon_id",
+		"t.asr_model_sha256", "t.asr_runner_version", "t.asr_params", "t.embedded_asin",
 		"t.created_at", "to_jsonb(m)", "LEFT JOIN run_metrics m ON m.job_id = t.job_id"} {
 		if !strings.Contains(requeueArchiveTranscriptsSQL, col) {
 			t.Errorf("requeueArchiveTranscriptsSQL is missing %q", col)

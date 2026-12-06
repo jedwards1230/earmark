@@ -977,11 +977,13 @@ func TestDropRunnerArbiterYieldMigration(t *testing.T) {
 }
 
 // TestBookLexiconsMigration pins 00024 (CONTRACT §2.21): lock timeout, the
-// four step-CHECK tables locked in their writers' order before the CHECKs are
-// widened to admit 'lexicon', the append-only book_lexicons table with its
-// bounded terms and indexes; Down refuses unless earmark.allow_data_loss is on,
-// locks before the check, and narrows the CHECKs back; resetSQL drops the
-// table and its trigger function.
+// four step-CHECK tables locked in their writers' order (then pipeline_events)
+// before the CHECKs are widened to admit 'lexicon', the append-only
+// book_lexicons table with its bounded terms, drop counts and indexes, the
+// pipeline_events stage CHECK widened under its existing name with the partial
+// failure index; Down refuses unless earmark.allow_data_loss is on, locks
+// before the check, and narrows the CHECKs back; resetSQL drops the table and
+// its trigger function.
 func TestBookLexiconsMigration(t *testing.T) {
 	b, err := migrationFiles.ReadFile("migrations/00024_book_lexicons.sql")
 	if err != nil {
@@ -997,10 +999,10 @@ func TestBookLexiconsMigration(t *testing.T) {
 			t.Errorf("%s: want SET LOCAL lock_timeout first; got %q", name, part[:min(80, len(part))])
 		}
 	}
-	lock := strings.Index(up, "LOCK TABLE recipes, current_recipes, model_settings, model_setting_events IN ACCESS EXCLUSIVE MODE;")
+	lock := strings.Index(up, "LOCK TABLE recipes, current_recipes, model_settings, model_setting_events, pipeline_events IN ACCESS EXCLUSIVE MODE;")
 	alter := strings.Index(up, "ALTER TABLE")
 	if lock < 0 || alter < lock {
-		t.Error("Up must lock the four tables, in their writers' order, before any ALTER")
+		t.Error("Up must lock the five tables, in their writers' order, before any ALTER")
 	}
 	for _, want := range []string{
 		"ADD CONSTRAINT recipes_step_valid CHECK (step IN ('asr','propose','decide','propagate','scan','format','embed','lexicon'));",
@@ -1014,6 +1016,11 @@ func TestBookLexiconsMigration(t *testing.T) {
 		"CREATE INDEX book_lexicons_book_dir_idx ON book_lexicons (book_dir, id DESC);",
 		"CREATE INDEX book_lexicons_asin_idx ON book_lexicons (asin, id DESC) WHERE asin IS NOT NULL;",
 		"BEFORE UPDATE OR DELETE ON book_lexicons",
+		"dropped_terms INTEGER NOT NULL DEFAULT 0 CONSTRAINT book_lexicons_dropped_terms_valid CHECK (dropped_terms >= 0),",
+		"dropped_variants INTEGER NOT NULL DEFAULT 0 CONSTRAINT book_lexicons_dropped_variants_valid CHECK (dropped_variants >= 0),",
+		"DROP CONSTRAINT pipeline_events_stage_check, ADD CONSTRAINT pipeline_events_stage_check CHECK (stage IN",
+		"'runner_availability','lexicon'));",
+		"CREATE INDEX pipeline_events_lexicon_idx ON pipeline_events ((detail ->> 'book_dir'), id DESC) WHERE stage = 'lexicon';",
 	} {
 		if !strings.Contains(up, want) {
 			t.Errorf("Up lacks %q", want)
@@ -1030,6 +1037,9 @@ func TestBookLexiconsMigration(t *testing.T) {
 	for _, want := range []string{
 		"DROP TABLE book_lexicons;",
 		"DELETE FROM recipes WHERE step = 'lexicon';",
+		"DELETE FROM pipeline_events WHERE stage = 'lexicon';",
+		"DROP INDEX pipeline_events_lexicon_idx;",
+		"'heartbeat','runner_availability'));",
 		"ADD CONSTRAINT recipes_step_valid CHECK (step IN ('asr','propose','decide','propagate','scan','format','embed'));",
 		"ADD CONSTRAINT model_settings_step_valid CHECK (step IN ('propose', 'decide', 'scan', 'embed'));",
 	} {
@@ -1037,72 +1047,12 @@ func TestBookLexiconsMigration(t *testing.T) {
 			t.Errorf("Down lacks %q", want)
 		}
 	}
+	if strings.Contains(down, "'lexicon'));") {
+		t.Error("Down must narrow the pipeline_events stage CHECK back")
+	}
 	for _, want := range []string{"DROP TABLE    IF EXISTS book_lexicons       CASCADE;", "DROP FUNCTION IF EXISTS book_lexicons_append_only()"} {
 		if !strings.Contains(resetSQL, want) {
 			t.Errorf("resetSQL lacks %q (every migration-created object is reset)", want)
 		}
-	}
-}
-
-// TestLexiconCoverageMigration pins 00025 (CONTRACT §2.21 "Coverage"): lock
-// timeout and the four tables locked in their writers' order before any
-// ALTER; transcripts.lexicon_id with its foreign key and index; the archive
-// column; the dropped counts; the stage CHECK widened to 'lexicon' under its
-// existing name, with the partial failure index. Down refuses unless
-// earmark.allow_data_loss is on, locks before the check, and restores the
-// narrow CHECK.
-func TestLexiconCoverageMigration(t *testing.T) {
-	b, err := migrationFiles.ReadFile("migrations/00025_lexicon_coverage.sql")
-	if err != nil {
-		t.Fatal(err)
-	}
-	rawUp, rawDown, ok := strings.Cut(string(b), "-- +goose Down")
-	if !ok {
-		t.Fatal("no Down section")
-	}
-	up, down := norm(stripSQLComments(rawUp)), norm(stripSQLComments(rawDown))
-	for name, part := range map[string]string{"Up": up, "Down": down} {
-		if !strings.HasPrefix(part, "SET LOCAL lock_timeout = '5s';") {
-			t.Errorf("%s: want SET LOCAL lock_timeout first; got %q", name, part[:min(80, len(part))])
-		}
-	}
-	lock := strings.Index(up, "LOCK TABLE transcripts, transcript_archive, book_lexicons, pipeline_events IN ACCESS EXCLUSIVE MODE;")
-	if alter := strings.Index(up, "ALTER TABLE"); lock < 0 || alter < lock {
-		t.Error("Up must lock its four tables, in their writers' order, before any ALTER")
-	}
-	for _, want := range []string{
-		"ADD COLUMN lexicon_id BIGINT CONSTRAINT transcripts_lexicon_id_fkey REFERENCES book_lexicons (id) ON DELETE SET NULL;",
-		"CREATE INDEX transcripts_lexicon_id_idx ON transcripts (lexicon_id, file_path);",
-		"ALTER TABLE transcript_archive ADD COLUMN lexicon_id BIGINT;",
-		"ADD COLUMN dropped_terms INTEGER NOT NULL DEFAULT 0",
-		"ADD COLUMN dropped_variants INTEGER NOT NULL DEFAULT 0",
-		"DROP CONSTRAINT pipeline_events_stage_check, ADD CONSTRAINT pipeline_events_stage_check CHECK (stage IN",
-		"'runner_availability','lexicon'));",
-		"CREATE INDEX pipeline_events_lexicon_idx ON pipeline_events ((detail ->> 'book_dir'), id DESC) WHERE stage = 'lexicon';",
-	} {
-		if !strings.Contains(up, want) {
-			t.Errorf("Up lacks %q", want)
-		}
-	}
-	for _, banned := range []string{"UPDATE ", "DELETE FROM", "INSERT INTO"} {
-		if strings.Contains(up, banned) {
-			t.Errorf("Up must not touch existing rows; found %q", banned)
-		}
-	}
-	if lk, guard := strings.Index(down, "LOCK TABLE"), strings.Index(down, "earmark.allow_data_loss"); lk < 0 || guard < lk {
-		t.Error("Down must lock its tables before the refusal check")
-	}
-	for _, want := range []string{
-		"DELETE FROM pipeline_events WHERE stage = 'lexicon';",
-		"'heartbeat','runner_availability'));",
-		"ALTER TABLE transcripts DROP COLUMN lexicon_id;",
-		"ALTER TABLE transcript_archive DROP COLUMN lexicon_id;",
-	} {
-		if !strings.Contains(down, want) {
-			t.Errorf("Down lacks %q", want)
-		}
-	}
-	if strings.Contains(down, "'lexicon'));") {
-		t.Error("Down must narrow the stage CHECK back")
 	}
 }
