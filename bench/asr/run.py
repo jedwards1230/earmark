@@ -128,7 +128,8 @@ def clean_entry(s: str) -> str | None:
 def asr_terms(data: dict, cap: int) -> list[str]:
     """Mirror of earmark's lexicon.ASRTerms: what production sends to ASR.
 
-    Terms in rank order, each followed by its aliases; cleaned; deduplicated
+    Terms in rank order, each followed by its aliases; cleaned (a term that fails
+    takes its aliases with it); deduplicated
     case-insensitively (a duplicate is skipped, not counted); EVERY emitted string
     counts toward ``cap`` and nothing is emitted past it, so a term can go out
     with only some of its aliases.
@@ -138,6 +139,8 @@ def asr_terms(data: dict, cap: int) -> list[str]:
     for t in data.get("terms", []):
         if not isinstance(t, dict):
             t = {"term": str(t)}
+        if clean_entry(str(t.get("term") or "")) is None:
+            continue  # a term that fails cleaning takes its aliases with it
         for raw in [t.get("term") or "", *(t.get("aliases") or [])]:
             s = clean_entry(str(raw))
             if s is None or s.casefold() in seen:
