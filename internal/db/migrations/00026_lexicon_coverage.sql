@@ -14,17 +14,24 @@
 --
 -- Locks. The ADD COLUMNs take ACCESS EXCLUSIVE on their tables and the foreign
 -- key SHARE ROW EXCLUSIVE on book_lexicons, all taken up front under a 5s lock
--- timeout in the order their writers take them (a requeue locks transcripts,
--- then writes transcript_archive; a lexicon generation writes book_lexicons).
--- Both ADD COLUMNs are catalogue-only (nullable, no default), and Postgres
--- does not scan transcripts to validate a foreign key on a column it has just
--- added: measured 0.5 ms on a 200,000-row, 142 MB transcripts table. The
--- locks are held for milliseconds.
+-- timeout. book_lexicons goes first: waiting for it then blocks only lexicon
+-- generations, never the readers and writers of transcripts. transcripts is
+-- locked before transcript_archive, the order a requeue takes them. No
+-- deadlock with the runner's INSERT: its foreign-key check takes ROW SHARE on
+-- book_lexicons, which SHARE ROW EXCLUSIVE does not block.
+--
+-- Both ADD COLUMNs are catalogue-only (nullable, no default). An inline
+-- REFERENCES on a column added without a default is created valid without a
+-- validation scan (Postgres skips it: every value is NULL). Measured on a
+-- 200,000-row, 156 MB transcripts table: transcripts' seq_scan count stays at 0,
+-- the ALTER takes about 1 ms and the constraint is convalidated. A separately
+-- added FOREIGN KEY, by contrast, scans (one seq scan, about 40 ms). The locks
+-- are held for milliseconds.
 
 -- +goose Up
 SET LOCAL lock_timeout = '5s';
-LOCK TABLE transcripts, transcript_archive IN ACCESS EXCLUSIVE MODE;
 LOCK TABLE book_lexicons IN SHARE ROW EXCLUSIVE MODE;
+LOCK TABLE transcripts, transcript_archive IN ACCESS EXCLUSIVE MODE;
 
 ALTER TABLE transcripts
     ADD COLUMN lexicon_id BIGINT
@@ -37,8 +44,8 @@ ALTER TABLE transcript_archive ADD COLUMN lexicon_id BIGINT;
 -- keeps. Down therefore REFUSES while any is set, unless the session sets
 -- earmark.allow_data_loss = 'on' (14's guard).
 SET LOCAL lock_timeout = '5s';
-LOCK TABLE transcripts, transcript_archive IN ACCESS EXCLUSIVE MODE;
 LOCK TABLE book_lexicons IN SHARE ROW EXCLUSIVE MODE;
+LOCK TABLE transcripts, transcript_archive IN ACCESS EXCLUSIVE MODE;
 
 -- +goose StatementBegin
 DO $$

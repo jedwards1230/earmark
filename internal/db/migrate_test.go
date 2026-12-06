@@ -1058,7 +1058,7 @@ func TestBookLexiconsMigration(t *testing.T) {
 }
 
 // TestLexiconCoverageMigration pins 00026 (CONTRACT §2.21 "Coverage"): lock
-// timeout and its tables locked in their writers' order before any ALTER;
+// timeout and book_lexicons locked before transcripts/transcript_archive, all before any ALTER;
 // transcripts.lexicon_id with its foreign key; the archive column; no index
 // and no scan under its ACCESS EXCLUSIVE (the index is 00027's); nothing else
 // (25 owns the drop counts and the lexicon stage). Down refuses unless
@@ -1078,9 +1078,9 @@ func TestLexiconCoverageMigration(t *testing.T) {
 		if !strings.HasPrefix(part, "SET LOCAL lock_timeout = '5s';") {
 			t.Errorf("%s: want SET LOCAL lock_timeout first; got %q", name, part[:min(80, len(part))])
 		}
-		lock := strings.Index(part, "LOCK TABLE transcripts, transcript_archive IN ACCESS EXCLUSIVE MODE; LOCK TABLE book_lexicons IN SHARE ROW EXCLUSIVE MODE;")
+		lock := strings.Index(part, "LOCK TABLE book_lexicons IN SHARE ROW EXCLUSIVE MODE; LOCK TABLE transcripts, transcript_archive IN ACCESS EXCLUSIVE MODE;")
 		if alter := strings.Index(part, "ALTER TABLE"); lock < 0 || alter < lock {
-			t.Errorf("%s must lock its tables, in their writers' order, before any ALTER", name)
+			t.Errorf("%s must lock book_lexicons, then transcripts and transcript_archive, before any ALTER", name)
 		}
 	}
 	for _, want := range []string{
