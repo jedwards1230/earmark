@@ -89,6 +89,10 @@ type MCPServer struct {
 	// nil in the demo (no DB-backed scrape source).
 	metrics *metrics.Registry
 
+	// lexicon is the book lexicon API's generation wiring (lexicon.go,
+	// CONTRACT §2.21): the provider builder and the one-at-a-time guard.
+	lexicon lexiconState
+
 	// auditInflight counts the audit reads running now (GET /api/v1/audit/…,
 	// CONTRACT §2.12.2); past auditMaxInflight the next one is a 429. The zero
 	// value is ready to use.

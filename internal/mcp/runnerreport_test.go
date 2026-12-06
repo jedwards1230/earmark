@@ -58,6 +58,7 @@ const fullReport = `{"version":"v1.2.3","runner":"gpu-1","host":"gpu-host","pid"
 	"gpu":{"name":"RTX 5090","vramUsedMb":5120,"vramTotalMb":32607,"utilPercent":87},
 	"lastError":{"message":"boom","at":"2026-12-01T09:05:00+00:00","kind":"job_failed"},
 	"logTail":[{"at":"2026-12-01T09:04:00+00:00","level":"WARNING","logger":"asr-runner","message":"w1"}],
+	"appliesLexicons":true,
 	"futureField":{"ignored":true}}`
 
 // TestHeartbeatSelfReportStored: the report is upserted after the liveness
@@ -76,7 +77,8 @@ func TestHeartbeatSelfReportStored(t *testing.T) {
 		t.Fatalf("upserts = %d, want 1", len(f.upserts))
 	}
 	u := f.upserts[0]
-	if u.Runner != "gpu-1" || *u.Version != "v1.2.3" || *u.Host != "gpu-host" || *u.PID != 4242 {
+	if u.Runner != "gpu-1" || *u.Version != "v1.2.3" || *u.Host != "gpu-host" || *u.PID != 4242 ||
+		u.AppliesLexicons == nil || !*u.AppliesLexicons {
 		t.Errorf("scalars = %+v", u)
 	}
 	if u.StartedAt == nil || !u.StartedAt.Equal(time.Date(2026, 12, 1, 9, 0, 0, 5e8, time.UTC)) {
@@ -248,7 +250,8 @@ func statusKeys(t *testing.T, store DBInterface) map[string]json.RawMessage {
 	return m
 }
 
-// TestStatusRunnerReportsAdditive: runnerReports is the only new key; every
+// TestStatusRunnerReportsAdditive: runnerReports (and the later lexicons
+// block, CONTRACT §2.21) are the only new keys; every
 // other key is one that existed before, and with or without a report store the
 // old keys are the same set.
 func TestStatusRunnerReportsAdditive(t *testing.T) {
@@ -272,8 +275,9 @@ func TestStatusRunnerReportsAdditive(t *testing.T) {
 				extra = append(extra, k)
 			}
 		}
-		if !slices.Equal(extra, []string{"runnerReports"}) {
-			t.Errorf("%s: new top-level keys %v, want only runnerReports", name, extra)
+		slices.Sort(extra)
+		if !slices.Equal(extra, []string{"lexicons", "runnerReports"}) {
+			t.Errorf("%s: new top-level keys %v, want only lexicons and runnerReports (both additive)", name, extra)
 		}
 	}
 	for k := range plain {
@@ -321,7 +325,8 @@ func TestAPIRunnerReport(t *testing.T) {
 	now := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
 	f := newFakeReports()
 	f.reports = []db.RunnerReport{
-		{Runner: "newest", ReportedAt: now, LogTail: []byte(`[{"at":"a","level":"ERROR","logger":"asr-runner","message":"m"}]`), LogTailCount: 1},
+		{Runner: "newest", ReportedAt: now, LogTail: []byte(`[{"at":"a","level":"ERROR","logger":"asr-runner","message":"m"}]`), LogTailCount: 1,
+			AppliesLexicons: new(true)},
 		{Runner: "older", ReportedAt: now.Add(-time.Hour), LogTail: []byte(`[]`)},
 	}
 	_, h := asrServer(f)
@@ -336,13 +341,15 @@ func TestAPIRunnerReport(t *testing.T) {
 		t.Fatalf("default = %d %s", w.Code, w.Body)
 	}
 	d := decodeBody[apiRunnerReportDetail](t, w)
-	if d.Runner != "newest" || len(d.LogTail) != 1 || d.LogTail[0].Level != "ERROR" || d.LogTailCount != 1 {
+	if d.Runner != "newest" || len(d.LogTail) != 1 || d.LogTail[0].Level != "ERROR" || d.LogTailCount != 1 ||
+		d.AppliesLexicons == nil || !*d.AppliesLexicons {
 		t.Errorf("default report = %+v", d)
 	}
 	if w = get("/api/v1/runner/report?runner=older"); w.Code != http.StatusOK {
 		t.Fatalf("by runner = %d", w.Code)
 	}
-	if d = decodeBody[apiRunnerReportDetail](t, w); d.Runner != "older" || d.LogTail == nil || len(d.LogTail) != 0 {
+	if d = decodeBody[apiRunnerReportDetail](t, w); d.Runner != "older" || d.LogTail == nil || len(d.LogTail) != 0 ||
+		d.AppliesLexicons != nil {
 		t.Errorf("by runner = %+v (logTail must be [] not null)", d)
 	}
 	if !slices.Equal(f.asked, []string{"", "older"}) {

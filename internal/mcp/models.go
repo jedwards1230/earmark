@@ -924,7 +924,8 @@ var convergeNotes = map[string]string{
 
 // untrackedNotes qualifies an untracked step in the "Not tracked:" line.
 var untrackedNotes = map[string]string{
-	recipe.StepASR: "provenance per transcript",
+	recipe.StepASR:     "provenance per transcript",
+	recipe.StepLexicon: "per book",
 }
 
 // buildRecipeRows splits the recipe steps, in canonical order, into the

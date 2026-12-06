@@ -98,6 +98,9 @@ type apiStatus struct {
 	// newest first: [] when none, null when this server keeps no reports or the
 	// read failed. Additive: no other key depends on it.
 	RunnerReports []apiRunnerReport `json:"runnerReports"`
+	// Lexicons is the book lexicon coverage (CONTRACT §2.21 "Coverage"):
+	// always present, enabled false when the lexicon step is off.
+	Lexicons apiLexiconStatus `json:"lexicons"`
 }
 
 // apiEndpoint is the JSON shape of one AI endpoint in GET /api/v1/status.
@@ -427,15 +430,21 @@ func requireToken(want, unsetMsg string, next http.HandlerFunc) http.HandlerFunc
 			writeJSONError(w, http.StatusServiceUnavailable, unsetMsg)
 			return
 		}
-		got := bearerToken(r.Header.Get("Authorization"))
-		gotSum := sha256.Sum256([]byte(got))
-		if got == "" || subtle.ConstantTimeCompare(gotSum[:], wantSum[:]) != 1 {
+		if !tokenMatches(wantSum, r.Header.Get("Authorization")) {
 			w.Header().Set("WWW-Authenticate", "Bearer")
 			writeJSONError(w, http.StatusUnauthorized, "unauthorized")
 			return
 		}
 		next(w, r)
 	}
+}
+
+// tokenMatches reports whether an Authorization header carries the bearer
+// token whose SHA-256 is wantSum (constant-time; requireToken's check).
+func tokenMatches(wantSum [sha256.Size]byte, header string) bool {
+	got := bearerToken(header)
+	gotSum := sha256.Sum256([]byte(got))
+	return got != "" && subtle.ConstantTimeCompare(gotSum[:], wantSum[:]) == 1
 }
 
 // bearerToken extracts the token from an "Authorization: Bearer <token>" header
@@ -606,6 +615,9 @@ func (s *MCPServer) handleAPIStatus(w http.ResponseWriter, r *http.Request) {
 
 	// Runner self-reports (CONTRACT §1.12): best-effort, under their own deadline.
 	out.RunnerReports = s.statusRunnerReports(r.Context())
+
+	// Book lexicon coverage (CONTRACT §2.21): best-effort, under its own deadline.
+	out.Lexicons = s.statusLexicons(r.Context(), em.Cfg)
 
 	writeJSON(w, http.StatusOK, out)
 }

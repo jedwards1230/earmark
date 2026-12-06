@@ -92,6 +92,35 @@ default TLS verification), so the runner needs no database driver. The request
 timeout is 30 s, 300 s for `complete`. On startup the runner logs the server's
 `GET /api/v1/asr/info` (API version, server version, schema, features).
 
+## Word boosting and the book lexicon
+
+Off unless `ASR_BIASING_ENABLED=true` (and the provider supports `biasing`);
+with it off the runner sends no terms, reports `appliesLexicons: false` and
+`lexiconId: null`, and its output is unchanged. With it on, the terms come
+from the claim (CONTRACT §2.21 "How the runner uses it"):
+
+- **The book lexicon wins.** When the claim carries `job.lexicon`
+  (`{id, asrTerms}`, the book's current lexicon) the runner boosts with its
+  `asrTerms`; `book_metadata.bias_terms` (`job.biasTerms`) is the fallback
+  only when there is no lexicon. The two are never merged.
+- **NeMo splits the lexicon's terms, not `bias_terms`.** The NeMo provider
+  splits the lexicon's `asrTerms` into single words, deduplicated
+  case-insensitively and keeping the first spelling (the bench: phrases
+  5.8 % WER, split words 3.2 %). `bias_terms` fallback terms are sent whole,
+  exactly as before the lexicon existed. The provider decides from the
+  terms' source, which `transcribe(…, bias_terms, bias_source)` receives
+  with the terms.
+- **Provenance.** `capsSkippedReason` names the source when boosting is
+  skipped ("lexicon terms" / "bias terms"). `complete` carries `lexiconId` —
+  the claim's lexicon id — only when `capsApplied.context_biasing` is true and
+  the terms were the lexicon's; otherwise null. The server keeps it as
+  `transcripts.lexicon_id` when it is one of the book's lexicons (an older
+  one, regenerated mid-job, is kept and counts as stale).
+- **The gate.** The self-report on every heartbeat carries `appliesLexicons`
+  (= `ASR_BIASING_ENABLED`). The server counts a book whose transcripts predate
+  its lexicon as a `redo` only while a runner reporting `true` was seen in the
+  last 7 days; otherwise it is `not_applied` (CONTRACT §2.21 "Coverage").
+
 ## Failures, retries and resume
 
 Failures are classified (`_classify_failure`, CONTRACT §1.3 "Transient vs

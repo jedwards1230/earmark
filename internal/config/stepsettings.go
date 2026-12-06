@@ -35,7 +35,7 @@ const (
 
 // SettingSteps are the steps a runtime setting may target, in display order.
 // propose is AI_ROLES.eval, embed is AI_ROLES.embeddings.
-var SettingSteps = []string{recipe.StepPropose, recipe.StepDecide, recipe.StepScan, recipe.StepEmbed}
+var SettingSteps = []string{recipe.StepPropose, recipe.StepDecide, recipe.StepScan, recipe.StepEmbed, recipe.StepLexicon}
 
 // stepEndpointType is the endpoint type each setting step requires.
 var stepEndpointType = map[string]AIEndpointType{
@@ -43,6 +43,7 @@ var stepEndpointType = map[string]AIEndpointType{
 	recipe.StepDecide:  AIEndpointTypeSystemOne,
 	recipe.StepScan:    AIEndpointTypeSystemOne,
 	recipe.StepEmbed:   AIEndpointTypeEmbeddings,
+	recipe.StepLexicon: AIEndpointTypeChat,
 }
 
 // StepSetting is one step's runtime model choice: the endpoint (an
@@ -383,6 +384,32 @@ func (c *Config) applyPolicyParams(step string, policy map[string]any, source st
 	c.setPolicySource(step, source)
 }
 
+// CarryPinParams returns a copy of c whose step pin also has each of keys
+// that from's step pin sets and c's does not; c itself is unchanged. A
+// per-run model override replaces the step's pin wholesale (applyStepSetting),
+// which is right for what pins the model and wrong for knobs that only shape
+// the request (LexiconRunParams): those are carried over from the config the
+// override was applied to.
+func (c *Config) CarryPinParams(from *Config, step string, keys ...string) *Config {
+	n := c.Clone()
+	src := from.ModelPin(step).Params
+	pin := n.Models.Steps[step]
+	params := maps.Clone(pin.Params)
+	for _, k := range keys {
+		v, set := src[k]
+		if _, has := params[k]; !set || has {
+			continue
+		}
+		if params == nil {
+			params = map[string]any{}
+		}
+		params[k] = v
+	}
+	pin.Params = params
+	n.Models.Steps[step] = pin
+	return n
+}
+
 // derivedEndpointID names a synthesized endpoint "<base>@<step>", suffixed
 // when that id is taken by a registry entry.
 func (c *Config) derivedEndpointID(base, step string) string {
@@ -406,6 +433,8 @@ func (c *Config) bindRole(role, id string) {
 		c.AIRoles.Decide = id
 	case roleScan:
 		c.AIRoles.Scan = id
+	case roleLexicon:
+		c.AIRoles.Lexicon = id
 	}
 }
 

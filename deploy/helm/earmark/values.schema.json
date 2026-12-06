@@ -387,6 +387,10 @@
             },
             "scan": {
               "type": "string"
+            },
+            "lexicon": {
+              "description": "The book lexicon step's chat endpoint (CONTRACT §2.21); omit → the step is off unless a lexicon model setting names one.",
+              "type": "string"
             }
           }
         },
@@ -405,7 +409,8 @@
                   "propagate",
                   "scan",
                   "format",
-                  "embed"
+                  "embed",
+                  "lexicon"
                 ]
               },
               "additionalProperties": {
@@ -431,6 +436,25 @@
                       "usd_per_mtok_in": {
                         "type": "number",
                         "minimum": 0
+                      },
+                      "web_search": {
+                        "description": "lexicon: ask the provider to search the web (CONTRACT §2.21 \"Web search\").",
+                        "type": "boolean"
+                      },
+                      "web_search_context_size": {
+                        "description": "lexicon: web_search_options.search_context_size.",
+                        "type": "string",
+                        "enum": [
+                          "low",
+                          "medium",
+                          "high"
+                        ]
+                      },
+                      "max_terms": {
+                        "description": "lexicon: the term cap asked for and kept.",
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 500
                       }
                     }
                   }

@@ -60,6 +60,7 @@ class StubConn:
         self.identity = identity
         self.base_url = "https://earmark.test"
         self.claim_bias_terms: dict[str, Any] = {}
+        self.claim_lexicons: dict[str, Any] = {}
         self.calls: list[tuple[str, str, Any]] = []
 
     def request(
@@ -1700,6 +1701,60 @@ class BiasTermsTests(unittest.TestCase):
         self.assertIsNone(runner._fetch_bias_terms(self._conn(path, ["   ", "  "]), path))
 
 
+class LexiconTermsTests(unittest.TestCase):
+    """
+    The claim's lexicon (CONTRACT §2.21 "ASR terms"): _fetch_lexicon reads it,
+    _job_bias prefers it to the bias_terms, _applied_lexicon_id reports it only
+    when boosting ran, and _boosting_words splits it for NeMo.
+    """
+
+    PATH = "/books/Herbert/Dune/01.m4b"
+
+    def _conn(self, lexicon: object, bias_terms: object = None) -> StubConn:
+        conn = StubConn()
+        conn.claim_lexicons[self.PATH] = lexicon
+        conn.claim_bias_terms[self.PATH] = bias_terms
+        return conn
+
+    def test_fetch_lexicon(self) -> None:
+        conn = self._conn({"id": 12, "asrTerms": ["  Muad'Dib ", "", 7, "Usul"]})
+        self.assertEqual(runner._fetch_lexicon(conn, self.PATH), (12, ["Muad'Dib", "Usul"]))
+        self.assertEqual(conn.calls, [])  # the claim carried it
+
+    def test_fetch_lexicon_none_or_malformed(self) -> None:
+        for value in (None, [], "x", {"id": "12", "asrTerms": ["a"]}, {"id": True, "asrTerms": ["a"]},
+                      {"id": 12}, {"id": 12, "asrTerms": "a"}, {"id": 12, "asrTerms": [" ", ""]}):
+            with self.subTest(value=value):
+                self.assertIsNone(runner._fetch_lexicon(self._conn(value), self.PATH))
+        self.assertIsNone(runner._fetch_lexicon(StubConn(), self.PATH), "an older server sends no lexicon")
+
+    def test_job_bias_prefers_the_lexicon(self) -> None:
+        conn = self._conn({"id": 12, "asrTerms": ["Kwisatz Haderach"]}, ["Herbert"])
+        self.assertEqual(runner._job_bias(conn, self.PATH),
+                         (["Kwisatz Haderach"], 12, runner.BIAS_SOURCE_LEXICON))
+        conn = self._conn(None, ["Herbert"])
+        self.assertEqual(runner._job_bias(conn, self.PATH), (["Herbert"], None, runner.BIAS_SOURCE_BIAS_TERMS))
+        conn = self._conn({"id": 12, "asrTerms": []}, ["Herbert"])
+        self.assertEqual(runner._job_bias(conn, self.PATH), (["Herbert"], None, runner.BIAS_SOURCE_BIAS_TERMS),
+                         "a lexicon with no usable term falls back to the bias_terms")
+        self.assertEqual(runner._job_bias(self._conn(None, None), self.PATH), (None, None, None))
+
+    def test_applied_lexicon_id_only_when_boosting_ran(self) -> None:
+        ran = {"caps_applied": {"context_biasing": True}}
+        self.assertEqual(runner._applied_lexicon_id(ran, 12), 12)
+        self.assertIsNone(runner._applied_lexicon_id(ran, None))
+        for result in ({"caps_applied": {"context_biasing": False}}, {"caps_applied": None}, {}):
+            with self.subTest(result=result):
+                self.assertIsNone(runner._applied_lexicon_id(result, 12))
+
+    def test_boosting_words_split_and_dedupe(self) -> None:
+        self.assertEqual(
+            runner._boosting_words(["Kwisatz  Haderach", "Muad'Dib", "muad'dib", "Paul Muad'Dib", "E. R. Eddison"]),
+            ["Kwisatz", "Haderach", "Muad'Dib", "Paul", "E.", "R.", "Eddison"],
+        )
+        self.assertEqual(runner._boosting_words([]), [])
+
+
 class BiasConfigTests(unittest.TestCase):
     """
     Tests for NeMoParakeetProvider.transcribe() with ASR_BIASING_ENABLED=true:
@@ -1789,6 +1844,32 @@ class BiasConfigTests(unittest.TestCase):
         self.assertEqual(len(written_content), 1)
         file_lines = [ln for ln in written_content[0].splitlines() if ln]
         self.assertEqual(file_lines, terms)
+
+        # A lexicon's multi-word terms reach the boosting tree as single words,
+        # deduplicated ignoring case (_boosting_words); bias_terms, or terms of
+        # no stated source, go in whole, as they always did. The source is the
+        # argument, not the module's _active_job: a job context that says
+        # otherwise changes nothing.
+        phrases = ["Kwisatz Haderach", "kwisatz", "Usul"]
+        stray = runner._JobContext("j", "/b/x.m4b", bias_terms=phrases)
+        for source, want in (
+            (runner.BIAS_SOURCE_LEXICON, ["Kwisatz", "Haderach", "Usul"]),
+            (runner.BIAS_SOURCE_BIAS_TERMS, phrases),
+            (None, phrases),
+        ):
+            for ctx in (None, stray):
+                written_content.clear()
+                with mock.patch.object(runner, "_active_job", ctx), \
+                     mock.patch.object(runner, "_audio_probe", return_value=self._fake_probe()), \
+                     mock.patch.object(runner, "_to_mono_wav", return_value=mono_path), \
+                     mock.patch.object(runner.Path, "unlink"), \
+                     mock.patch.object(runner, "_apply_boosting_config", side_effect=capture_apply), \
+                     mock.patch.object(runner, "_clear_boosting_config"):
+                    if source is None:
+                        provider.transcribe(Path("/fake/file.wav"), bias_terms=phrases)
+                    else:
+                        provider.transcribe(Path("/fake/file.wav"), bias_terms=phrases, bias_source=source)
+                self.assertEqual([ln for ln in written_content[0].splitlines() if ln], want, (source, ctx))
 
         # Boosting config must always be cleared afterward.
         mock_clear.assert_called_once()
@@ -2121,7 +2202,16 @@ class CapabilityDescriptorTests(unittest.TestCase):
         self.assertFalse(d["caps_applied"]["context_biasing"])
         self.assertTrue(d["caps_requested"]["context_biasing"])
         self.assertIn("context_biasing", d["caps_skipped_reason"])
-        self.assertIsInstance(d["caps_skipped_reason"]["context_biasing"], str)
+        self.assertIn("bias terms", d["caps_skipped_reason"]["context_biasing"])
+
+        # The reason names the terms' source, passed in: the book's lexicon.
+        runner.ASR_BIASING_ENABLED = True
+        d = runner._build_capability_descriptor(
+            self._segments_with_words(), speaker_count=None,
+            requested_biasing=True, applied_biasing=False, requested_diarization=False,
+            bias_source=runner.BIAS_SOURCE_LEXICON,
+        )
+        self.assertEqual(d["caps_skipped_reason"]["context_biasing"], "lexicon terms could not be applied this run")
 
     def test_descriptor_diarization_applied(self) -> None:
         """ASR_DIARIZE on AND speakers assigned → diarization applied+requested."""
@@ -3005,7 +3095,7 @@ class _LoopProvider:
     def capabilities(self) -> set[str]:
         return set()
 
-    def transcribe(self, _audio_path: Any, bias_terms: Any = None) -> Any:
+    def transcribe(self, _audio_path: Any, bias_terms: Any = None, bias_source: Any = None) -> Any:
         self.transcribed += 1
         if self.on_transcribe is not None:
             self.on_transcribe()
@@ -4837,6 +4927,18 @@ class ApiClaimTests(_APITestCase):
                          ["Muad'Dib", "Arrakis"])
         self.assertEqual(len(self.api.requests), n)
 
+    def test_claim_stashes_the_lexicon(self) -> None:
+        job = {"id": "j", "filePath": "/books/A/b.m4b", "checksum": "c", "biasTerms": None,
+               "lexicon": {"id": 12, "asrTerms": ["Muad'Dib"]}}
+        self.api.route("POST", "/claim", (200, {"job": job, "reason": "claimed"}))
+        runner._claim_job(self.conn)
+        self.assertEqual(runner._fetch_lexicon(self.conn, "/books/A/b.m4b"), (12, ["Muad'Dib"]))
+        # A claim without one (or from an older server) clears it for that file.
+        job = {"id": "j", "filePath": "/books/A/b.m4b", "checksum": "c", "biasTerms": None}
+        self.api.route("POST", "/claim", (200, {"job": job, "reason": "claimed"}))
+        runner._claim_job(self.conn)
+        self.assertIsNone(runner._fetch_lexicon(self.conn, "/books/A/b.m4b"))
+
     def test_claim_with_null_or_blank_bias_terms(self) -> None:
         for terms in (None, [], ["  "]):
             with self.subTest(terms=terms):
@@ -4997,8 +5099,12 @@ class ApiMarkDoneTests(_APITestCase):
         self.assertEqual(set(body), {
             "runner", "language", "durationSeconds", "speakerCount", "segments", "rawText",
             "modelName", "embeddedAsin", "asrModelSha256", "asrRunnerVersion", "asrParams",
-            "metrics",
+            "metrics", "lexiconId",
         })
+        self.assertIsNone(body["lexiconId"], "no lexicon applied: null")
+        self.api.route("POST", self.path(), self.done())
+        runner._mark_done(self.conn, self.JOB, "/books/A/b.m4b", self.result(lexicon_id=12))
+        self.assertEqual(self.api.last()["body"]["lexiconId"], 12)
         self.assertEqual(body["runner"], "runner-under-test")
         self.assertEqual(body["durationSeconds"], 12.5)
         self.assertIsNone(body["speakerCount"])
@@ -5199,6 +5305,66 @@ class ApiMainLoopTests(unittest.TestCase):
         self.assertIn(f"/api/v1/asr/jobs/{self.JOB}/release-transient", posts)
         self.assertNotIn(f"/api/v1/asr/jobs/{self.JOB}/fail", posts, "never marked failed")
         delete.assert_not_called()  # the finished transcript's checkpoint is kept
+
+
+class _BiasingLoopProvider(_ParkedLoopProvider):
+    """A provider that advertises biasing; main() never reaches transcribe()
+    (_transcribe_interruptibly is patched)."""
+
+    def capabilities(self) -> set[str]:
+        return {"biasing"}
+
+
+class LexiconMainLoopTests(unittest.TestCase):
+    """main() boosts with the claim's lexicon and reports its id on complete
+    only when boosting ran; with ASR_BIASING_ENABLED off nothing changes."""
+
+    JOB = ApiMainLoopTests.JOB
+    setUp = ApiMainLoopTests.setUp  # the fake server and main() patches, not its tests
+
+    def _run(self, *, enabled: bool, applied: bool) -> tuple[Any, dict[str, Any]]:
+        job = {"id": self.JOB, "filePath": "/b/Dune/01.m4b", "checksum": "abc",
+               "biasTerms": ["Herbert"], "lexicon": {"id": 12, "asrTerms": ["Kwisatz Haderach"]}}
+        self.api.route("GET", "/control", (200, {"paused": False, "runLimit": None, "phase": "idle"}))
+        self.api.route("PUT", "/gpu-parked", (204, None))
+        self.api.route("POST", "/claim", (200, {"job": job, "reason": "claimed"}),
+                       (200, {"job": None, "reason": "empty"}))
+        self.api.route("POST", f"/jobs/{self.JOB}/heartbeat", (204, None))
+        self.api.route("POST", f"/jobs/{self.JOB}/complete",
+                       (200, {"status": "done", "alreadyDone": False, "metricsWritten": True}))
+        result = ApiMarkDoneTests.result(self)  # type: ignore[arg-type]
+        result["caps_applied"] = {"word_timestamps": True, "context_biasing": applied}
+        with mock.patch.object(runner, "ASR_BIASING_ENABLED", enabled), \
+                mock.patch.object(runner, "_make_provider", return_value=_BiasingLoopProvider()), \
+                mock.patch.object(runner, "_require_audio", return_value=Path("/books/x.mp3")), \
+                mock.patch.object(runner, "_transcribe_interruptibly", return_value=result) as tr, \
+                mock.patch.object(runner, "_evaluate_keep_awake"), \
+                mock.patch.object(runner, "_delete_checkpoint"):
+            runner.main()
+        body = next(r["body"] for r in self.api.requests if r["path"].endswith("/complete"))
+        return tr, body
+
+    def test_boosts_with_the_lexicon_and_reports_it(self) -> None:
+        tr, body = self._run(enabled=True, applied=True)
+        self.assertEqual(tr.call_args.args[2], ["Kwisatz Haderach"], "the lexicon replaces the bias_terms")
+        self.assertEqual(tr.call_args.args[3], runner.BIAS_SOURCE_LEXICON, "the source rides with the terms")
+        self.assertEqual(body["lexiconId"], 12)
+
+    def test_lexicon_not_reported_when_boosting_did_not_run(self) -> None:
+        _, body = self._run(enabled=True, applied=False)
+        self.assertIsNone(body["lexiconId"])
+
+    def test_biasing_off_changes_nothing(self) -> None:
+        tr, body = self._run(enabled=False, applied=False)
+        self.assertIsNone(tr.call_args.args[2], "no terms with ASR_BIASING_ENABLED off")
+        self.assertIsNone(body["lexiconId"])
+
+    def test_unreadable_terms_never_fail_the_job(self) -> None:
+        with mock.patch.object(runner, "_job_bias", side_effect=RuntimeError("boom")):
+            tr, body = self._run(enabled=True, applied=False)
+        self.assertIsNone(tr.call_args.args[2], "the job runs unbiased")
+        self.assertIsNone(body["lexiconId"])
+        self.assertFalse(any(r["path"].endswith("/fail") for r in self.api.requests))
 
 
 class AsrWireContractGuardTests(_APITestCase):
@@ -5515,7 +5681,8 @@ class SelfReportHeartbeatTests(_SelfReportCase, _APITestCase):
             runner._runner_heartbeat(self.conn)
         b = self.body()
         self.assertEqual(set(b), {"version", "runner", "host", "pid", "startedAt", "gpu",
-                                  "lastError", "logTail"})
+                                  "lastError", "logTail", "appliesLexicons"})
+        self.assertIs(b["appliesLexicons"], runner.ASR_BIASING_ENABLED)
         self.assertEqual(b["version"], runner.RUNNER_VERSION)
         self.assertEqual(b["runner"], runner.RUNNER_IDENTITY)
         self.assertEqual(b["pid"], os.getpid())

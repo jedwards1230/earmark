@@ -29,7 +29,8 @@ import (
 )
 
 // Steps, in pipeline order: asr → propose → decide → propagate → format →
-// embed, plus scan. The recipes.step CHECK constraint enumerates the same set.
+// embed, plus scan and lexicon (a per-book name list, CONTRACT §2.21). The
+// recipes.step CHECK constraint enumerates the same set.
 const (
 	StepASR       = "asr"
 	StepPropose   = "propose"
@@ -38,10 +39,11 @@ const (
 	StepScan      = "scan"
 	StepFormat    = "format"
 	StepEmbed     = "embed"
+	StepLexicon   = "lexicon"
 )
 
 // Steps is every known step.
-var Steps = []string{StepASR, StepPropose, StepDecide, StepPropagate, StepScan, StepFormat, StepEmbed}
+var Steps = []string{StepASR, StepPropose, StepDecide, StepPropagate, StepScan, StepFormat, StepEmbed, StepLexicon}
 
 // KnownStep reports whether s is a known step.
 func KnownStep(s string) bool {
