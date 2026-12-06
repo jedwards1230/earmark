@@ -7,8 +7,8 @@ casing and punctuation F1, RTFx and peak VRAM, plus a side-by-side diff of every
 region across models.
 
 It is a dev tool. It never writes to the database, and nothing here is deployed.
-`runner/pilot.py` (CONTRACT §1.11) is a different thing: it compares models with
-production, not with the true text, and feeds decide's audio votes.
+The retired second-ASR pilot (CONTRACT §1.11) was a different thing: it compared
+models with production, not with the true text, and its votes still feed decide.
 
 ## Production baseline
 
@@ -141,7 +141,8 @@ run.
   their `python.exe`, read-only:
   - `nemo` → production's `C:\Program Files\earmark-asr\venv` (NeMo 2.7.3).
   - `granite` → `C:\Program Files\earmark-asr-pilot\venv-granite`.
-  - `salm` → `...\earmark-asr-pilot\venv-canary`.
+  - `salm` → the pilot's `venv-canary`, which the pilot cleanup removed; rebuild it before
+    running canary-qwen again.
 - **`qwen3` and `nemotron`** need the runtimes from the homelab-ansible role
   `asr_bench_windows` (jedwards1230/homelab-ansible#482):
   - `C:\Program Files\earmark-bench\venv-qwen3` (torch cu130 + `qwen-asr`), with Qwen weights in
