@@ -213,8 +213,10 @@ config:
   # to register a chat endpoint for the eval layer.
   #
   # aiRoles is pass-through JSON → AI_ROLES, binding roles to endpoint ids:
-  # {embeddings: <id>, eval?: <id>, decide?: <id>, scan?: <id>} (decide/scan
-  # must name a `systemone` endpoint, CONTRACT §2.14). aiRoles.embeddings is REQUIRED whenever
+  # {embeddings: <id>, eval?: <id>, decide?: <id>, scan?: <id>, lexicon?: <id>}
+  # (decide/scan must name a `systemone` endpoint, CONTRACT §2.14; lexicon a
+  # `chat` endpoint — the book lexicon step, per-book names for ASR biasing,
+  # §2.21; it may share eval's). aiRoles.embeddings is REQUIRED whenever
   # aiEndpoints is non-empty (the chart fails to render otherwise, mirroring the
   # app's fail-closed behavior); eval is optional (omit → no eval layer).
   # Example:
@@ -228,6 +230,12 @@ config:
   #     - {id: litellm-embed, type: embeddings, backend: openai-compat,
   #        baseURL: "http://litellm:4000/v1", model: nomic-embed-text,
   #        apiKeyEnv: LITELLM_API_KEY, gateway: litellm}
+  #     - {id: litellm-lexicon, type: chat, backend: openai-compat,
+  #        baseURL: "http://litellm:4000/v1", model: <a LiteLLM model name>,
+  #        apiKeyEnv: LITELLM_API_KEY, gateway: litellm, options: {web_search: "true"}}
+  #   aiRoles: {embeddings: litellm-embed, lexicon: litellm-lexicon}
+  # The lexicon step is a paid, on-demand call (POST /api/v1/books/lexicon or
+  # `earmark lexicon generate --yes`); nothing runs it on a schedule.
   # gateway is optional and display/API only (the Models page's "via LiteLLM"
   # badge); without it the page infers LiteLLM from the host name.
   aiEndpoints: []
@@ -246,6 +254,7 @@ config:
   #     steps:
   #       propose: {expected_model: anthropic/claude-haiku-4-5-20251001, revision: "20251001"}
   #       embed:   {expected_model: nomic-embed-text, revision: "sha256:0a109f422b47"}
+  #       lexicon: {params: {web_search: true, web_search_context_size: medium, max_terms: 150}}
   # audio_vote configures `earmark decide --audio-vote` (CONTRACT §2.19
   # "Audio-vote rung"): the vote rule it counts and the second-ASR pilot models
   # (finding_asr_votes.model_id + model_revision) that must all agree, at least

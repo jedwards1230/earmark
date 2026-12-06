@@ -22,6 +22,10 @@ const (
 	StageRequeue            = "requeue"
 	StageHeartbeat          = "heartbeat"
 	StageRunnerAvailability = "runner_availability"
+	// StageLexicon is a book lexicon generation (CONTRACT §2.21; admitted by
+	// migration 25). Only failures are recorded (event error): a stored
+	// lexicon is its own record.
+	StageLexicon = "lexicon"
 )
 
 // Pipeline event verbs (CONTRACT §1.7), mirroring the event CHECK constraint.

@@ -427,15 +427,21 @@ func requireToken(want, unsetMsg string, next http.HandlerFunc) http.HandlerFunc
 			writeJSONError(w, http.StatusServiceUnavailable, unsetMsg)
 			return
 		}
-		got := bearerToken(r.Header.Get("Authorization"))
-		gotSum := sha256.Sum256([]byte(got))
-		if got == "" || subtle.ConstantTimeCompare(gotSum[:], wantSum[:]) != 1 {
+		if !tokenMatches(wantSum, r.Header.Get("Authorization")) {
 			w.Header().Set("WWW-Authenticate", "Bearer")
 			writeJSONError(w, http.StatusUnauthorized, "unauthorized")
 			return
 		}
 		next(w, r)
 	}
+}
+
+// tokenMatches reports whether an Authorization header carries the bearer
+// token whose SHA-256 is wantSum (constant-time; requireToken's check).
+func tokenMatches(wantSum [sha256.Size]byte, header string) bool {
+	got := bearerToken(header)
+	gotSum := sha256.Sum256([]byte(got))
+	return got != "" && subtle.ConstantTimeCompare(gotSum[:], wantSum[:]) == 1
 }
 
 // bearerToken extracts the token from an "Authorization: Bearer <token>" header

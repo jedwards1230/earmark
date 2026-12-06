@@ -641,3 +641,51 @@ func TestModelsSchemaRejectsBadValues(t *testing.T) {
 		})
 	}
 }
+
+// TestLexiconValues: the chart accepts the book lexicon step (CONTRACT §2.21)
+// — aiRoles.lexicon into AI_ROLES, models.steps.lexicon with its params into
+// a models.yaml the app's registry accepts — and its schema refuses bad
+// lexicon params.
+func TestLexiconValues(t *testing.T) {
+	docs := render(t,
+		"config.aiEndpoints[0].id=embed",
+		"config.aiEndpoints[0].type=embeddings",
+		"config.aiEndpoints[0].backend=openai-compat",
+		"config.aiEndpoints[0].baseURL=http://gw:4000/v1",
+		"config.aiEndpoints[0].model=nomic-embed-text",
+		"config.aiEndpoints[1].id=lex",
+		"config.aiEndpoints[1].type=chat",
+		"config.aiEndpoints[1].backend=openai-compat",
+		"config.aiEndpoints[1].baseURL=http://gw:4000/v1",
+		"config.aiEndpoints[1].model=some-model",
+		"config.aiRoles.embeddings=embed",
+		"config.aiRoles.lexicon=lex",
+		"config.models.steps.lexicon.params.web_search=true",
+		"config.models.steps.lexicon.params.web_search_context_size=high",
+		"config.models.steps.lexicon.params.max_terms=80",
+	)
+	c := dig(t, docs["Deployment/earmark-mcp"], "spec", "template", "spec", "containers", 0)
+	roles, set := envValue(t, c, "AI_ROLES")
+	require.True(t, set, "AI_ROLES not rendered")
+	assert.JSONEq(t, `{"embeddings":"embed","lexicon":"lex"}`, roles)
+
+	cm, ok := docs["ConfigMap/earmark-models"]
+	require.True(t, ok, "models ConfigMap not rendered; got %v", keys(docs))
+	reg, err := config.ParseModelRegistry(strings.NewReader(dig(t, cm, "data", "models.yaml").(string)))
+	require.NoError(t, err, "the app refuses the rendered lexicon pin")
+	assert.Equal(t, map[string]any{"web_search": true, "web_search_context_size": "high", "max_terms": 80},
+		reg.Steps["lexicon"].Params)
+
+	for _, set := range []string{
+		"config.aiRoles.bogus=x",
+		"config.models.steps.lexicon.params.max_terms=0",
+		"config.models.steps.lexicon.params.web_search_context_size=huge",
+		"config.models.steps.lexicon.params.bogus=1",
+	} {
+		t.Run(set, func(t *testing.T) {
+			out, err := exec.Command("helm", "template", "earmark", chartDir, "--set", set).CombinedOutput()
+			require.Error(t, err, "expected schema rejection, got:\n%s", out)
+		})
+	}
+}
+

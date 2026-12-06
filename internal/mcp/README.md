@@ -50,6 +50,14 @@ each book to its `#book-findings` section.
   gpu-arbiter's resume, a compatibility no-op), under `RUNNER_API_TOKEN`; answers `503` on a database
   without the runner capability (the demo) and `422` when Postgres rejects a
   write's own data (SQLSTATE class 22/23 — permanent, never a retried `500`)
+- `lexicon.go` — the book lexicon API (`/api/v1/books/lexicon`, CONTRACT §2.21):
+  `POST` generates a book's term list through `internal/lexicon` (one at a
+  time, `429` otherwise) through the LiteLLM driver and stores it unless
+  `dry_run`; `GET` reads the current one with its `asr_terms` (the cleaned,
+  capped list the ASR reads) — the terms only without a token, the full row
+  (`book_dir`, model, recipe, `dropped`) with the control token; an ASIN is
+  resolved through `book_metadata` (`409` when ambiguous, as on the `POST`); `503` on a database without the lexicon capability (the
+  demo). A stored-mode failure is recorded as a `lexicon` pipeline event
 - `tools.go` — tool handlers (`ToolHandlers`, `DBInterface`)
 - `types.go` — shared result formatters
 - `demo.go` — in-memory fixture for `--demo` mode
