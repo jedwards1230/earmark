@@ -25,7 +25,9 @@ already knows:
     python bench/asr/gate0.py score --work g0/ --arms nemotron+lex,nemotron
 
 ``tracks.tsv`` is ``dir|file_path|n`` (the tracks to sample, from a bounded
-aggregate query). Stdlib only, like the rest of bench/asr.
+aggregate query). ``dir`` and ``file_path`` are database paths, both under
+``/books/``: ``names`` matches findings on ``dir``, so a relative ``dir`` would
+match nothing. Lines whose fields lack the prefix are skipped. Stdlib only, like the rest of bench/asr.
 """
 
 from __future__ import annotations
@@ -92,7 +94,7 @@ def cmd_fetch(args: argparse.Namespace) -> int:
     clips = []
     for line in args.tracks.read_text(encoding="utf-8").splitlines():
         parts = line.split("|")
-        if len(parts) < 3 or not parts[1].startswith(DB_PREFIX):
+        if len(parts) < 3 or not (parts[0].startswith(DB_PREFIX) and parts[1].startswith(DB_PREFIX)):
             continue
         book_dir, fp = parts[0], parts[1]
         key = next((k for k, b in books.items() if b["match"] in book_dir), None)
@@ -161,7 +163,7 @@ def cmd_names(args: argparse.Namespace) -> int:
     scored: dict[str, list[str]] = defaultdict(list)
     for line in args.tracks.read_text(encoding="utf-8").splitlines():
         parts = line.split("|")
-        if len(parts) < 3:
+        if len(parts) < 3 or not parts[0].startswith(DB_PREFIX):
             continue
         key = next((k for k, b in clips["books"].items() if b["match"] in parts[0]), None)
         if key is not None:
@@ -176,6 +178,8 @@ def cmd_names(args: argparse.Namespace) -> int:
             raw.write_text(psql(args.psql, NAMES_SQL, dir=d, ex=json.dumps(scored[key])),
                            encoding="utf-8")
         rows = json.loads(raw.read_text(encoding="utf-8"))
+        if not rows:
+            print(f"warning: no applied name fixes under {d}/ for {key}", file=sys.stderr)
         for tag, col in (("judge-names", "n"), ("judge-names-heldout", "n_out")):
             lex = judge_lexicon(rows, col)
             (args.work / "lex" / tag / f"{key}.json").write_text(json.dumps(lex, indent=1),

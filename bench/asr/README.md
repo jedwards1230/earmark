@@ -43,7 +43,7 @@ the sanitiser and `--lexicon-aliases`: `run.py` sent the canonical terms only, t
 python bench/asr/run.py --manifest core/manifest.json --out core/results \
     --tag nemotron-3.5-transcribe+lex-haiku-web --backend nemotron --model <NVFP4.gguf> \
     --bias lexicon --lexicon-dir bench/asr/lexicons/haiku-web --batch 4
-python bench/asr/score.py --work core/      # writes core/report/report.md
+python bench/asr/score.py --manifest core/manifest.json --results core/results --out core/report  # writes core/report/report.md
 ```
 
 Run on desktop-2 (8 core clips, 4.8 h) and scored on 2026-12-01; this table is
