@@ -22,7 +22,6 @@ import (
 	"github.com/jedwards1230/earmark/cmd/scan"
 	"github.com/jedwards1230/earmark/cmd/search"
 	"github.com/jedwards1230/earmark/cmd/serve"
-	"github.com/jedwards1230/earmark/cmd/update"
 	"github.com/jedwards1230/earmark/cmd/version"
 )
 
@@ -48,7 +47,6 @@ func main() {
 	rootCmd.AddCommand(backfill.BackfillCmd)
 	rootCmd.AddCommand(mcp.MCPCmd)
 	rootCmd.AddCommand(version.VersionCmd)
-	rootCmd.AddCommand(update.UpdateCmd)
 
 	if err := rootCmd.Execute(); err != nil {
 		log.Printf("Error executing command: %v", err)

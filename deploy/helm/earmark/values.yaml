@@ -542,11 +542,12 @@ secrets:
     key: API_TOKEN
 
   # Bearer token for the ASR runner API (/api/v1/asr/*): the runner's claim /
-  # heartbeat / done / fail / release protocol and gpu-arbiter's resume over
-  # HTTP (CONTRACT §2.12). A SEPARATE token from controlApiToken — neither
-  # opens the other's routes. Wired to the MCP pod's RUNNER_API_TOKEN env. Empty
+  # heartbeat / done / fail / release protocol over HTTP (plus a compatibility
+  # no-op arbiter resume for the deployed gpu-arbiter gate; CONTRACT §2.12). A
+  # SEPARATE token from controlApiToken — neither opens the other's routes.
+  # Wired to the MCP pod's RUNNER_API_TOKEN env. Empty
   # existingSecret → omitted: every runner route fails closed (503) and the
-  # runner stays on its direct DATABASE_URL. `key` is the key in the Secret.
+  # runner cannot run. `key` is the key in the Secret.
   runnerApiToken:
     existingSecret: ""
     key: API_TOKEN

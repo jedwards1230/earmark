@@ -12,7 +12,13 @@ segments offline — no GPU, no re-transcription. See CONTRACT §1.2.1.
 This reuses runner.resegment_existing (the same _words_to_segments path the live
 runner now uses), so backfilled transcripts match freshly-produced ones.
 
-Usage (run on the ASR host, where DATABASE_URL + the runner venv exist):
+Unlike the runner (which reaches earmark only through its HTTP API), this tool
+connects to Postgres directly: set DATABASE_URL and install its one extra
+dependency first:
+
+    pip install -r requirements-resegment.txt   # psycopg2-binary
+
+Usage (from runner/, in a venv with the runner's dependencies):
 
     python3 resegment.py                 # DRY RUN — report only, no writes
     python3 resegment.py --apply         # write the new segments

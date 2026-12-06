@@ -1,0 +1,6 @@
+# Dependencies for runner/resegment.py only — the one-off workstation backfill
+# that re-segments stored transcripts straight in Postgres (DATABASE_URL).
+# The ASR runner itself does not need these (see requirements.txt).
+#
+#   pip install -r runner/requirements-resegment.txt
+psycopg2-binary

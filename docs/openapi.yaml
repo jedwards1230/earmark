@@ -566,9 +566,8 @@ paths:
       description: >
         One unlocked (advisory) read of the `runner_control` row plus whether a
         claimable job exists (`pending`, `attempts < 3`). A missing row reads as
-        the runner's defaults: not paused, `runLimit` null, `phase` "idle", no
-        arbiter yield, versions null. The authoritative gate is the claim, not
-        this read.
+        the runner's defaults: not paused, `runLimit` null, `phase` "idle",
+        versions null. The authoritative gate is the claim, not this read.
       security:
         - runnerBearer: []
       responses:
@@ -932,17 +931,13 @@ paths:
     post:
       tags: [asr]
       operationId: asrArbiterResume
-      summary: gpu-arbiter resume — let the runner back on the GPU
+      summary: gpu-arbiter resume — compatibility no-op
       description: >
-        The gpu-arbiter gate's resume transition (CONTRACT §1.4 "gpu-arbiter
-        yield"), one transaction under `lock_timeout` 2 s / `statement_timeout`
-        2.5 s around `SELECT … FROM runner_control WHERE id = 1 FOR UPDATE`.
-        `arbiter_yield` true → false (stamping `arbiter_yield_at`). A legacy
-        pre-00018 hold — `phase = 'analyze'` with `updated_by` starting
-        `gpu-arbiter:yield:` — restores the displaced phase (`transcribe`,
-        anything else NULL = idle) and stamps `updated_by =
-        'gpu-arbiter:resume'`; `updated_by` is written on that path only. A
-        missing row is a no-op success (`rowMissing: true`). The body may be
+        A compatibility no-op: no database access, always 200 with every flag
+        false. `runner_control` has no arbiter yield any more (migration 00024;
+        gpu-arbiter 0.14 retired the yield hook), but the deployed gpu-arbiter
+        gate still calls this route on resume and treats a non-200 as a failure
+        it retries. It is retained until that call is dropped. The body may be
         empty; `actor` is accepted and ignored.
       security:
         - runnerBearer: []
@@ -954,25 +949,16 @@ paths:
             example: {}
       responses:
         "200":
-          description: What the resume changed.
+          description: Always all false.
           content:
             application/json:
               schema: { $ref: "#/components/schemas/ASRArbiterResumeResponse" }
-              example: { rowMissing: false, yieldCleared: true, legacyReleased: false }
+              example: { rowMissing: false, yieldCleared: false, legacyReleased: false }
         "400": { $ref: "#/components/responses/ASRBadRequest" }
         "401": { $ref: "#/components/responses/RunnerUnauthorized" }
         "408": { $ref: "#/components/responses/RequestTimeout" }
         "413": { $ref: "#/components/responses/PayloadTooLarge" }
-        "500": { $ref: "#/components/responses/InternalError" }
-        "503":
-          description: >
-            `RUNNER_API_TOKEN` is unset on the server (`runner API token not
-            configured`), or the `runner_control` row stayed locked past the
-            transition's timeouts (`runner_control busy` — retry).
-          content:
-            application/json:
-              schema: { $ref: "#/components/schemas/Error" }
-              example: { error: "runner_control busy" }
+        "503": { $ref: "#/components/responses/RunnerTokenNotConfigured" }
 
   /api/v1/openapi.yaml:
     get:
@@ -1152,19 +1138,19 @@ components:
       type: object
     ASRArbiterResumeResponse:
       description: |
-        What the resume changed. All false: nothing to undo.
+        The keys the deployed gpu-arbiter gate logs. Always all false: the resume is a no-op.
       properties:
         legacyReleased:
           description: |
-            A pre-00018 gate's phase hold was released.
+            Always false.
           type: boolean
         rowMissing:
           description: |
-            There is no control row, so the runner never parks; nothing to resume.
+            Always false.
           type: boolean
         yieldCleared:
           description: |
-            `arbiter_yield` was true and is now false.
+            Always false.
           type: boolean
       required:
         - rowMissing
@@ -1331,20 +1317,8 @@ components:
     ASRControl:
       description: |
         One advisory read of `runner_control` (CONTRACT §1.4) plus whether claimable work exists. A missing
-        row reads as the defaults: not paused, `runLimit` null, `phase` "idle", no arbiter yield, versions
-        null.
+        row reads as the defaults: not paused, `runLimit` null, `phase` "idle", versions null.
       properties:
-        arbiterYield:
-          description: |
-            gpu-arbiter asks the runner off the GPU (migration 00018).
-          type: boolean
-        arbiterYieldAt:
-          description: |
-            UTC RFC 3339 time of the last gpu-arbiter yield/resume write; `null` until one.
-          format: date-time
-          type:
-            - string
-            - "null"
         desiredRunnerVersion:
           description: |
             The version the runner is asked to run (an operator's request, or the server's own release under
@@ -1417,8 +1391,6 @@ components:
         - paused
         - runLimit
         - phase
-        - arbiterYield
-        - arbiterYieldAt
         - pendingWork
         - desiredRunnerVersion
         - runnerUpdateState
@@ -1963,14 +1935,6 @@ components:
             - idle
             - paused
           type: string
-        arbiterYield:
-          description: |
-            True while gpu-arbiter holds the ASR runner off the GPU (`runner_control.arbiter_yield`, CONTRACT §1.4) — "held by gpu-arbiter", independent of `phase`.
-          type: boolean
-        arbiterYieldAt:
-          description: UTC RFC 3339 timestamp of gpu-arbiter's last yield/resume write. Omitted until it has written once.
-          format: date-time
-          type: string
         embedBacklog:
           description: Completed transcripts not yet embedded.
           type: integer
@@ -2032,7 +1996,6 @@ components:
         - embedBacklog
         - gpuCommitted
         - gpuProbed
-        - arbiterYield
         - fullyDone
         - notStarted
         - transcribing

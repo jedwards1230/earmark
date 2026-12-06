@@ -43,31 +43,6 @@ func TestIsDataError(t *testing.T) {
 	}
 }
 
-// TestArbiterErrorBusy: every way the resume transition runs out of time —
-// lock_timeout, statement_timeout, the handler deadline mid-statement or while
-// waiting for a pooled connection — is ErrRunnerControlBusy (503, retried);
-// anything else is not.
-func TestArbiterErrorBusy(t *testing.T) {
-	for name, tc := range map[string]struct {
-		err  error
-		busy bool
-	}{
-		"lock timeout":       {&pgconn.PgError{Code: pgLockNotAvailable}, true},
-		"statement timeout":  {&pgconn.PgError{Code: pgQueryCanceled}, true},
-		"deadline exceeded":  {context.DeadlineExceeded, true},
-		"wrapped deadline":   {fmt.Errorf("acquire: %w", context.DeadlineExceeded), true},
-		"other sqlstate":     {&pgconn.PgError{Code: "42P01"}, false},
-		"client went away":   {context.Canceled, false},
-		"plain driver error": {errors.New("conn closed"), false},
-	} {
-		t.Run(name, func(t *testing.T) {
-			if got := errors.Is(arbiterError("stage", tc.err), ErrRunnerControlBusy); got != tc.busy {
-				t.Errorf("busy = %v, want %v", got, tc.busy)
-			}
-		})
-	}
-}
-
 // TestRunnerErrorText: every runner-reported error drops its NUL bytes (text
 // columns reject them: SQLSTATE 22021, which would make a fail a 422 that
 // leaves the job claimed) before it is truncated to RunnerMaxErrorLen

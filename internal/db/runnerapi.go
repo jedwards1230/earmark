@@ -3,14 +3,9 @@ package db
 // The ASR runner's database protocol, served over HTTP (CONTRACT §2.12 "ASR
 // runner API", §1.3, §1.4, §1.5).
 //
-// Every statement here is the Python runner's own SQL (runner/runner.py) moved
-// server-side with the same semantics, so a runner in HTTP mode and a runner
-// still on DATABASE_URL drive the same rows the same way and can be deployed
-// in either order. The server's schema is always current (it migrates on
-// start), so none of the runner's "column missing" fallbacks are carried over.
-//
-// The gpu-arbiter gate's resume transition (the GPU gate script that runs
-// beside the ASR runner) is ported the same way: ArbiterResume.
+// The runner reaches the database only through these statements, over the
+// /api/v1/asr/* routes. The server's schema is always current (it migrates on
+// start), so no "column missing" fallbacks are needed.
 
 import (
 	"bytes"
@@ -20,7 +15,6 @@ import (
 	"fmt"
 	"path"
 	"strings"
-	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -162,14 +156,6 @@ var (
 	ErrClaimLost = errors.New("claim lost")
 	// ErrJobNotFound: no transcription_jobs row has that id.
 	ErrJobNotFound = errors.New("job not found")
-	// ErrRunnerControlBusy: the runner_control row stayed locked past the
-	// arbiter transition's lock/statement timeout. The caller retries.
-	ErrRunnerControlBusy = errors.New("runner_control busy")
-)
-
-const (
-	// pgLockNotAvailable is SQLSTATE 55P03, raised by lock_timeout.
-	pgLockNotAvailable = "55P03"
 )
 
 // IsDataError reports whether err is a Postgres data exception (SQLSTATE class
@@ -192,13 +178,11 @@ func IsDataError(err error) (string, bool) {
 
 // RunnerControlState is one advisory (unlocked) read of the runner_control
 // singleton plus whether claimable work exists. A missing row reads as the
-// runner's defaults: not paused, unlimited, phase idle, no arbiter yield.
+// runner's defaults: not paused, unlimited, phase idle.
 type RunnerControlState struct {
 	Paused               bool
 	RunLimit             *int
 	Phase                string // "idle" for NULL/empty/missing
-	ArbiterYield         bool
-	ArbiterYieldAt       *time.Time
 	DesiredRunnerVersion *string
 	// DesiredRunnerVersionSource: "operator", "follow" or nil (migration 00021).
 	DesiredRunnerVersionSource *string
@@ -222,7 +206,6 @@ func (db *DB) RunnerControl(ctx context.Context) (RunnerControlState, error) {
 	)
 	err := db.pool.QueryRow(ctx, `
 		SELECT COALESCE(rc.paused, false), rc.run_limit, rc.phase,
-		       COALESCE(rc.arbiter_yield, false), rc.arbiter_yield_at,
 		       rc.desired_runner_version, rc.desired_runner_version_source,
 		       rc.runner_update_state, rc.runner_version,
 		       rc.runner_gpu_parked,
@@ -232,7 +215,6 @@ func (db *DB) RunnerControl(ctx context.Context) (RunnerControlState, error) {
 		  FROM (SELECT 1) AS one
 		  LEFT JOIN runner_control rc ON rc.id = 1`, RunnerMaxAttempts).Scan(
 		&st.Paused, &st.RunLimit, &phase,
-		&st.ArbiterYield, &st.ArbiterYieldAt,
 		&st.DesiredRunnerVersion, &st.DesiredRunnerVersionSource, &st.RunnerUpdateState, &st.RunnerVersion,
 		&st.GPUParked, &st.HeartbeatAgeSeconds, &st.PendingWork)
 	if err != nil {
@@ -849,126 +831,4 @@ func (db *DB) SchemaVersion(ctx context.Context) (int64, error) {
 		return 0, fmt.Errorf("schema version: %w", err)
 	}
 	return v, nil
-}
-
-// Arbiter gate constants, as in gpu_gate.py.j2.
-const (
-	// ArbiterOwnerPrefix is the legacy (pre-00018) gate's ownership marker in
-	// runner_control.updated_by; its suffix is the phase the yield displaced.
-	ArbiterOwnerPrefix = "gpu-arbiter:yield:"
-	// ArbiterResumeActor is what a legacy release stamps into updated_by.
-	ArbiterResumeActor = "gpu-arbiter:resume"
-
-	// The gate's bounds: the arbiter kills a hook after 10 s. The locking
-	// SELECT gets arbiterStatementTimeout (covering the lock wait, which
-	// arbiterLockTimeout bounds first); every statement after it touches a row
-	// this transaction holds and gets arbiterPostLockTimeout.
-	arbiterLockTimeout      = "2000ms"
-	arbiterStatementTimeout = "2500ms"
-	arbiterPostLockTimeout  = "750ms"
-)
-
-// ArbiterResumeResult reports what ArbiterResume changed.
-type ArbiterResumeResult struct {
-	// RowMissing: there is no control row, so the runner reads the defaults and
-	// never parks — nothing to resume (a no-op success).
-	RowMissing bool
-	// YieldCleared: arbiter_yield was true and is now false.
-	YieldCleared bool
-	// LegacyReleased: a pre-00018 gate's phase hold was undone.
-	LegacyReleased bool
-}
-
-// ArbiterResume is gpu-arbiter's resume transition (gpu_gate.py.j2
-// decide("resume") + _transition; CONTRACT §1.4 "gpu-arbiter yield"), in one
-// transaction around SELECT … FOR UPDATE:
-//
-//   - arbiter_yield true → false, stamping arbiter_yield_at;
-//   - a legacy hold — phase 'analyze' with updated_by
-//     'gpu-arbiter:yield:<prior>' — restores <prior> ('transcribe', else NULL
-//     = idle) and stamps updated_at/updated_by 'gpu-arbiter:resume'.
-//
-// It writes updated_by on the legacy path only. A lock (or statement) timeout
-// is ErrRunnerControlBusy, which the arbiter retries.
-func (db *DB) ArbiterResume(ctx context.Context) (ArbiterResumeResult, error) {
-	tx, err := db.pool.Begin(ctx)
-	if err != nil {
-		return ArbiterResumeResult{}, arbiterError("begin", err)
-	}
-	defer func() { _ = tx.Rollback(ctx) }() // no-op after a successful commit
-
-	if _, err := tx.Exec(ctx, `SET LOCAL lock_timeout = '`+arbiterLockTimeout+`'`); err != nil {
-		return ArbiterResumeResult{}, arbiterError("set lock_timeout", err)
-	}
-	if _, err := tx.Exec(ctx, `SET LOCAL statement_timeout = '`+arbiterStatementTimeout+`'`); err != nil {
-		return ArbiterResumeResult{}, arbiterError("set statement_timeout", err)
-	}
-	var (
-		yield     bool
-		phase     *string
-		updatedBy *string
-	)
-	err = tx.QueryRow(ctx,
-		`SELECT arbiter_yield, phase, updated_by FROM runner_control WHERE id = 1 FOR UPDATE`).
-		Scan(&yield, &phase, &updatedBy)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return ArbiterResumeResult{RowMissing: true}, nil
-	}
-	if err != nil {
-		return ArbiterResumeResult{}, arbiterError("lock control row", err)
-	}
-	if _, err := tx.Exec(ctx, `SET LOCAL statement_timeout = '`+arbiterPostLockTimeout+`'`); err != nil {
-		return ArbiterResumeResult{}, arbiterError("set statement_timeout", err)
-	}
-
-	var res ArbiterResumeResult
-	if yield {
-		if _, err := tx.Exec(ctx,
-			`UPDATE runner_control SET arbiter_yield = false, arbiter_yield_at = now() WHERE id = 1`); err != nil {
-			return ArbiterResumeResult{}, arbiterError("clear yield", err)
-		}
-		res.YieldCleared = true
-	}
-	if restore, ok := legacyArbiterRelease(phase, updatedBy); ok {
-		if _, err := tx.Exec(ctx, `
-			UPDATE runner_control
-			   SET phase = $1, updated_at = now(), updated_by = $2
-			 WHERE id = 1`, restore, ArbiterResumeActor); err != nil {
-			return ArbiterResumeResult{}, arbiterError("release legacy hold", err)
-		}
-		res.LegacyReleased = true
-	}
-	if err := tx.Commit(ctx); err != nil {
-		return ArbiterResumeResult{}, arbiterError("commit", err)
-	}
-	return res, nil
-}
-
-// legacyArbiterRelease is gpu_gate.py.j2 _legacy_release: act only while the
-// normalised phase is 'analyze' AND updated_by carries the old gate's marker.
-// Returns the phase to restore — 'transcribe' verbatim, anything else NULL
-// (idle, as SetPipelinePhase stores it).
-func legacyArbiterRelease(phase, updatedBy *string) (restore *string, ok bool) {
-	if phase == nil || *phase != PhaseAnalyze || updatedBy == nil ||
-		!strings.HasPrefix(*updatedBy, ArbiterOwnerPrefix) {
-		return nil, false
-	}
-	if strings.TrimPrefix(*updatedBy, ArbiterOwnerPrefix) == PhaseTranscribe {
-		p := PhaseTranscribe
-		return &p, true
-	}
-	return nil, true
-}
-
-// arbiterError wraps a failure of ArbiterResume. Every way the transition can
-// run out of time — lock_timeout, statement_timeout, the handler's deadline
-// expiring mid-statement or while waiting for a pooled connection — is
-// ErrRunnerControlBusy (a 503 the arbiter retries), not an internal error.
-func arbiterError(stage string, err error) error {
-	var pgErr *pgconn.PgError
-	if (errors.As(err, &pgErr) && (pgErr.Code == pgLockNotAvailable || pgErr.Code == pgQueryCanceled)) ||
-		errors.Is(err, context.DeadlineExceeded) || pgconn.Timeout(err) {
-		return fmt.Errorf("arbiter resume: %s: %w (%v)", stage, ErrRunnerControlBusy, err)
-	}
-	return fmt.Errorf("arbiter resume: %s: %w", stage, err)
 }

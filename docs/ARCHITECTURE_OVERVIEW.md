@@ -19,7 +19,7 @@ NFS audiobooks (read-only)
   Python ASR runner (GPU host, CUDA)               │
   configured via ASR_SERVERS                           │
   reads audio over NFS                                │
-        │ INSERT INTO transcripts (segments JSONB)    │
+        │ POST transcript (segments JSONB) via API    │
         └────────────────────────────────────────────→┘
                                           ▼
                                    Go embed worker
@@ -45,7 +45,7 @@ The walk runs at startup **and on a recurring ticker** (`SCAN_INTERVAL`, default
 
 ### Python ASR runner (external, GPU host)
 
-One or more Python runners on GPU hosts (configured via `ASR_SERVERS`; current default: NeMo Parakeet-TDT-0.6b-v3 on a CUDA host). Each runner polls `transcription_jobs` for `pending` rows via an atomic `FOR UPDATE SKIP LOCKED` claim, transcribes audio from the books share (NFS on Linux, SMB/UNC on a Windows runner), and writes a structured `transcripts` row (segments as JSONB with word-level timestamps). Sends a heartbeat every 60s while running; the Go service resets stale claims after 30m. The runner honors a `runner_control` DB row (pause / bounded run) and a local busy-flag file (`RUNNER_BUSY_FLAG_PATH`, default `/tmp/earmark-asr-busy`) for GPU-contention gating. ASR backend family, runtime, and applied capabilities are recorded in `run_metrics` (CONTRACT §2.13, §1.5).
+One or more Python runners on GPU hosts (configured via `ASR_SERVERS`; current default: NeMo Parakeet-TDT-0.6b-v3 on a CUDA host). Each runner talks only to the earmark HTTP API (`EARMARK_API_URL` + `EARMARK_RUNNER_TOKEN`, `/api/v1/asr/*`, CONTRACT §2.12.3) and exits at startup if either is unset. It claims `pending` `transcription_jobs` rows through the API (the server runs the atomic `FOR UPDATE SKIP LOCKED` claim), transcribes audio from the books share (NFS on Linux, SMB/UNC on a Windows runner), and posts the result, which the server stores as a structured `transcripts` row (segments as JSONB with word-level timestamps). Sends a heartbeat every 60s while running; the Go service resets stale claims after 30m. The runner honors the `runner_control` row (pause / bounded run), read through the API, and a local busy-flag file (`RUNNER_BUSY_FLAG_PATH`, default `/tmp/earmark-asr-busy`) for GPU-contention gating. ASR backend family, runtime, and applied capabilities are recorded in `run_metrics` (CONTRACT §2.13, §1.5).
 
 ### embed worker (`internal/worker`)
 
@@ -92,4 +92,4 @@ Two Kubernetes Deployments rendered by the in-repo OCI Helm chart (`deploy/helm/
 - **ingest**: monitor + embed worker (reads the books volume, writes DB)
 - **mcp**: MCP server + dashboard (serves `:8081`)
 
-Both run in the release namespace. Image: `ghcr.io/jedwards1230/earmark`. Python ASR runners are native host services (not K8s pods) — they reach the queue through the runner HTTP API or directly over Postgres, and are declared in `ASR_SERVERS` for observability.
+Both run in the release namespace. Image: `ghcr.io/jedwards1230/earmark`. Python ASR runners are native host services (not K8s pods) — they reach the queue through the runner HTTP API, and are declared in `ASR_SERVERS` for observability.

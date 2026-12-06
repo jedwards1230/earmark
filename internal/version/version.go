@@ -153,15 +153,6 @@ func CheckForUpdates(ctx context.Context, useCache bool) (*CheckResult, error) {
 	return CheckForUpdatesWithExpiry(ctx, useCache, DefaultExpiry)
 }
 
-func CheckForUpdatesWithDebug(ctx context.Context, useCache bool, debug bool) (*CheckResult, error) {
-	return CheckForUpdatesWithExpiryAndDebug(ctx, useCache, DefaultExpiry, debug)
-}
-
-// CheckForUpdatesWithAuthenticatedClient performs an update check with an authenticated HTTP client
-func CheckForUpdatesWithAuthenticatedClient(ctx context.Context, useCache bool, debug bool, client *http.Client) (*CheckResult, error) {
-	return CheckForUpdatesWithExpiryAndAuthenticatedClient(ctx, useCache, DefaultExpiry, debug, client)
-}
-
 func CheckForUpdatesWithExpiry(ctx context.Context, useCache bool, cacheExpiry time.Duration) (*CheckResult, error) {
 	return CheckForUpdatesWithExpiryAndDebug(ctx, useCache, cacheExpiry, false)
 }

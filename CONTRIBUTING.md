@@ -24,8 +24,8 @@ docker run -d --name earmark-it -e POSTGRES_PASSWORD=pw -p 55432:5432 pgvector/p
 EARMARK_TEST_DATABASE_URL='postgres://postgres:pw@localhost:55432/postgres?sslmode=disable' \
   go test -race -run Integration ./internal/db/
 
-# Test (Python runner — installs lightweight test deps only, no GPU stack needed)
-pip install psycopg2-binary pytest
+# Test (Python runner — stdlib only, no GPU stack or database driver needed)
+pip install pytest
 python -m pytest runner/test_runner.py -v
 
 # Lint

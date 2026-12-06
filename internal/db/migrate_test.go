@@ -924,3 +924,54 @@ func TestPilotTextsMigration(t *testing.T) {
 		t.Error("resetSQL is missing pilot_texts (every migration-created object is reset)")
 	}
 }
+
+// TestDropRunnerArbiterYieldMigration pins 00024: drop runner_control's two
+// arbiter yield columns (00018) under the 5s lock timeout, idempotently, and
+// nothing else; Down re-adds them exactly as 00018 Up did.
+func TestDropRunnerArbiterYieldMigration(t *testing.T) {
+	b, err := migrationFiles.ReadFile("migrations/00024_drop_runner_arbiter_yield.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawUp, rawDown, ok := strings.Cut(string(b), "-- +goose Down")
+	if !ok {
+		t.Fatal("no Down section")
+	}
+	up, down := norm(stripSQLComments(rawUp)), norm(stripSQLComments(rawDown))
+	for name, part := range map[string]string{"Up": up, "Down": down} {
+		i := strings.Index(part, "SET LOCAL lock_timeout = '5s';")
+		a := strings.Index(part, "ALTER TABLE")
+		if i < 0 || a < i {
+			t.Errorf("%s: want SET LOCAL lock_timeout before any ALTER", name)
+		}
+		if n := strings.Count(part, "ALTER TABLE runner_control"); n != 2 || strings.Count(part, "ALTER TABLE") != n {
+			t.Errorf("%s: want exactly two ALTERs, both on runner_control; got %q", name, part)
+		}
+	}
+	upWant := []string{
+		"ALTER TABLE runner_control DROP COLUMN IF EXISTS arbiter_yield_at;",
+		"ALTER TABLE runner_control DROP COLUMN IF EXISTS arbiter_yield;",
+	}
+	for _, want := range upWant {
+		if !strings.Contains(up, want) {
+			t.Errorf("Up lacks %q", want)
+		}
+	}
+	if strings.Index(up, upWant[0]) > strings.Index(up, upWant[1]) {
+		t.Error("Up must drop arbiter_yield_at before arbiter_yield")
+	}
+	// Down is 00018's Up, statement for statement.
+	b18, err := migrationFiles.ReadFile("migrations/00018_runner_arbiter_yield.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	up18, _, _ := strings.Cut(string(b18), "-- +goose Down")
+	if want := norm(stripSQLComments(up18)); down != want {
+		t.Errorf("Down = %q, want 00018 Up %q", down, want)
+	}
+	for _, banned := range []string{"UPDATE ", "DELETE ", "phase", "CASCADE"} {
+		if strings.Contains(up, banned) {
+			t.Errorf("Up must only drop the two columns; found %q", banned)
+		}
+	}
+}
