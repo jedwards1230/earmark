@@ -286,7 +286,7 @@ def score_arm(work: Path, arm: str | None, spec: dict) -> dict:
     per_book: dict[str, Counter] = defaultdict(Counter)
     name_counts: dict[str, Counter] = defaultdict(Counter)  # book:name -> exact/near counts
     content = {"tracks": 0, "prod_words": 0, "hyp_words": 0, "longest_del_run": 0,
-               "del_runs_ge20": 0, "ratio_out_of_band": [], "unaligned_frac": []}
+               "del_runs_ge20": 0, "del_runs_ge20_at": [], "ratio_out_of_band": [], "unaligned_frac": []}
     misses: list[dict] = []
     book_rules: dict[str, list[dict]] = defaultdict(list)
     clip_rules: dict[str, list[dict]] = {}
@@ -317,6 +317,7 @@ def score_arm(work: Path, arm: str | None, spec: dict) -> dict:
             run = run + 1 if op.kind == DEL else 0
             if run == 20:
                 content["del_runs_ge20"] += 1
+                content["del_runs_ge20_at"].append(c["id"])
             content["longest_del_run"] = max(content["longest_del_run"], run)
         ratio = len(htoks) / max(1, len(ptoks))
         if not 0.95 <= ratio <= 1.05:
@@ -451,7 +452,7 @@ def cmd_score(args: argparse.Namespace) -> int:
             f"| {a['arm']} | {pct(s['fixed'])} of {s['n']} | {pct(s['name_fixed'])} of {s['name_n']} "
             f"| {pct(b['fixed'])} of {b['n']} | {pct(a['consistency']['pooled'])} "
             f"| {c['longest_del_run']} | {c['hyp_words'] / max(1, c['prod_words']):.3f} "
-            f"| {'-' if v is None else ('PASS' if v['pass'] else 'FAIL') + ' ' + ' '.join(k for k in ('P1', 'P2', 'P3') if v[k])} |")
+            f"| {'-' if v is None else ('PASS' if v['pass'] else 'FAIL ' + ' '.join(k for k in ('P1', 'P2', 'P3') if not v[k]))} |")
     if any("judge-names" in a["arm"] and "heldout" not in a["arm"] for a in arms):
         lines += ["", ("judge-names arms are biased with the very fixes the strict sites come "
                   "from: their P1 is an upper bound. Read judge-names-heldout for the estimate.")]
