@@ -16,7 +16,9 @@ Metrics (pooled over clips, then per book):
   exactly right — case-insensitive, so a lowercase model is not penalised here;
 - casing F1 for capitalised words, punctuation F1 for sentence ends and commas,
   both over words the model got right (ok pairs);
-- RTFx and peak VRAM from the run files.
+- RTFx and peak VRAM from the run files;
+- coarse gaps: alignment gaps too large for exact DP, paired by position
+  (per clip in report.json, listed in report.md; WER there is approximate).
 
 Writes report.json, report.md and diff.html (side-by-side error regions).
 """
@@ -60,6 +62,7 @@ class Counts:
     wall_sec: float = 0.0
     hyp_head: int = 0
     hyp_tail: int = 0
+    coarse_gaps: int = 0
     name_misses: Counter = field(default_factory=Counter)
 
     def add(self, o: Counts) -> None:
@@ -87,6 +90,7 @@ class Counts:
             "rtfx": round(self.audio_sec / self.wall_sec, 1) if self.wall_sec else None,
             "audio_h": round(self.audio_sec / 3600, 2),
             "unaligned_hyp_words": self.hyp_head + self.hyp_tail,
+            "coarse_gaps": self.coarse_gaps,
             "top_name_misses": [f"{r} → {h}" for (r, h), _ in self.name_misses.most_common(15)],
         }
 
@@ -285,10 +289,11 @@ def main(argv: list[str] | None = None) -> int:
             c.audio_sec = float(meta.get("audio_sec") or 0)
             c.wall_sec = float(meta.get("wall_sec") or 0)
             c.hyp_head, c.hyp_tail = al.hyp_head, al.hyp_tail
+            c.coarse_gaps = al.coarse_gaps
             totals[m].add(c)
             per_book[m][book].add(c)
             s = c.summary()
-            row[m] = {k: s[k] for k in ("wer", "cer", "name_recall")}
+            row[m] = {k: s[k] for k in ("wer", "cer", "name_recall", "coarse_gaps")}
             views[m] = ref_view(al, hyp)
         clip_rows.append(row)
         if not args.no_diff:
@@ -329,6 +334,11 @@ def main(argv: list[str] | None = None) -> int:
             s = report["per_book"][m].get(b)
             cells.append(f"{pct(s['wer'])} / {pct(s['name_recall'])}" if s else "—")
         lines.append(f"| {m} | " + " | ".join(cells) + " |")
+    coarse = [f"{r['clip']} {m} ({r[m]['coarse_gaps']})" for r in clip_rows for m in models
+              if r.get(m, {}).get("coarse_gaps")]
+    lines += ["", "## Coarse gaps", "",
+              ("Gaps between anchors too large for exact alignment, paired word by word "
+               "instead (WER there is approximate): " + ("; ".join(coarse) if coarse else "none") + ".")]
     lines += ["", "## Most frequent name misses", ""]
     for m in models:
         lines.append(f"- **{m}**: " + ("; ".join(report["models"][m]["top_name_misses"][:10]) or "none"))

@@ -9,6 +9,9 @@ Exact Levenshtein over 40k x 150k words is out of reach in Python, so:
    matches and locates the clip inside the book;
 3. word-level Levenshtein with backtrace in each gap between chained anchors.
 
+A long skipped passage splits the chain in two long runs; both are kept, so the
+skipped reference words between them are aligned as deletions.
+
 Hypothesis words before the first / after the last anchor (Audible credits, a
 chapter running past the reference section) are left unaligned and counted
 separately; scoring is restricted to a reference range anyway (score.py).
@@ -80,13 +83,17 @@ def _lis(pairs: list[tuple[int, int]]) -> list[tuple[int, int]]:
     return out[::-1]
 
 
-def _main_run(chain: list[tuple[int, int]], slack: int = 300) -> list[tuple[int, int]]:
-    """Keep the largest run of anchors that advance together.
+def _main_run(chain: list[tuple[int, int]], slack: int = 300,
+              min_run: int = 8) -> list[tuple[int, int]]:
+    """Drop chance anchors far from the clip, keep every real stretch of it.
 
     The LIS can keep a chance match far from the clip (a phrase repeated in another
     chapter) as long as it is monotonic. Split the chain wherever the reference
-    jumps much further than the hypothesis (or the reverse) and keep the run with
-    the most anchors — a clip is one contiguous stretch of the book.
+    jumps much further than the hypothesis, then keep the largest run plus every
+    run of at least ``min_run`` anchors. A chance match is one or two anchors; a
+    second long run is the clip resuming after a skipped passage, and joining it
+    makes the skipped reference words a gap that the caller aligns as deletions
+    (dropping it would shrink the aligned range and hide the skip).
     """
     if not chain:
         return chain
@@ -96,7 +103,8 @@ def _main_run(chain: list[tuple[int, int]], slack: int = 300) -> list[tuple[int,
         if abs(dr - dh) > max(slack, dh):
             runs.append([])
         runs[-1].append(cur)
-    return max(runs, key=len)
+    main = max(runs, key=len)
+    return [a for run in runs if run is main or len(run) >= min_run for a in run]
 
 
 def levenshtein_ops(ref: Sequence[str], hyp: Sequence[str], r0: int = 0, h0: int = 0) -> list[Op]:
@@ -107,8 +115,10 @@ def levenshtein_ops(ref: Sequence[str], hyp: Sequence[str], r0: int = 0, h0: int
     if m == 0:
         return [Op(DEL, r0 + i, None) for i in range(n)]
     if n * m > _MAX_GAP_CELLS:
+        # Too big for exact DP: pair words by position (an approximation the
+        # caller reports via ``coarse_gaps``), still crediting identical words.
         k = min(n, m)
-        ops = [Op(SUB, r0 + i, h0 + i) for i in range(k)]
+        ops = [Op(OK if ref[i] == hyp[i] else SUB, r0 + i, h0 + i) for i in range(k)]
         ops += [Op(DEL, r0 + i, None) for i in range(k, n)]
         ops += [Op(INS, None, h0 + j) for j in range(k, m)]
         return ops
