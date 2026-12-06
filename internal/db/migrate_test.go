@@ -976,7 +976,7 @@ func TestDropRunnerArbiterYieldMigration(t *testing.T) {
 	}
 }
 
-// TestBookLexiconsMigration pins 00024 (CONTRACT §2.21): lock timeout, the
+// TestBookLexiconsMigration pins 00025 (CONTRACT §2.21): lock timeout, the
 // four step-CHECK tables locked in their writers' order (then pipeline_events)
 // before the CHECKs are widened to admit 'lexicon', the append-only
 // book_lexicons table with its bounded terms, drop counts and indexes, the
@@ -985,7 +985,7 @@ func TestDropRunnerArbiterYieldMigration(t *testing.T) {
 // before the check, and narrows the CHECKs back; resetSQL drops the table and
 // its trigger function.
 func TestBookLexiconsMigration(t *testing.T) {
-	b, err := migrationFiles.ReadFile("migrations/00024_book_lexicons.sql")
+	b, err := migrationFiles.ReadFile("migrations/00025_book_lexicons.sql")
 	if err != nil {
 		t.Fatal(err)
 	}

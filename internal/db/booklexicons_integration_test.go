@@ -1,7 +1,7 @@
 package db
 
 // Postgres proofs for book_lexicons (booklexicons.go; CONTRACT §2.21,
-// migration 24): the insert registers the lexicon recipe, the current read
+// migration 25): the insert registers the lexicon recipe, the current read
 // returns the newest row by book_dir (never by asin), the table is append-only,
 // its CHECKs bound the terms and the drop counts, and the widened step and
 // pipeline_events stage CHECKs admit 'lexicon'.
@@ -146,7 +146,7 @@ func TestIntegrationBookLexicons(t *testing.T) {
 	}
 }
 
-// TestIntegrationBookLexiconsDown: rolling migration 24 back refuses while a
+// TestIntegrationBookLexiconsDown: rolling migration 25 back refuses while a
 // lexicon exists, until the session opts in; the opted-in Down removes the
 // table and the lexicon rows and narrows the CHECKs; Up applies again.
 func TestIntegrationBookLexiconsDown(t *testing.T) {
@@ -172,12 +172,12 @@ func TestIntegrationBookLexiconsDown(t *testing.T) {
 		Detail: map[string]any{"book_dir": "/b/Worm"}}); err != nil {
 		t.Fatal(err)
 	}
-	_, err := providerFor(t, dbURL).DownTo(ctx, 23)
-	if err == nil || !strings.Contains(err.Error(), "refusing to roll back migration 24") {
+	_, err := providerFor(t, dbURL).DownTo(ctx, 24)
+	if err == nil || !strings.Contains(err.Error(), "refusing to roll back migration 25") {
 		t.Fatalf("Down with a lexicon stored: err = %v, want a refusal", err)
 	}
-	if v := gooseVersion(t, dbURL); v != 24 {
-		t.Errorf("goose version %d after a refused Down, want 24", v)
+	if v := gooseVersion(t, dbURL); v != 25 {
+		t.Errorf("goose version %d after a refused Down, want 25", v)
 	}
 	conn := connect(t, dbURL)
 	var name string
@@ -187,7 +187,7 @@ func TestIntegrationBookLexiconsDown(t *testing.T) {
 	if _, err := conn.Exec(ctx, `ALTER DATABASE `+pgx.Identifier{name}.Sanitize()+` SET earmark.allow_data_loss = 'on'`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := providerFor(t, dbURL).DownTo(ctx, 23); err != nil {
+	if _, err := providerFor(t, dbURL).DownTo(ctx, 24); err != nil {
 		t.Fatalf("Down with earmark.allow_data_loss = on: %v", err)
 	}
 	if n := countRows(t, conn, `SELECT count(*) FROM information_schema.tables WHERE table_name = 'book_lexicons'`); n != 0 {
@@ -215,7 +215,7 @@ func TestIntegrationBookLexiconsDown(t *testing.T) {
 	if _, err := conn.Exec(ctx, `UPDATE model_setting_events SET actor = 'y'`); err == nil {
 		t.Error("the append-only trigger must be enabled again after Down")
 	}
-	if _, err := providerFor(t, dbURL).UpTo(ctx, 24); err != nil {
+	if _, err := providerFor(t, dbURL).UpTo(ctx, 25); err != nil {
 		t.Fatalf("Up after an opted-in Down: %v", err)
 	}
 }

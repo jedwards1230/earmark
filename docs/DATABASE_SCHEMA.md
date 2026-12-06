@@ -30,7 +30,7 @@ version is in `goose_db_version`.
 | 17 | `00017_asr_pilot.sql` | `pilot_transcripts` (second-ASR pilot output, written by the since-removed `runner/pilot.py`) and `finding_asr_votes`; see 23 |
 | 22 | `00022_runner_reports.sql` | `runner_reports` (the latest ASR runner self-report per runner identity, written by the HTTP heartbeat) + `runner_reports_reported_at_idx`. New table only; Down drops it unguarded (the next heartbeat re-sends every row). No version 20 (goose allows gaps); merge order jedwards1230/earmark#242 → #243 (00021) → #244 (00022) → #245 (00023) |
 | 23 | `00023_pilot_texts.sql` | `pilot_texts` (the pilot rows' id, track, model, revision, scope, raw text and created_at, copied verbatim); `finding_asr_votes.model_revision` (and `model_id`) set from each vote's pilot row, its foreign key moved to `pilot_texts`; `pilot_transcripts` dropped. Down recreates it empty and refuses while either table has rows unless `earmark.allow_data_loss = 'on'`. Follows 21 and 22 (jedwards1230/earmark#243, #244) |
-| 24 | `00024_book_lexicons.sql` | `book_lexicons` (append-only per-book term lists for ASR biasing, with the sanitiser's `dropped_terms` / `dropped_variants`, CONTRACT §2.21) + `book_lexicons_book_dir_idx`, `book_lexicons_asin_idx`; widens the step CHECKs of `recipes`, `current_recipes`, `model_settings`, `model_setting_events` to admit `lexicon` (the four small tables locked ACCESS EXCLUSIVE up front, writers' order, then `pipeline_events`), and the `pipeline_events` stage CHECK to admit `lexicon` (failed generations) + partial `pipeline_events_lexicon_idx`. Down refuses while any lexicon data exists unless `earmark.allow_data_loss = 'on'` |
+| 25 | `00025_book_lexicons.sql` | `book_lexicons` (append-only per-book term lists for ASR biasing, with the sanitiser's `dropped_terms` / `dropped_variants`, CONTRACT §2.21) + `book_lexicons_book_dir_idx`, `book_lexicons_asin_idx`; widens the step CHECKs of `recipes`, `current_recipes`, `model_settings`, `model_setting_events` to admit `lexicon` (the four small tables locked ACCESS EXCLUSIVE up front, writers' order, then `pipeline_events`), and the `pipeline_events` stage CHECK to admit `lexicon` (failed generations) + partial `pipeline_events_lexicon_idx`. Down refuses while any lexicon data exists unless `earmark.allow_data_loss = 'on'` |
 
 Versions not listed here (16, 18–21) are in CONTRACT §1.8's table.
 
@@ -807,7 +807,7 @@ the table references nothing and nothing references it.
 
 ### 14. `model_settings` / `model_setting_events` — Runtime step models (CONTRACT §2.20)
 
-At most one row per AI step (`propose`, `decide`, `scan`, `embed`, `lexicon` since migration 24) overriding
+At most one row per AI step (`propose`, `decide`, `scan`, `embed`, `lexicon` since migration 25) overriding
 the env default (`AI_ENDPOINTS` + `AI_ROLES` + `MODELS_FILE`) until unset;
 written only by `earmark models set|unset`, read by every process that runs
 the step. Precedence: a per-run `--endpoint`/`--model` > this row > env. An
@@ -1005,7 +1005,7 @@ sanitised (1–48 runes of letters, marks, digits, space, `'` `’` `-` `.`, at
 least one letter); a failing entry is dropped and counted in `dropped_*`.
 
 A failed generation that would have been stored is a `pipeline_events` row
-(stage `lexicon`, event `error`, the book in `detail.book_dir`; migration 24
+(stage `lexicon`, event `error`, the book in `detail.book_dir`; migration 25
 admits the stage and adds the partial `pipeline_events_lexicon_idx`).
 
 ## Relationships

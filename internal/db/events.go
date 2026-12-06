@@ -23,7 +23,7 @@ const (
 	StageHeartbeat          = "heartbeat"
 	StageRunnerAvailability = "runner_availability"
 	// StageLexicon is a book lexicon generation (CONTRACT §2.21; admitted by
-	// migration 24). Only failures are recorded (event error): a stored
+	// migration 25). Only failures are recorded (event error): a stored
 	// lexicon is its own record.
 	StageLexicon = "lexicon"
 )

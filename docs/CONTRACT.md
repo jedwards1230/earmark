@@ -1402,7 +1402,7 @@ CREATE TABLE IF NOT EXISTS pipeline_events (
     stage          TEXT        NOT NULL CHECK (stage IN
                      ('discover','enqueue','claim','transcribe','chunk','embed','eval',
                       'done','fail','requeue','heartbeat','runner_availability',
-                      'lexicon')),                -- 'lexicon' since migration 24
+                      'lexicon')),                -- 'lexicon' since migration 25
     event          TEXT        NOT NULL CHECK (event IN
                      ('start','finish','error','skip','retry','state')),
     runner_host    TEXT,                          -- who: a runner id / 'go-worker' / 'go-monitor'
@@ -1455,7 +1455,7 @@ performed the startup walk, so it waits for the first tick.
 | `requeue` / `retry` | Go: operator requeue + stale-claim recovery (reset-to-pending) | **Go-emitted** |
 | `fail` / `error` | Go: stale-claim recovery hitting the attempt cap | **Go-emitted** |
 | `runner_availability` / `state` | Go batch coordinator (gpu-arbiter poll, on transition) | **Go-emitted** (Phase 3, §1.4) |
-| `lexicon` / `error` | Go: a failed book lexicon generation that would have been stored (`POST /api/v1/books/lexicon`, `earmark lexicon generate --yes`; not a dry run, not a cancelled one) | **Go-emitted** (migration 24, §2.21 "Failures"): no `job_id`/`file_path`; `runner_host` the actor (`api`, `cli:<login>`), `model` the requested model, `duration_ms`, `reason` the error class (`invalid_reply`, `empty`, `truncated`, `refused`, `empty_reply`, `http_<code>`, `malformed_response`, `body_read`, `timeout`, `unreachable`, `error`), `detail` `{book_dir, asin?, error_class}`; indexed by `pipeline_events_lexicon_idx ((detail ->> 'book_dir'), id DESC) WHERE stage = 'lexicon'` |
+| `lexicon` / `error` | Go: a failed book lexicon generation that would have been stored (`POST /api/v1/books/lexicon`, `earmark lexicon generate --yes`; not a dry run, not a cancelled one) | **Go-emitted** (migration 25, §2.21 "Failures"): no `job_id`/`file_path`; `runner_host` the actor (`api`, `cli:<login>`), `model` the requested model, `duration_ms`, `reason` the error class (`invalid_reply`, `empty`, `truncated`, `refused`, `empty_reply`, `http_<code>`, `malformed_response`, `body_read`, `timeout`, `unreachable`, `error`), `detail` `{book_dir, asin?, error_class}`; indexed by `pipeline_events_lexicon_idx ((detail ->> 'book_dir'), id DESC) WHERE stage = 'lexicon'` |
 | `heartbeat` | derived from the runner's existing claimed-job heartbeat | **derived** — see the heartbeat caveat below |
 | `claim`, `transcribe`, `done` | Python runner | **DEFERRED** — requires runner.py changes + on-hardware validation (NeMo/CUDA). The runner owns the claim/transcribe/mark-done UPDATEs; emitting these from runner.py is a follow-up PR. `done` cannot be observed Go-side (the completion time is captured by the `completed_at` trigger, §1.1, but no Go code sees the transition). |
 
@@ -1507,9 +1507,7 @@ there is no other schema code. The version is recorded in `goose_db_version`.
 | 22 | `00022_runner_reports.sql` | The runner self-report (§1.12): `runner_reports` — the latest report per runner identity (`runner` PK, `version`, `host`, `pid`, `started_at`, `gpu`/`last_error` JSONB objects, `log_tail` JSONB array, `reported_at`) plus `runner_reports_reported_at_idx`. New table only: no ALTER, no lock on an existing table, nothing backfilled (`lock_timeout` 5s by convention). Down drops it without a guard — every row is re-sent by the next heartbeat. Versions apply strictly in order and there is no version 20 (goose allows gaps), so the merge order is jedwards1230/earmark#242 → #243 (21) → #244 (this, 22) → #245 (23). |
 | 23 | `00023_pilot_texts.sql` | (Follows 21 and 22, jedwards1230/earmark#243 and #244.) Retires the second-ASR pilot's bulk (§1.11): `pilot_texts` (`id` = the `pilot_transcripts` id, `file_path`, `production_transcript_id` → `transcripts(id) ON DELETE CASCADE`, `model_id`, `model_revision`, `scope` with 17's CHECK, `raw_text`, `created_at`; 17's unique key and production index) filled from `pilot_transcripts` verbatim, so the spelling pass reads the same rows; `finding_asr_votes.model_revision TEXT NOT NULL` (and `model_id`) set from each vote's pilot row; the votes' foreign key moves from `pilot_transcripts` to `pilot_texts` (same ids, `ON DELETE CASCADE`); `DROP TABLE pilot_transcripts` (547 MB, 415 MB of it segments; the files are returned at once). Locks `transcripts`, `pilot_transcripts`, `finding_asr_votes` ACCESS EXCLUSIVE up front, in that order (dropping a table with a foreign key locks the referenced table's RI triggers; a requeue locks `transcripts` first), `lock_timeout` 5s; readers of `transcripts` wait for the ~100 MB copy (about 2 s on a local disk). Down recreates `pilot_transcripts` empty with 17's schema and foreign key, and refuses while `pilot_texts` or `finding_asr_votes` has rows unless `earmark.allow_data_loss = 'on'` (then the votes are deleted); the data comes back only from a `pg_dump` taken before applying. |
 | 24 | `00024_drop_runner_arbiter_yield.sql` | Drops `runner_control.arbiter_yield` and `arbiter_yield_at` (added by 00018; nothing sets or reads them any more). `DROP COLUMN IF EXISTS`, `lock_timeout` 5s; Down re-adds them as 00018 did. |
-| 24 | `00024_book_lexicons.sql` | The book lexicon (§2.21): `book_lexicons` — append-only (a row trigger refuses UPDATE/DELETE), one row per stored generation: `book_dir`, `asin`, `recipe_id` → `recipes` (NOT NULL), `provider`, `model_alias`, `model_resolved`, `web_search`, `terms` JSONB with `term_count` 1–500 and `CHECK (jsonb_typeof(terms) = 'array' AND jsonb_array_length(terms) = term_count)`, `created_at`, `created_by`; indexes `(book_dir, id DESC)` and `(asin, id DESC) WHERE asin IS NOT NULL` (a book's current lexicon is its newest row). Widens the step CHECKs of `recipes`, `current_recipes`, `model_settings` and `model_setting_events` to admit `lexicon`. Locks those four tables ACCESS EXCLUSIVE up front, in their writers' order (`recipes` before `current_recipes`, `model_settings` before `model_setting_events`), `lock_timeout` 5s; all four are small. Down refuses while a lexicon, a `lexicon` recipe, setting or settings event exists unless `earmark.allow_data_loss = 'on'` (then it deletes them, with `model_setting_events`' append-only trigger disabled for that DELETE only) and narrows the CHECKs back. |
-| 25 | `00025_lexicon_coverage.sql` | Lexicon coverage (§2.21 "Sanitising", "Coverage"): `transcripts.lexicon_id` BIGINT → `book_lexicons (id)` ON DELETE SET NULL (NULL = transcribed without a lexicon) + `transcripts_lexicon_id_idx (lexicon_id, file_path)` (the FK and the coverage aggregate, index-only); `transcript_archive.lexicon_id` (no FK; a requeue archives it); `book_lexicons.dropped_terms` / `dropped_variants` INTEGER NOT NULL DEFAULT 0, ≥ 0; the `pipeline_events` stage CHECK (`pipeline_events_stage_check`) widened to admit `lexicon`, plus the partial `pipeline_events_lexicon_idx`. Locks `transcripts`, `transcript_archive`, `book_lexicons`, `pipeline_events` ACCESS EXCLUSIVE up front (a requeue's order), `lock_timeout` 5s; the ADD COLUMNs are catalogue-only, the FK and the stage CHECK scan their table once. Down refuses while a transcript or archived transcript names a lexicon, a lexicon records drops or a lexicon failure event exists, unless `earmark.allow_data_loss = 'on'` (then it deletes the events) and narrows the CHECK back. |
-| 24 | `00024_book_lexicons.sql` | The book lexicon (§2.21): `book_lexicons` — append-only (a row trigger refuses UPDATE/DELETE), one row per stored generation: `book_dir`, `asin`, `recipe_id` → `recipes` (NOT NULL), `provider`, `model_alias`, `model_resolved`, `web_search`, `terms` JSONB with `term_count` 1–500 and `CHECK (jsonb_typeof(terms) = 'array' AND jsonb_array_length(terms) = term_count)`, `created_at`, `created_by`, `dropped_terms` / `dropped_variants` (INTEGER NOT NULL DEFAULT 0, ≥ 0: what the sanitiser dropped); indexes `(book_dir, id DESC)` and `(asin, id DESC) WHERE asin IS NOT NULL` (a book's current lexicon is its newest row). Widens the step CHECKs of `recipes`, `current_recipes`, `model_settings` and `model_setting_events` to admit `lexicon`, and the `pipeline_events` stage CHECK (`pipeline_events_stage_check`, re-added under its name) to admit `lexicon` (failed generations, §2.21 "Failures"), plus the partial `pipeline_events_lexicon_idx ((detail ->> 'book_dir'), id DESC) WHERE stage = 'lexicon'`. Locks those four tables ACCESS EXCLUSIVE up front, in their writers' order (`recipes` before `current_recipes`, `model_settings` before `model_setting_events`), then `pipeline_events`, `lock_timeout` 5s; the four are small, the stage CHECK scans the event log once. Down refuses while a lexicon, a `lexicon` recipe, setting, settings event or pipeline event exists unless `earmark.allow_data_loss = 'on'` (then it deletes them, with `model_setting_events`' append-only trigger disabled for that DELETE only) and narrows the CHECKs back. |
+| 25 | `00025_book_lexicons.sql` | (Follows 24, jedwards1230/earmark#250.) The book lexicon (§2.21): `book_lexicons` — append-only (a row trigger refuses UPDATE/DELETE), one row per stored generation: `book_dir`, `asin`, `recipe_id` → `recipes` (NOT NULL), `provider`, `model_alias`, `model_resolved`, `web_search`, `terms` JSONB with `term_count` 1–500 and `CHECK (jsonb_typeof(terms) = 'array' AND jsonb_array_length(terms) = term_count)`, `created_at`, `created_by`, `dropped_terms` / `dropped_variants` (INTEGER NOT NULL DEFAULT 0, ≥ 0: what the sanitiser dropped); indexes `(book_dir, id DESC)` and `(asin, id DESC) WHERE asin IS NOT NULL` (a book's current lexicon is its newest row). Widens the step CHECKs of `recipes`, `current_recipes`, `model_settings` and `model_setting_events` to admit `lexicon`, and the `pipeline_events` stage CHECK (`pipeline_events_stage_check`, re-added under its name) to admit `lexicon` (failed generations, §2.21 "Failures"), plus the partial `pipeline_events_lexicon_idx ((detail ->> 'book_dir'), id DESC) WHERE stage = 'lexicon'`. Locks those four tables ACCESS EXCLUSIVE up front, in their writers' order (`recipes` before `current_recipes`, `model_settings` before `model_setting_events`), then `pipeline_events`, `lock_timeout` 5s; the four are small, the stage CHECK scans the event log once. Down refuses while a lexicon, a `lexicon` recipe, setting, settings event or pipeline event exists unless `earmark.allow_data_loss = 'on'` (then it deletes them, with `model_setting_events`' append-only trigger disabled for that DELETE only) and narrows the CHECKs back. |
 
 **Rules.** Schema changes are new numbered files; a migration that has shipped
 is never edited. **Migrations are merged and deployed strictly in version
@@ -7181,7 +7179,7 @@ Qwen × Clef) and to make the default model a database decision.
 **Steps.** `propose` (the eval judge, `AI_ROLES.eval`, a `chat` endpoint),
 `decide` and `scan` (`systemone` endpoints), `embed` (`AI_ROLES.embeddings`,
 an `embeddings` endpoint), `lexicon` (the book lexicon, `AI_ROLES.lexicon`, a
-`chat` endpoint; §2.21, migration 24). The CLI also accepts `eval`/`judge` and
+`chat` endpoint; §2.21, migration 25). The CLI also accepts `eval`/`judge` and
 `embeddings`.
 
 **Precedence.** per-run override (`--endpoint`/`--model` on `earmark eval`,
@@ -7293,7 +7291,7 @@ chunks. `earmark models set embed` prints this.
 
 ```sql
 CREATE TABLE model_settings (
-    step           TEXT        PRIMARY KEY,   -- propose | decide | scan | embed | lexicon (CHECK; lexicon since 24)
+    step           TEXT        PRIMARY KEY,   -- propose | decide | scan | embed | lexicon (CHECK; lexicon since 25)
     endpoint_id    TEXT        NOT NULL,      -- an AI_ENDPOINTS id; never a URL or key (non-empty, ≤ 256)
     model          TEXT        NOT NULL,      -- the model id to request (non-empty, ≤ 256)
     expected_model TEXT,                      -- pin: what should answer; NULL = the requested model ('' refused)
@@ -7305,7 +7303,7 @@ CREATE TABLE model_settings (
 
 CREATE TABLE model_setting_events (           -- append-only (trigger refuses UPDATE/DELETE)
     id         BIGSERIAL   PRIMARY KEY,
-    step       TEXT        NOT NULL,           -- propose | decide | scan | embed | lexicon (CHECK; lexicon since 24)
+    step       TEXT        NOT NULL,           -- propose | decide | scan | embed | lexicon (CHECK; lexicon since 25)
     action     TEXT        NOT NULL,           -- set | unset (set ⇒ new_value, unset ⇒ no new_value)
     old_value  JSONB,                          -- the row before (object); NULL = the env default was in effect
     new_value  JSONB,                          -- the row after (object); NULL = unset
@@ -7502,7 +7500,7 @@ step's pin (§2.20) but keeps the setting's `web_search`,
 shape the request, not the model. The model's own knobs (`reasoning_effort`,
 `chat_template_kwargs`, `temperature`) and pins do not carry over.
 
-**Storage** (migration 24):
+**Storage** (migration 25):
 
 ```sql
 CREATE TABLE book_lexicons (                    -- append-only: a row trigger refuses UPDATE/DELETE
@@ -7536,7 +7534,7 @@ other's lexicon. The insert of a generated lexicon runs on a context detached
 from the request's cancellation (10 s): a client that gives up after the
 model answered does not lose a paid lexicon.
 
-**Failures** (migration 24). A failed generation that would have been
+**Failures** (migration 25). A failed generation that would have been
 stored (`POST /api/v1/books/lexicon` without `dry_run`, `earmark lexicon
 generate --yes`; not a cancelled one) appends a `lexicon` / `error` pipeline
 event (§1.7) naming the book in `detail.book_dir`, with the error class as

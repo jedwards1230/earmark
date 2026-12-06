@@ -1,4 +1,4 @@
--- 00024_book_lexicons.sql — per-book term lists for ASR biasing (CONTRACT
+-- 00025_book_lexicons.sql — per-book term lists for ASR biasing (CONTRACT
 -- §2.21 "Book lexicon").
 --
 -- The ASR misspells invented proper nouns (fantasy names). A per-book list of
@@ -127,7 +127,7 @@ BEGIN
         OR EXISTS (SELECT 1 FROM model_setting_events WHERE step = 'lexicon')
         OR EXISTS (SELECT 1 FROM pipeline_events WHERE stage = 'lexicon'))
        AND COALESCE(current_setting('earmark.allow_data_loss', true), '') <> 'on' THEN
-        RAISE EXCEPTION 'refusing to roll back migration 24: book_lexicons has % row(s); % lexicon recipe(s), % lexicon setting event(s), % lexicon failure event(s)',
+        RAISE EXCEPTION 'refusing to roll back migration 25: book_lexicons has % row(s); % lexicon recipe(s), % lexicon setting event(s), % lexicon failure event(s)',
             (SELECT count(*) FROM book_lexicons), (SELECT count(*) FROM recipes WHERE step = 'lexicon'),
             (SELECT count(*) FROM model_setting_events WHERE step = 'lexicon'),
             (SELECT count(*) FROM pipeline_events WHERE stage = 'lexicon')

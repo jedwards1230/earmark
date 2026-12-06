@@ -1,6 +1,6 @@
 package db
 
-// Book lexicons (CONTRACT §2.21, migration 24): the per-book term lists the
+// Book lexicons (CONTRACT §2.21, migration 25): the per-book term lists the
 // lexicon step generates for ASR biasing. Append-only; a book's current
 // lexicon is its newest row. Every read is one indexed row (or a capped list
 // of book dirs) — terms is bounded by its CHECK, never scanned across rows.
