@@ -365,6 +365,27 @@ func TestStatus(t *testing.T) {
 		require.NoError(t, Status(context.Background(), &out, &coverageStub{c: cut}, true, "x", statusFlags{limit: 3}))
 		assert.Contains(t, out.String(), "(the first 3 of 9 books needing work listed; --limit for more)")
 	})
+	t.Run("--book with --limit 0: the counts, not 'nothing for this book'", func(t *testing.T) {
+		one := db.LexiconCoverage{Books: 1, WithLexicon: 1, RedoBooks: 1, RedoTranscripts: 22, NeedingWork: 1, List: []db.LexiconBook{}}
+		var out bytes.Buffer
+		require.NoError(t, Status(context.Background(), &out, &coverageStub{c: one}, true, "x", statusFlags{book: "/b/Dune", limit: 0}))
+		assert.Contains(t, out.String(), "books 1 · with a lexicon 1")
+		assert.NotContains(t, out.String(), "no transcripts, lexicon or failure")
+		assert.NotContains(t, out.String(), "--limit for more")
+	})
+	t.Run("--book naming nothing says so", func(t *testing.T) {
+		var out bytes.Buffer
+		require.NoError(t, Status(context.Background(), &out, &coverageStub{c: db.LexiconCoverage{List: []db.LexiconBook{}}}, true, "x", statusFlags{book: "/b/None", limit: 50}))
+		assert.Contains(t, out.String(), "no transcripts, lexicon or failure for this book")
+	})
+	t.Run("--limit 0 on the library prints the counts only", func(t *testing.T) {
+		all := cov
+		all.List = []db.LexiconBook{}
+		var out bytes.Buffer
+		require.NoError(t, Status(context.Background(), &out, &coverageStub{c: all}, true, "x", statusFlags{limit: 0}))
+		assert.NotContains(t, out.String(), "--limit for more", "never 'the first 0 of N'")
+		assert.NotContains(t, out.String(), "STATUS")
+	})
 	t.Run("a read error is returned", func(t *testing.T) {
 		err := Status(context.Background(), &bytes.Buffer{}, &coverageStub{err: errors.New("db down")}, true, "x", statusFlags{limit: 1})
 		require.ErrorContains(t, err, "db down")

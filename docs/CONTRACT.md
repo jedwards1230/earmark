@@ -101,7 +101,7 @@ CREATE TABLE transcripts (
     asr_runner_version  TEXT,       -- runner version tag → recipe code_version (first seen) + recipe_builds
     asr_params          JSONB,      -- runner output-shaping settings → recipe params
     lexicon_id          BIGINT REFERENCES book_lexicons (id) ON DELETE SET NULL,
-                                    -- migration 25: the book lexicon the ASR was biased with (§2.21);
+                                    -- migration 26: the book lexicon the ASR was biased with (§2.21);
                                     -- NULL = transcribed without a lexicon
 
     CONSTRAINT transcripts_job_id_unique UNIQUE (job_id)
@@ -112,10 +112,10 @@ CREATE INDEX transcripts_file_path_idx ON transcripts (file_path);
 CREATE INDEX transcripts_raw_text_trgm_idx ON transcripts USING gin (raw_text gin_trgm_ops);
 CREATE INDEX transcripts_asr_unstamped_idx ON transcripts (created_at)
     WHERE recipe_id IS NULL AND asr_runner_version IS NOT NULL;
-CREATE INDEX transcripts_lexicon_id_idx ON transcripts (lexicon_id, file_path);  -- migration 25
+CREATE INDEX transcripts_lexicon_coverage_idx ON transcripts (file_path COLLATE "C", lexicon_id);  -- migration 27
 ```
 
-**`lexicon_id` (migration 25, §2.21 "Coverage").** A runner that biases the
+**`lexicon_id` (migration 26, §2.21 "Coverage").** A runner that biases the
 ASR with a book's lexicon **MUST** write the `book_lexicons.id` of the
 lexicon it used (the `id` `GET /api/v1/books/lexicon` returned, whose
 `asr_terms` it fed the recogniser) on its `INSERT`. NULL means "transcribed
@@ -1522,7 +1522,8 @@ there is no other schema code. The version is recorded in `goose_db_version`.
 | 23 | `00023_pilot_texts.sql` | (Follows 21 and 22, jedwards1230/earmark#243 and #244.) Retires the second-ASR pilot's bulk (§1.11): `pilot_texts` (`id` = the `pilot_transcripts` id, `file_path`, `production_transcript_id` → `transcripts(id) ON DELETE CASCADE`, `model_id`, `model_revision`, `scope` with 17's CHECK, `raw_text`, `created_at`; 17's unique key and production index) filled from `pilot_transcripts` verbatim, so the spelling pass reads the same rows; `finding_asr_votes.model_revision TEXT NOT NULL` (and `model_id`) set from each vote's pilot row; the votes' foreign key moves from `pilot_transcripts` to `pilot_texts` (same ids, `ON DELETE CASCADE`); `DROP TABLE pilot_transcripts` (547 MB, 415 MB of it segments; the files are returned at once). Locks `transcripts`, `pilot_transcripts`, `finding_asr_votes` ACCESS EXCLUSIVE up front, in that order (dropping a table with a foreign key locks the referenced table's RI triggers; a requeue locks `transcripts` first), `lock_timeout` 5s; readers of `transcripts` wait for the ~100 MB copy (about 2 s on a local disk). Down recreates `pilot_transcripts` empty with 17's schema and foreign key, and refuses while `pilot_texts` or `finding_asr_votes` has rows unless `earmark.allow_data_loss = 'on'` (then the votes are deleted); the data comes back only from a `pg_dump` taken before applying. |
 | 24 | `00024_drop_runner_arbiter_yield.sql` | Drops `runner_control.arbiter_yield` and `arbiter_yield_at` (added by 00018; nothing sets or reads them any more). `DROP COLUMN IF EXISTS`, `lock_timeout` 5s; Down re-adds them as 00018 did. |
 | 25 | `00025_book_lexicons.sql` | (Follows 24, jedwards1230/earmark#250.) The book lexicon (§2.21): `book_lexicons` — append-only (a row trigger refuses UPDATE/DELETE), one row per stored generation: `book_dir`, `asin`, `recipe_id` → `recipes` (NOT NULL), `provider`, `model_alias`, `model_resolved`, `web_search`, `terms` JSONB with `term_count` 1–500 and `CHECK (jsonb_typeof(terms) = 'array' AND jsonb_array_length(terms) = term_count)`, `created_at`, `created_by`, `dropped_terms` / `dropped_variants` (INTEGER NOT NULL DEFAULT 0, ≥ 0: what the sanitiser dropped); indexes `(book_dir, id DESC)` and `(asin, id DESC) WHERE asin IS NOT NULL` (a book's current lexicon is its newest row). Widens the step CHECKs of `recipes`, `current_recipes`, `model_settings` and `model_setting_events` to admit `lexicon`, and the `pipeline_events` stage CHECK (`pipeline_events_stage_check`, re-added under its name) to admit `lexicon` (failed generations, §2.21 "Failures"), plus the partial `pipeline_events_lexicon_idx ((detail ->> 'book_dir'), id DESC) WHERE stage = 'lexicon'`. Locks those four tables ACCESS EXCLUSIVE up front, in their writers' order (`recipes` before `current_recipes`, `model_settings` before `model_setting_events`), then `pipeline_events`, `lock_timeout` 5s; the four are small, the stage CHECK scans the event log once. Down refuses while a lexicon, a `lexicon` recipe, setting, settings event or pipeline event exists unless `earmark.allow_data_loss = 'on'` (then it deletes them, with `model_setting_events`' append-only trigger disabled for that DELETE only) and narrows the CHECKs back. |
-| 25 | `00025_lexicon_coverage.sql` | Lexicon coverage (§2.21 "Coverage"): `transcripts.lexicon_id` BIGINT → `book_lexicons (id)` ON DELETE SET NULL (NULL = transcribed without a lexicon) + `transcripts_lexicon_id_idx (lexicon_id, file_path)` (the FK and the coverage aggregate, index-only); `transcript_archive.lexicon_id` (no FK; a requeue archives it). Locks `transcripts`, `transcript_archive`, `book_lexicons` ACCESS EXCLUSIVE up front (a requeue's order), `lock_timeout` 5s; the ADD COLUMNs are catalogue-only, the FK scans `transcripts` once. Down refuses while a transcript or archived transcript names a lexicon, unless `earmark.allow_data_loss = 'on'`, then drops both columns. |
+| 26 | `00026_lexicon_coverage.sql` | Lexicon coverage (§2.21 "Coverage"): `transcripts.lexicon_id` BIGINT → `book_lexicons (id)` ON DELETE SET NULL (NULL = transcribed without a lexicon; `book_lexicons` refuses DELETE, so no `lexicon_id`-first index is needed for the FK); `transcript_archive.lexicon_id` (no FK; a requeue archives it). Locks `transcripts`, `transcript_archive` ACCESS EXCLUSIVE and `book_lexicons` SHARE ROW EXCLUSIVE up front (a requeue's order), `lock_timeout` 5s; held for milliseconds: both ADD COLUMNs are catalogue-only and Postgres does not scan to validate a FK on a column it just added (measured 0.5 ms on a 200,000-row, 142 MB `transcripts`). No index here. Down refuses while a transcript or archived transcript names a lexicon, unless `earmark.allow_data_loss = 'on'`, then drops both columns. |
+| 27 | `00027_transcripts_lexicon_coverage_idx.sql` | The coverage read's index: `transcripts_lexicon_coverage_idx (file_path COLLATE "C", lexicon_id)` — index-only for the library aggregate, and a byte-order range (`file_path >= '<dir>/' AND < '<dir>0'`) for one book, whatever the database collation. Its own migration so the build holds only SHARE on `transcripts` (reads continue; the runner's `complete` INSERT and requeues wait, ~0.1 s per 200,000 rows measured), not 26's ACCESS EXCLUSIVE. `lock_timeout` 5s. Down drops it. |
 
 **Rules.** Schema changes are new numbered files; a migration that has shipped
 is never edited. **Migrations are merged and deployed strictly in version
@@ -7562,7 +7563,7 @@ event (§1.7) naming the book in `detail.book_dir`, with the error class as
 run's failure is only returned to its caller. The newest failure per book is
 an index read (`pipeline_events_lexicon_idx`).
 
-**Coverage** (migration 25; `db.LexiconCoverage`). No silent fail-open: a
+**Coverage** (migrations 26 and 27; `db.LexiconCoverage`). No silent fail-open: a
 book transcribed without its lexicon is flagged for a redo, visibly. Each
 transcript records the lexicon it was biased with (`transcripts.lexicon_id`,
 §1.2 — NULL = none; the runner MUST record it once it consumes lexicons), and
@@ -7581,8 +7582,10 @@ Until the runner records lexicon ids, every book with a lexicon is a `redo`.
 That is why this ships only once the runner writes `lexicon_id`: before, the
 `redo` count invites requeues that cannot help. The read is aggregates only,
 in one read-only snapshot under a 10 s statement timeout: `(file_path,
-lexicon_id)` from `transcripts_lexicon_id_idx`, one `(book_dir, id,
-created_at)` per lexicon row, the newest failure per book from the partial
+lexicon_id)` from `transcripts_lexicon_coverage_idx` (index-only; one book's
+read first cuts the raw paths to the byte range under `<book_dir>/`, then
+matches the derived directory exactly, so sub-directories and sibling names
+are excluded), one `(book_dir, id, created_at)` per lexicon row, the newest failure per book from the partial
 `pipeline_events_lexicon_idx`; no transcript text, terms or event detail
 beyond its `book_dir`. `GET /api/v1/status` carries the counts as `lexicons`
 — `{enabled, books, withLexicon, noLexicon, redoBooks, redoTranscripts,

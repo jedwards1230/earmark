@@ -1,14 +1,14 @@
 package db
 
 // Lexicon coverage (CONTRACT §2.21 "Coverage"; transcripts.lexicon_id is
-// migration 25, the failure events 24): which books were transcribed without
-// their current lexicon and need a redo, which have none, and which had their
-// newest generation fail. Aggregates only: the transcript side reads
-// (file_path, lexicon_id) — transcripts_lexicon_id_idx covers both — the
-// lexicon side one (book_dir, id, created_at) per row through
-// book_lexicons_book_dir_idx, the failure side the partial
-// pipeline_events_lexicon_idx. No transcript text, no terms, no event detail
-// beyond its book_dir.
+// migration 26, its index 27, the failure events 25): which books were
+// transcribed without their current lexicon and need a redo, which have none,
+// and which had their newest generation fail. Aggregates only: the transcript
+// side reads (file_path, lexicon_id) from transcripts_lexicon_coverage_idx
+// (index-only; one book's read is a range on the raw path), the lexicon side
+// one (book_dir, id, created_at) per row through book_lexicons_book_dir_idx,
+// the failure side the partial pipeline_events_lexicon_idx. No transcript
+// text, no terms, no event detail beyond its book_dir.
 
 import (
 	"context"
@@ -91,7 +91,10 @@ type LexiconCoverage struct {
 }
 
 // lexiconCoverageCTE classifies every book; $1 narrows it to one book_dir
-// (” = all).
+// (” = all). One book's transcripts are first cut to the byte range of paths
+// under "<book_dir>/" ('0' is the byte after '/'; COLLATE "C" so the range is
+// byte order and transcripts_lexicon_coverage_idx serves it), then matched
+// exactly on the derived directory, which drops sub-directories.
 const lexiconCoverageCTE = `
 	WITH cur AS (
 	    SELECT DISTINCT ON (book_dir) book_dir, id, created_at
@@ -107,7 +110,10 @@ const lexiconCoverageCTE = `
 	), tr AS (
 	    SELECT t.book_dir, count(*) AS transcripts,
 	           count(*) FILTER (WHERE c.id IS NOT NULL AND t.lexicon_id IS DISTINCT FROM c.id) AS stale
-	      FROM (SELECT regexp_replace(file_path, '/[^/]+$', '') AS book_dir, lexicon_id FROM transcripts) t
+	      FROM (SELECT regexp_replace(file_path, '/[^/]+$', '') AS book_dir, lexicon_id
+	              FROM transcripts
+	             WHERE $1::text = ''
+	                OR ((file_path COLLATE "C") >= ($1::text || '/') AND (file_path COLLATE "C") < ($1::text || '0'))) t
 	      LEFT JOIN cur c USING (book_dir)
 	     WHERE $1::text = '' OR t.book_dir = $1::text
 	     GROUP BY t.book_dir

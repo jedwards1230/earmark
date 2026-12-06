@@ -133,10 +133,13 @@ func Status(ctx context.Context, out io.Writer, s coverageReader, enabled bool, 
 	w.printf("lexicon step: %s (%s)\n", state, step)
 	w.printf("books %d · with a lexicon %d · no lexicon %d · redo %d books (%d transcripts) · newest generation failed %d\n",
 		c.Books, c.WithLexicon, c.NoLexicon, c.RedoBooks, c.RedoTranscripts, c.FailedBooks)
+	// The counts are scoped to --book, so they say whether the book has
+	// anything; the list may be empty only because --limit 0 asked for none.
+	if f.book != "" && c.Books == 0 {
+		w.printf("no transcripts, lexicon or failure for this book\n")
+		return w.err
+	}
 	if len(c.List) == 0 {
-		if f.book != "" {
-			w.printf("no transcripts, lexicon or failure for this book\n")
-		}
 		return w.err
 	}
 	w.printf("\n")

@@ -1,6 +1,6 @@
 package db
 
-// Postgres proofs for migration 25 and LexiconCoverage (CONTRACT §2.21
+// Postgres proofs for migrations 26 and 27 and LexiconCoverage (CONTRACT §2.21
 // "Coverage"): transcripts.lexicon_id and its foreign key, the archive
 // column, the coverage classification against the Go rule, and Down's
 // refusal. Skipped unless EARMARK_TEST_DATABASE_URL is set.
@@ -157,10 +157,10 @@ func TestIntegrationLexiconCoverage(t *testing.T) {
 		t.Errorf("limit 0: %+v", counts)
 	}
 
-	// The indexes these reads use exist (25's on transcripts, 24's on the
+	// The indexes these reads use exist (27's on transcripts, 25's on the
 	// failure events).
 	var exists bool
-	if err := d.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_indexes WHERE indexname = 'transcripts_lexicon_id_idx')
+	if err := d.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_indexes WHERE indexname = 'transcripts_lexicon_coverage_idx')
 		AND EXISTS (SELECT 1 FROM pg_indexes WHERE indexname = 'pipeline_events_lexicon_idx')`).Scan(&exists); err != nil || !exists {
 		t.Errorf("coverage indexes missing (%v)", err)
 	}
@@ -201,7 +201,7 @@ func TestIntegrationLexiconColumns(t *testing.T) {
 	}
 }
 
-// TestIntegrationLexiconCoverageDown: rolling 25 back refuses while a
+// TestIntegrationLexiconCoverageDown: rolling 26 back (27's index first) refuses while a
 // transcript names a lexicon, until the session opts in; the opted-in Down
 // drops the columns and leaves migration 24's lexicons and failure events
 // alone; Up applies again.
@@ -213,12 +213,12 @@ func TestIntegrationLexiconCoverageDown(t *testing.T) {
 	setLexicon(t, d, tid, storeLexicon(t, d, "/b/Worm", "m"))
 	failLexicon(t, d, "/b/Worm", "timeout")
 
-	_, err := providerFor(t, dbURL).DownTo(ctx, 24)
-	if err == nil || !strings.Contains(err.Error(), "refusing to roll back migration 25") {
+	_, err := providerFor(t, dbURL).DownTo(ctx, 25)
+	if err == nil || !strings.Contains(err.Error(), "refusing to roll back migration 26") {
 		t.Fatalf("Down with a lexicon id stored: err = %v, want a refusal", err)
 	}
-	if v := gooseVersion(t, dbURL); v != 25 {
-		t.Errorf("goose version %d after a refused Down, want 25", v)
+	if v := gooseVersion(t, dbURL); v != 26 {
+		t.Errorf("goose version %d after a refused Down, want 26", v)
 	}
 	conn := connect(t, dbURL)
 	var name string
@@ -228,12 +228,15 @@ func TestIntegrationLexiconCoverageDown(t *testing.T) {
 	if _, err := conn.Exec(ctx, `ALTER DATABASE `+pgx.Identifier{name}.Sanitize()+` SET earmark.allow_data_loss = 'on'`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := providerFor(t, dbURL).DownTo(ctx, 24); err != nil {
+	if _, err := providerFor(t, dbURL).DownTo(ctx, 25); err != nil {
 		t.Fatalf("Down with earmark.allow_data_loss = on: %v", err)
 	}
 	if n := countRows(t, conn, `SELECT count(*) FROM information_schema.columns
 		WHERE table_name IN ('transcripts', 'transcript_archive') AND column_name = 'lexicon_id'`); n != 0 {
-		t.Errorf("%d migration-25 columns survived Down", n)
+		t.Errorf("%d migration-26 columns survived Down", n)
+	}
+	if n := countRows(t, conn, `SELECT count(*) FROM pg_indexes WHERE indexname = 'transcripts_lexicon_coverage_idx'`); n != 0 {
+		t.Error("migration 27's index survived Down")
 	}
 	if n := countRows(t, conn, `SELECT count(*) FROM pipeline_events WHERE stage = 'lexicon'`); n != 1 {
 		t.Errorf("%d lexicon events after Down, want 24's one kept", n)
@@ -241,7 +244,43 @@ func TestIntegrationLexiconCoverageDown(t *testing.T) {
 	if n := countRows(t, conn, `SELECT count(*) FROM book_lexicons`); n != 1 {
 		t.Errorf("%d lexicons after Down, want 24's one kept", n)
 	}
-	if _, err := providerFor(t, dbURL).UpTo(ctx, 25); err != nil {
+	if _, err := providerFor(t, dbURL).UpTo(ctx, 27); err != nil {
 		t.Fatalf("Up after an opted-in Down: %v", err)
 	}
 }
+
+// TestIntegrationLexiconCoverageOneBook: --book's range prefilter keeps the
+// book's own tracks only — not a sibling whose name extends it ("/b/Ok2",
+// "/b/Ok 2", "/b/Ok-2") nor a sub-directory ("/b/Ok/Disc 2") — and matches
+// the whole-library read for that book.
+func TestIntegrationLexiconCoverageOneBook(t *testing.T) {
+	ctx := context.Background()
+	d := integrationDB(t, newTestDatabase(t))
+	a := seedBookTrack(t, d, "/b/Ok/01.m4b")
+	seedBookTrack(t, d, "/b/Ok/02.m4b")
+	for _, p := range []string{"/b/Ok2/01.m4b", "/b/Ok 2/01.m4b", "/b/Ok-2/01.m4b", "/b/Ok/Disc 2/01.m4b", "/b/O/01.m4b"} {
+		seedBookTrack(t, d, p)
+	}
+	setLexicon(t, d, a, storeLexicon(t, d, "/b/Ok", "m"))
+
+	one, err := d.LexiconCoverage(ctx, "/b/Ok", 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if one.Books != 1 || len(one.List) != 1 || one.List[0].Transcripts != 2 || one.List[0].Stale != 1 || one.List[0].Status != LexiconRedo {
+		t.Errorf("one book: %+v (list %+v)", one, one.List)
+	}
+	all, err := d.LexiconCoverage(ctx, "", 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, b := range all.List {
+		if b.BookDir == "/b/Ok" && !reflect.DeepEqual(b, one.List[0]) {
+			t.Errorf("library row %+v differs from the one-book row %+v", b, one.List[0])
+		}
+	}
+	if all.Books != 6 {
+		t.Errorf("library: %d books, want 6", all.Books)
+	}
+}
+
