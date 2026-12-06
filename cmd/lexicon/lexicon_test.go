@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -289,3 +290,127 @@ func TestResolveGenerateStepKeepsRunParams(t *testing.T) {
 	})
 }
 
+// coverageStub serves a fixed coverage and records the read.
+type coverageStub struct {
+	c        db.LexiconCoverage
+	err      error
+	gotBook  string
+	gotLimit int
+}
+
+func (s *coverageStub) LexiconCoverage(_ context.Context, bookDir string, limit int) (db.LexiconCoverage, error) {
+	s.gotBook, s.gotLimit = bookDir, limit
+	return s.c, s.err
+}
+
+func TestStatus(t *testing.T) {
+	id := int64(4)
+	failedAt := time.Date(2026, 12, 2, 10, 0, 0, 0, time.UTC)
+	cov := db.LexiconCoverage{
+		RunnerApplies: true,
+		Books:         5, WithLexicon: 2, NoLexicon: 2, RedoBooks: 1, RedoTranscripts: 22, FailedBooks: 1, NeedingWork: 3,
+		List: []db.LexiconBook{
+			{BookDir: "/b/Noise", Status: db.LexiconFailed, Transcripts: 1, FailedAt: &failedAt, FailureClass: "invalid_reply"},
+			{BookDir: "/b/Three-Body", Status: db.LexiconMissing, Transcripts: 14},
+			{BookDir: "/b/Dune", Status: db.LexiconRedo, Transcripts: 22, Stale: 22, LexiconID: &id},
+		},
+	}
+	t.Run("text lists the books needing work with their reason", func(t *testing.T) {
+		s := &coverageStub{c: cov}
+		var out bytes.Buffer
+		require.NoError(t, Status(context.Background(), &out, s, true, "lexicon: litellm-judge", statusFlags{limit: 50}))
+		assert.Equal(t, "", s.gotBook)
+		assert.Equal(t, 50, s.gotLimit)
+		txt := out.String()
+		for _, want := range []string{
+			"lexicon step: enabled (lexicon: litellm-judge)",
+			"books 5 · with a lexicon 2 · no lexicon 2 · redo 1 books (22 transcripts) · newest generation failed 1",
+			"newest generation failed (invalid_reply) 2026-12-02T10:00:00Z",
+			"transcribed without a lexicon; none stored",
+			"22 of 22 transcripts not made with lexicon #4",
+			"/b/Dune",
+			"asr runner: applies lexicons",
+		} {
+			assert.Contains(t, txt, want)
+		}
+		assert.NotContains(t, txt, "--limit for more")
+	})
+	t.Run("no runner applies lexicons: not applied, never invited to requeue", func(t *testing.T) {
+		gated := db.LexiconCoverage{Books: 2, WithLexicon: 1, NoLexicon: 1, NotAppliedBooks: 1, NeedingWork: 1,
+			List: []db.LexiconBook{{BookDir: "/b/Three-Body", Status: db.LexiconMissing, Transcripts: 14}}}
+		var out bytes.Buffer
+		require.NoError(t, Status(context.Background(), &out, &coverageStub{c: gated}, true, "x", statusFlags{limit: 50}))
+		txt := out.String()
+		assert.Contains(t, txt, "redo 0 books (0 transcripts)")
+		assert.Contains(t, txt, "asr runner: none applies lexicons (ASR_BIASING_ENABLED off) · not applied 1 books")
+		assert.NotContains(t, txt, "/b/Dune")
+
+		dune := db.LexiconCoverage{Books: 1, WithLexicon: 1, NotAppliedBooks: 1,
+			List: []db.LexiconBook{{BookDir: "/b/Dune", Status: db.LexiconNotApplied, Transcripts: 22, Stale: 22, LexiconID: &id}}}
+		out.Reset()
+		require.NoError(t, Status(context.Background(), &out, &coverageStub{c: dune}, true, "x", statusFlags{book: "/b/Dune", limit: 50}))
+		assert.Contains(t, out.String(), "not_applied")
+		assert.Contains(t, out.String(), "22 of 22 transcripts not made with lexicon #4; no runner applies lexicons yet")
+	})
+	t.Run("disabled shows, not vanishes", func(t *testing.T) {
+		var out bytes.Buffer
+		require.NoError(t, Status(context.Background(), &out, &coverageStub{c: db.LexiconCoverage{List: []db.LexiconBook{}}}, false, "off: no lexicon endpoint", statusFlags{limit: 50}))
+		assert.Contains(t, out.String(), "lexicon step: DISABLED (off: no lexicon endpoint)")
+	})
+	t.Run("json", func(t *testing.T) {
+		s := &coverageStub{c: cov}
+		var out bytes.Buffer
+		require.NoError(t, Status(context.Background(), &out, s, false, "off", statusFlags{book: " /b/Dune ", json: true, limit: 3}))
+		assert.Equal(t, "/b/Dune", s.gotBook)
+		var got map[string]any
+		require.NoError(t, json.Unmarshal(out.Bytes(), &got))
+		assert.Equal(t, false, got["enabled"])
+		assert.EqualValues(t, 22, got["redo_transcripts"])
+		assert.EqualValues(t, 1, got["failed_books"])
+		books := got["books_needing_work"].([]any)
+		require.Len(t, books, 3)
+		assert.Equal(t, "redo", books[2].(map[string]any)["status"])
+		assert.EqualValues(t, 4, books[2].(map[string]any)["lexicon_id"])
+	})
+	t.Run("a full page that is the whole worklist says nothing more", func(t *testing.T) {
+		var out bytes.Buffer
+		require.NoError(t, Status(context.Background(), &out, &coverageStub{c: cov}, true, "x", statusFlags{limit: 3}))
+		assert.NotContains(t, out.String(), "--limit for more", "3 listed of 3 needing work: nothing was cut")
+	})
+	t.Run("a cut list says so, with the total", func(t *testing.T) {
+		cut := cov
+		cut.NeedingWork = 9
+		var out bytes.Buffer
+		require.NoError(t, Status(context.Background(), &out, &coverageStub{c: cut}, true, "x", statusFlags{limit: 3}))
+		assert.Contains(t, out.String(), "(the first 3 of 9 books needing work listed; --limit for more)")
+	})
+	t.Run("--book with --limit 0: the counts, not 'nothing for this book'", func(t *testing.T) {
+		one := db.LexiconCoverage{Books: 1, WithLexicon: 1, RedoBooks: 1, RedoTranscripts: 22, NeedingWork: 1, List: []db.LexiconBook{}}
+		var out bytes.Buffer
+		require.NoError(t, Status(context.Background(), &out, &coverageStub{c: one}, true, "x", statusFlags{book: "/b/Dune", limit: 0}))
+		assert.Contains(t, out.String(), "books 1 · with a lexicon 1")
+		assert.NotContains(t, out.String(), "no transcripts, lexicon or failure")
+		assert.NotContains(t, out.String(), "--limit for more")
+	})
+	t.Run("--book naming nothing says so", func(t *testing.T) {
+		var out bytes.Buffer
+		require.NoError(t, Status(context.Background(), &out, &coverageStub{c: db.LexiconCoverage{List: []db.LexiconBook{}}}, true, "x", statusFlags{book: "/b/None", limit: 50}))
+		assert.Contains(t, out.String(), "no transcripts, lexicon or failure for this book")
+	})
+	t.Run("--limit 0 on the library prints the counts only", func(t *testing.T) {
+		all := cov
+		all.List = []db.LexiconBook{}
+		var out bytes.Buffer
+		require.NoError(t, Status(context.Background(), &out, &coverageStub{c: all}, true, "x", statusFlags{limit: 0}))
+		assert.NotContains(t, out.String(), "--limit for more", "never 'the first 0 of N'")
+		assert.NotContains(t, out.String(), "STATUS")
+	})
+	t.Run("a read error is returned", func(t *testing.T) {
+		err := Status(context.Background(), &bytes.Buffer{}, &coverageStub{err: errors.New("db down")}, true, "x", statusFlags{limit: 1})
+		require.ErrorContains(t, err, "db down")
+	})
+	require.Error(t, validateStatus(statusFlags{limit: -1, timeout: time.Second}))
+	require.Error(t, validateStatus(statusFlags{limit: db.MaxLexiconCoverageBooks + 1, timeout: time.Second}))
+	require.Error(t, validateStatus(statusFlags{limit: 1}))
+	require.NoError(t, validateStatus(statusFlags{limit: 0, timeout: time.Second}))
+}

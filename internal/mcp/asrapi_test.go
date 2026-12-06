@@ -593,8 +593,26 @@ func TestASRClaimMapping(t *testing.T) {
 
 	f.claim = db.ClaimResult{Reason: db.ClaimClaimed, Job: &db.ClaimedJob{ID: testJobID}}
 	w = asrDo(t, h, "POST", "/api/v1/asr/claim", testRunnerToken, `{"runner":"r"}`)
-	if !strings.Contains(w.Body.String(), `"biasTerms":null`) || !strings.Contains(w.Body.String(), `"resumed":false`) {
-		t.Errorf("no bias terms must be null, a new claim resumed:false: %s", w.Body)
+	if !strings.Contains(w.Body.String(), `"biasTerms":null`) || !strings.Contains(w.Body.String(), `"resumed":false`) ||
+		!strings.Contains(w.Body.String(), `"lexicon":null`) {
+		t.Errorf("no bias terms and no lexicon must be null, a new claim resumed:false: %s", w.Body)
+	}
+
+	// The book's lexicon: its id and asr_terms (sanitised, aliases after their
+	// term, sounds_like never, case-insensitive dedupe — lexicon.ASRTerms).
+	f.claim = db.ClaimResult{Reason: db.ClaimClaimed, Job: &db.ClaimedJob{ID: testJobID, Lexicon: &db.ClaimedLexicon{
+		ID: 7, Terms: []byte(`[{"term":"Muad'Dib","aliases":["Usul","muad'dib"],"sounds_like":["mad dib"]},{"term":"Chani"}]`),
+	}}}
+	w = asrDo(t, h, "POST", "/api/v1/asr/claim", testRunnerToken, `{"runner":"r"}`)
+	if got := decodeBody[asrClaimResponse](t, w); got.Job == nil || got.Job.Lexicon == nil || got.Job.Lexicon.ID != 7 ||
+		strings.Join(got.Job.Lexicon.ASRTerms, "|") != "Muad'Dib|Usul|Chani" {
+		t.Errorf("claim lexicon: %s", w.Body)
+	}
+	// Stored terms that do not decode: no lexicon, the claim still succeeds.
+	f.claim.Job.Lexicon.Terms = []byte(`{"not":"a list"}`)
+	w = asrDo(t, h, "POST", "/api/v1/asr/claim", testRunnerToken, `{"runner":"r"}`)
+	if w.Code != 200 || !strings.Contains(w.Body.String(), `"lexicon":null`) {
+		t.Errorf("undecodable lexicon terms: %d %s", w.Code, w.Body)
 	}
 
 	// The caller's own orphaned claim handed back: reason claimed, resumed:true.
@@ -702,6 +720,19 @@ func TestASRCompleteMapping(t *testing.T) {
 	}
 	if string(in.ASRParams) != `{"beam":4}` {
 		t.Errorf("asrParams = %s", in.ASRParams)
+	}
+	if in.LexiconID != nil {
+		t.Errorf("an older runner's body (no lexiconId) must pass nil, got %d", *in.LexiconID)
+	}
+	w = asrDo(t, h, "POST", path, testRunnerToken,
+		`{"runner":"r","language":"en","modelName":"m","durationSeconds":1,"segments":[],"lexiconId":7}`)
+	if w.Code != 200 || f.completeIn.LexiconID == nil || *f.completeIn.LexiconID != 7 {
+		t.Errorf("lexiconId: %d %s %v", w.Code, w.Body, f.completeIn.LexiconID)
+	}
+	w = asrDo(t, h, "POST", path, testRunnerToken,
+		`{"runner":"r","language":"en","modelName":"m","durationSeconds":1,"segments":[],"lexiconId":null}`)
+	if w.Code != 200 || f.completeIn.LexiconID != nil {
+		t.Errorf("lexiconId null: %d %s %v", w.Code, w.Body, f.completeIn.LexiconID)
 	}
 	m := in.Metrics
 	if m == nil || *m.AudioBytes != 10 || !*m.Chunked || string(m.CapsApplied) != `{"word_timestamps":true}` ||

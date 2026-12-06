@@ -16,6 +16,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/jedwards1230/earmark/internal/db"
+	"github.com/jedwards1230/earmark/internal/lexicon"
 	"github.com/jedwards1230/earmark/internal/version"
 )
 
@@ -147,6 +148,10 @@ type asrHeartbeatRequest struct {
 	GPU       *runnerGPU       `json:"gpu"`
 	LastError *runnerLastError `json:"lastError"`
 	LogTail   []runnerLogEntry `json:"logTail"`
+	// AppliesLexicons: the runner boosts with book lexicons
+	// (ASR_BIASING_ENABLED on). The lexicon coverage's redo gate (CONTRACT
+	// §2.21 "Coverage"); null or absent from an older runner reads as false.
+	AppliesLexicons *bool `json:"appliesLexicons"`
 }
 
 // runnerGPU is the self-report's GPU snapshot: whatever the runner's probe
@@ -206,12 +211,22 @@ type asrRunnerErrorRequest struct {
 	Error  string `json:"error"`
 }
 
-// asrClaimedJob is one claimed job.
+// asrClaimedJob is one claimed job. lexicon is the book's current lexicon
+// (CONTRACT §2.21 "ASR terms"), null without one: a runner that boosts uses
+// its asrTerms in place of biasTerms and reports its id on complete.
 type asrClaimedJob struct {
-	ID        string   `json:"id"`
-	FilePath  string   `json:"filePath"`
-	Checksum  string   `json:"checksum"`
-	BiasTerms []string `json:"biasTerms"`
+	ID        string             `json:"id"`
+	FilePath  string             `json:"filePath"`
+	Checksum  string             `json:"checksum"`
+	BiasTerms []string           `json:"biasTerms"`
+	Lexicon   *asrClaimedLexicon `json:"lexicon"`
+}
+
+// asrClaimedLexicon is the claimed job's book lexicon: its id and the same
+// asr_terms GET /api/v1/books/lexicon serves (lexicon.ASRTerms).
+type asrClaimedLexicon struct {
+	ID       int64    `json:"id"`
+	ASRTerms []string `json:"asrTerms"`
 }
 
 // asrClaimResponse is POST /api/v1/asr/claim. job is set exactly when reason
@@ -238,6 +253,11 @@ type asrCompleteRequest struct {
 	ASRRunnerVersion *string         `json:"asrRunnerVersion"`
 	ASRParams        rawJSON         `json:"asrParams"`
 	Metrics          *asrRunMetrics  `json:"metrics"`
+	// LexiconID is the lexicon the runner boosted with: the claim's
+	// lexicon.id when word-boosting ran with its terms, else null or absent.
+	// Stored when it is a lexicon of the job's book, any version (else NULL,
+	// logged; db.CompleteJob).
+	LexiconID *int64 `json:"lexiconId"`
 }
 
 // asrRunMetrics is the runner's run_metrics slice (CONTRACT §1.5), every key
@@ -734,12 +754,30 @@ func (s *MCPServer) handleASRClaim(w http.ResponseWriter, r *http.Request) {
 	if res.Job != nil {
 		out.Job = &asrClaimedJob{
 			ID: res.Job.ID, FilePath: res.Job.FilePath, Checksum: res.Job.Checksum,
-			BiasTerms: res.Job.BiasTerms,
+			BiasTerms: res.Job.BiasTerms, Lexicon: s.claimedLexicon(res.Job),
 		}
 		s.logger.Info("asr job claimed", "job_id", res.Job.ID, "runner", body.Runner,
-			"file", res.Job.FilePath, "bias_terms", len(res.Job.BiasTerms), "resumed", res.Resumed)
+			"file", res.Job.FilePath, "bias_terms", len(res.Job.BiasTerms),
+			"lexicon", out.Job.Lexicon != nil, "resumed", res.Resumed)
 	}
 	writeJSON(w, http.StatusOK, out)
+}
+
+// claimedLexicon is the claim's lexicon block: the stored terms re-sanitised
+// and capped as GET /api/v1/books/lexicon serves them. nil when the book has
+// none, or its stored terms do not decode (logged; the job falls back to
+// biasTerms).
+func (s *MCPServer) claimedLexicon(job *db.ClaimedJob) *asrClaimedLexicon {
+	if job.Lexicon == nil {
+		return nil
+	}
+	var terms []lexicon.Term
+	if err := json.Unmarshal(job.Lexicon.Terms, &terms); err != nil {
+		s.logger.Warn("asr claim: stored lexicon terms undecodable; job proceeds without it",
+			"job_id", job.ID, "lexicon_id", job.Lexicon.ID, "error", err)
+		return nil
+	}
+	return &asrClaimedLexicon{ID: job.Lexicon.ID, ASRTerms: lexicon.ASRTerms(terms, lexicon.MaxASRTerms)}
 }
 
 // handleASRJobStatus serves GET /api/v1/asr/jobs/{id}.
@@ -859,6 +897,7 @@ func (s *MCPServer) handleASRComplete(w http.ResponseWriter, r *http.Request) {
 		SpeakerCount: body.SpeakerCount, Segments: body.Segments, RawText: body.RawText,
 		ModelName: body.ModelName, EmbeddedASIN: body.EmbeddedASIN, ASRModelSHA256: body.ASRModelSHA256,
 		ASRRunnerVersion: body.ASRRunnerVersion, ASRParams: body.ASRParams.sqlValue(),
+		LexiconID: body.LexiconID,
 	}
 	if m := body.Metrics; m != nil {
 		if m.decodeErr != nil {

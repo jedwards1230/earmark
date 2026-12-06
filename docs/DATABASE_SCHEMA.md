@@ -31,6 +31,9 @@ version is in `goose_db_version`.
 | 22 | `00022_runner_reports.sql` | `runner_reports` (the latest ASR runner self-report per runner identity, written by the HTTP heartbeat) + `runner_reports_reported_at_idx`. New table only; Down drops it unguarded (the next heartbeat re-sends every row). No version 20 (goose allows gaps); merge order jedwards1230/earmark#242 → #243 (00021) → #244 (00022) → #245 (00023) |
 | 23 | `00023_pilot_texts.sql` | `pilot_texts` (the pilot rows' id, track, model, revision, scope, raw text and created_at, copied verbatim); `finding_asr_votes.model_revision` (and `model_id`) set from each vote's pilot row, its foreign key moved to `pilot_texts`; `pilot_transcripts` dropped. Down recreates it empty and refuses while either table has rows unless `earmark.allow_data_loss = 'on'`. Follows 21 and 22 (jedwards1230/earmark#243, #244) |
 | 25 | `00025_book_lexicons.sql` | `book_lexicons` (append-only per-book term lists for ASR biasing, with the sanitiser's `dropped_terms` / `dropped_variants`, CONTRACT §2.21) + `book_lexicons_book_dir_idx`, `book_lexicons_asin_idx`; widens the step CHECKs of `recipes`, `current_recipes`, `model_settings`, `model_setting_events` to admit `lexicon` (the four small tables locked ACCESS EXCLUSIVE up front, writers' order, then `pipeline_events`), and the `pipeline_events` stage CHECK to admit `lexicon` (failed generations) + partial `pipeline_events_lexicon_idx`. Down refuses while any lexicon data exists unless `earmark.allow_data_loss = 'on'` |
+| 26 | `00026_lexicon_coverage.sql` | `transcripts.lexicon_id` (→ `book_lexicons`, ON DELETE SET NULL; NULL = transcribed without a lexicon); `transcript_archive.lexicon_id`. Catalogue-only, locks held for milliseconds. Down refuses while a lexicon id is set unless `earmark.allow_data_loss = 'on'` (CONTRACT §2.21 "Coverage") |
+| 27 | `00027_transcripts_lexicon_coverage_idx.sql` | `transcripts_lexicon_coverage_idx (file_path COLLATE "C", lexicon_id)` for the coverage read, built under SHARE (reads continue) |
+| 28 | `00028_runner_reports_applies_lexicons.sql` | `runner_reports.applies_lexicons` (BOOLEAN, nullable: the runner's self-reported "applies lexicons" capability, the gate of the coverage `redo` state, CONTRACT §2.21). Catalogue-only ADD COLUMN; Down drops it unguarded (the next heartbeat re-sends every row) |
 
 Versions not listed here (16, 18–21) are in CONTRACT §1.8's table.
 
@@ -113,6 +116,9 @@ CREATE TABLE transcripts (
     asr_model_sha256   TEXT,   -- sha256 of the .nemo file loaded
     asr_runner_version TEXT,   -- runner version tag
     asr_params         JSONB,  -- runner output-shaping settings
+    lexicon_id         BIGINT REFERENCES book_lexicons (id) ON DELETE SET NULL,
+                               -- 00026: the lexicon the ASR was biased with; NULL = none (CONTRACT §2.21 "Coverage");
+                               -- the complete's lexiconId, kept when it is one of the book's lexicons
 
     CONSTRAINT transcripts_job_id_unique UNIQUE (job_id)
 );
@@ -121,6 +127,7 @@ CREATE INDEX transcripts_file_path_idx     ON transcripts (file_path);
 CREATE INDEX transcripts_raw_text_trgm_idx ON transcripts USING gin (raw_text gin_trgm_ops);
 CREATE INDEX transcripts_asr_unstamped_idx ON transcripts (created_at)
     WHERE recipe_id IS NULL AND asr_runner_version IS NOT NULL;
+CREATE INDEX transcripts_lexicon_coverage_idx ON transcripts (file_path COLLATE "C", lexicon_id);  -- 00027
 ```
 
 The Go worker builds the asr recipe from the four runner-reported columns and
@@ -726,6 +733,7 @@ CREATE TABLE transcript_archive (
     asr_model_sha256   TEXT,
     asr_runner_version TEXT,
     asr_params         JSONB,
+    lexicon_id         BIGINT,                 -- 00026; no FK (history)
     run_metrics        JSONB,                  -- to_jsonb of the job's run_metrics row; NULL if none
     created_at         TIMESTAMPTZ NOT NULL,   -- the transcript's
     archived_at        TIMESTAMPTZ NOT NULL DEFAULT now(),
@@ -922,7 +930,8 @@ CREATE TABLE runner_reports (
                 -- {"message","at","kind"}; kind job_failed | job_transient | claim_loop
     log_tail    JSONB NOT NULL DEFAULT '[]' CHECK (jsonb_typeof(log_tail) = 'array'),
                 -- [{"at","level","logger","message"}], oldest first, ≤ 50, WARNING and above
-    reported_at TIMESTAMPTZ NOT NULL DEFAULT now()      -- server clock at the last report
+    reported_at TIMESTAMPTZ NOT NULL DEFAULT now(),     -- server clock at the last report
+    applies_lexicons BOOLEAN                            -- 00028: appliesLexicons; NULL = not said (reads false)
 );
 -- index runner_reports_reported_at_idx: (reported_at DESC)
 ```
@@ -931,7 +940,9 @@ Each report replaces its runner's row; the same transaction keeps only the 20
 most recently reported rows (trimmed by count, never by age, so the last report
 of a dead runner survives). Every message is capped at 1000 characters and
 redacted by the runner before it is sent (tokens, `Bearer`, URL passwords,
-`password=`-style pairs). No foreign keys.
+`password=`-style pairs). No foreign keys. `applies_lexicons` gates the lexicon
+coverage `redo` state: a runner reporting `true` within the last 7 days
+(CONTRACT §2.21 "Coverage").
 
 ### 17. `pilot_texts` / `finding_asr_votes` — Retired second-ASR pilot (CONTRACT §1.11)
 
@@ -1007,6 +1018,11 @@ least one letter); a failing entry is dropped and counted in `dropped_*`.
 A failed generation that would have been stored is a `pipeline_events` row
 (stage `lexicon`, event `error`, the book in `detail.book_dir`; migration 25
 admits the stage and adds the partial `pipeline_events_lexicon_idx`).
+
+Coverage (`db.LexiconCoverage`, migrations 26 and 27) joins this table's newest row
+per book with `transcripts.lexicon_id` and those failure events to classify
+each book `failed` / `no_lexicon` / `redo` / `ok` — aggregates only, every
+side through an index.
 
 ## Relationships
 

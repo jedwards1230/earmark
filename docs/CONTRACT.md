@@ -100,6 +100,9 @@ CREATE TABLE transcripts (
     asr_model_sha256    TEXT,       -- sha256 of the .nemo file the runner loaded → recipe model_revision
     asr_runner_version  TEXT,       -- runner version tag → recipe code_version (first seen) + recipe_builds
     asr_params          JSONB,      -- runner output-shaping settings → recipe params
+    lexicon_id          BIGINT REFERENCES book_lexicons (id) ON DELETE SET NULL,
+                                    -- migration 26: the book lexicon the ASR was biased with (§2.21);
+                                    -- NULL = transcribed without a lexicon
 
     CONSTRAINT transcripts_job_id_unique UNIQUE (job_id)
 );
@@ -109,7 +112,25 @@ CREATE INDEX transcripts_file_path_idx ON transcripts (file_path);
 CREATE INDEX transcripts_raw_text_trgm_idx ON transcripts USING gin (raw_text gin_trgm_ops);
 CREATE INDEX transcripts_asr_unstamped_idx ON transcripts (created_at)
     WHERE recipe_id IS NULL AND asr_runner_version IS NOT NULL;
+CREATE INDEX transcripts_lexicon_coverage_idx ON transcripts (file_path COLLATE "C", lexicon_id);  -- migration 27
 ```
+
+**`lexicon_id` (migration 26, §2.21 "Coverage").** The `book_lexicons.id` of
+the lexicon the ASR was actually biased with; NULL means "transcribed without
+a lexicon". The claim hands the runner the book's current lexicon (`lexicon:
+{id, asrTerms}`, §2.12.3); a runner that word-boosted with those terms sends
+`lexiconId` on complete, any other runner sends `null` or omits it (an older
+runner), and the server stores it here. The server keeps the id when it is
+**a lexicon of the job's book directory** (a `book_lexicons` row whose
+`book_dir` is the job's directory), any version: a lexicon regenerated while
+the job ran leaves the transcript recording the one it was actually made
+with, which coverage then counts as stale against the current one. Anything
+else — another book's lexicon, an unknown id — is stored as NULL and logged
+(`complete: lexiconId is not a lexicon of this book`), never rejected:
+refusing the complete would throw away a finished transcript over a
+provenance field. A book whose transcripts do not all carry its current
+lexicon's id is a `redo` while a runner applies lexicons, else
+`not_applied` (`GET /api/v1/status` `lexicons`, `earmark lexicon status`).
 
 **Runner-reported provenance (SHOULD, migration 00006).** A runner writes four
 more columns on its `INSERT`:
@@ -1508,6 +1529,9 @@ there is no other schema code. The version is recorded in `goose_db_version`.
 | 23 | `00023_pilot_texts.sql` | (Follows 21 and 22, jedwards1230/earmark#243 and #244.) Retires the second-ASR pilot's bulk (§1.11): `pilot_texts` (`id` = the `pilot_transcripts` id, `file_path`, `production_transcript_id` → `transcripts(id) ON DELETE CASCADE`, `model_id`, `model_revision`, `scope` with 17's CHECK, `raw_text`, `created_at`; 17's unique key and production index) filled from `pilot_transcripts` verbatim, so the spelling pass reads the same rows; `finding_asr_votes.model_revision TEXT NOT NULL` (and `model_id`) set from each vote's pilot row; the votes' foreign key moves from `pilot_transcripts` to `pilot_texts` (same ids, `ON DELETE CASCADE`); `DROP TABLE pilot_transcripts` (547 MB, 415 MB of it segments; the files are returned at once). Locks `transcripts`, `pilot_transcripts`, `finding_asr_votes` ACCESS EXCLUSIVE up front, in that order (dropping a table with a foreign key locks the referenced table's RI triggers; a requeue locks `transcripts` first), `lock_timeout` 5s; readers of `transcripts` wait for the ~100 MB copy (about 2 s on a local disk). Down recreates `pilot_transcripts` empty with 17's schema and foreign key, and refuses while `pilot_texts` or `finding_asr_votes` has rows unless `earmark.allow_data_loss = 'on'` (then the votes are deleted); the data comes back only from a `pg_dump` taken before applying. |
 | 24 | `00024_drop_runner_arbiter_yield.sql` | Drops `runner_control.arbiter_yield` and `arbiter_yield_at` (added by 00018; nothing sets or reads them any more). `DROP COLUMN IF EXISTS`, `lock_timeout` 5s; Down re-adds them as 00018 did. |
 | 25 | `00025_book_lexicons.sql` | (Follows 24, jedwards1230/earmark#250.) The book lexicon (§2.21): `book_lexicons` — append-only (a row trigger refuses UPDATE/DELETE), one row per stored generation: `book_dir`, `asin`, `recipe_id` → `recipes` (NOT NULL), `provider`, `model_alias`, `model_resolved`, `web_search`, `terms` JSONB with `term_count` 1–500 and `CHECK (jsonb_typeof(terms) = 'array' AND jsonb_array_length(terms) = term_count)`, `created_at`, `created_by`, `dropped_terms` / `dropped_variants` (INTEGER NOT NULL DEFAULT 0, ≥ 0: what the sanitiser dropped); indexes `(book_dir, id DESC)` and `(asin, id DESC) WHERE asin IS NOT NULL` (a book's current lexicon is its newest row). Widens the step CHECKs of `recipes`, `current_recipes`, `model_settings` and `model_setting_events` to admit `lexicon`, and the `pipeline_events` stage CHECK (`pipeline_events_stage_check`, re-added under its name) to admit `lexicon` (failed generations, §2.21 "Failures"), plus the partial `pipeline_events_lexicon_idx ((detail ->> 'book_dir'), id DESC) WHERE stage = 'lexicon'`. Locks those four tables ACCESS EXCLUSIVE up front, in their writers' order (`recipes` before `current_recipes`, `model_settings` before `model_setting_events`), then `pipeline_events`, `lock_timeout` 5s; the four are small, the stage CHECK scans the event log once. Down refuses while a lexicon, a `lexicon` recipe, setting, settings event or pipeline event exists unless `earmark.allow_data_loss = 'on'` (then it deletes them, with `model_setting_events`' append-only trigger disabled for that DELETE only) and narrows the CHECKs back. |
+| 26 | `00026_lexicon_coverage.sql` | Lexicon coverage (§2.21 "Coverage"): `transcripts.lexicon_id` BIGINT → `book_lexicons (id)` ON DELETE SET NULL (NULL = transcribed without a lexicon; `book_lexicons` refuses DELETE, so no `lexicon_id`-first index is needed for the FK); `transcript_archive.lexicon_id` (no FK; a requeue archives it). Locks `book_lexicons` SHARE ROW EXCLUSIVE first (so waiting for it never blocks `transcripts`), then `transcripts`, `transcript_archive` ACCESS EXCLUSIVE (a requeue's order), `lock_timeout` 5s; held for milliseconds: both ADD COLUMNs are catalogue-only, and an inline REFERENCES on a column added without a default is created valid with no validation scan (measured on a 200,000-row, 156 MB `transcripts`: no seq scan, ~1 ms; a separately added FOREIGN KEY scans, ~40 ms). No index here. Down refuses while a transcript or archived transcript names a lexicon, unless `earmark.allow_data_loss = 'on'`, then drops both columns. |
+| 27 | `00027_transcripts_lexicon_coverage_idx.sql` | The coverage read's index: `transcripts_lexicon_coverage_idx (file_path COLLATE "C", lexicon_id)` — index-only for the library aggregate (`COLLATE "C"` sets the key column's collation, it is not an expression key, so the bare `file_path` is read from the index: Index Only Scan, 0 heap fetches, measured on 200,000 rows), and a byte-order range (`file_path >= '<dir>/' AND < '<dir>0'`) for one book, whatever the database collation. Its own migration so the build holds only SHARE on `transcripts` (reads continue; the runner's `complete` INSERT and requeues wait, ~0.1 s per 200,000 rows measured), not 26's ACCESS EXCLUSIVE. `lock_timeout` 5s. Down drops it. |
+| 28 | `00028_runner_reports_applies_lexicons.sql` | The lexicon gate (§1.12, §2.21 "Coverage"): `runner_reports.applies_lexicons BOOLEAN`, nullable, no default (NULL = an older runner that did not say; read as false). Catalogue-only ADD COLUMN under ACCESS EXCLUSIVE on a ≤ 20-row table written only by the best-effort heartbeat upsert, `lock_timeout` 5s. Down drops it without a guard (every row is re-sent by the next heartbeat, 22's reasoning). |
 
 **Rules.** Schema changes are new numbered files; a migration that has shipped
 is never edited. **Migrations are merged and deployed strictly in version
@@ -2346,7 +2370,8 @@ CREATE TABLE runner_reports (
     gpu         JSONB CHECK (gpu IS NULL OR jsonb_typeof(gpu) = 'object'),
     last_error  JSONB CHECK (last_error IS NULL OR jsonb_typeof(last_error) = 'object'),
     log_tail    JSONB NOT NULL DEFAULT '[]' CHECK (jsonb_typeof(log_tail) = 'array'),
-    reported_at TIMESTAMPTZ NOT NULL DEFAULT now()  -- the server's clock at the last report
+    reported_at TIMESTAMPTZ NOT NULL DEFAULT now(), -- the server's clock at the last report
+    applies_lexicons BOOLEAN                        -- migration 28: NULL = the runner did not say
 );
 CREATE INDEX runner_reports_reported_at_idx ON runner_reports (reported_at DESC);
 ```
@@ -2362,6 +2387,12 @@ CREATE INDEX runner_reports_reported_at_idx ON runner_reports (reported_at DESC)
   the runner's clock, RFC 3339.
 - **`log_tail`** — `[{"at", "level", "logger", "message"}, …]`, oldest first:
   the runner's last ≤ 50 log records at WARNING and above.
+- **`applies_lexicons`** (migration 28) — the heartbeat's `appliesLexicons`:
+  `true` when the runner word-boosts with a book's lexicon terms (the Python
+  runner: `ASR_BIASING_ENABLED` on), `false` when it does not, NULL when an
+  older runner did not say (read as `false`). It is the gate of the lexicon
+  coverage `redo` state (§2.21 "Coverage"). Served as `appliesLexicons` on
+  `runnerReports[]` and `GET /api/v1/runner/report`.
 
 **Best-effort; liveness decides.** The heartbeat's liveness `UPDATE
 runner_control` (§2.12.3) runs first, unchanged, and alone decides the
@@ -3005,7 +3036,7 @@ actions (`/actions/*`, guarded by the `HX-Request` header). It writes the
 
 | Method | Path | Auth | Body | Result |
 |--------|------|------|------|--------|
-| `GET` | `/api/v1/status` | none | — | `200` queue/runner snapshot (JSON), incl. a `servers[]` array (name, host, role, configured, state, model, modelSize, computeMode, jobsDone; plus gpuProbed/gpuReachable/gpuState/vramUsedMb/vramTotalMb when a `gpuArbiterUrl` is configured), an `endpoints[]` array (id, type, backend, baseURL, model, options, role, state, probed, gateway, gatewayInferred — the AI endpoint registry with **liveness-only** probes, §2.14), a **`roles[]`** array (the Models page role board — see below), an `eta` object (the empirical ETA, §4: `{remainingChunks, workSeconds, calendarSeconds, calendarKnown, evalIncluded, hasWork, label}`; `null` when no estimate could be computed), a **`pipeline`** object (see below), a **`runs`** object (the `GET /api/v1/runs` body; `null` when its read failed), and a **`runnerReports[]`** array (§1.12: one summary per runner that self-reported, newest first — `runner, version, host, pid, startedAt, reportedAt, ageSeconds, gpu, lastError, logTailCount`; `[]` when none; `null` when its read failed or this server keeps no reports). `runnerReports` is additive: every other key is unchanged |
+| `GET` | `/api/v1/status` | none | — | `200` queue/runner snapshot (JSON), incl. a `servers[]` array (name, host, role, configured, state, model, modelSize, computeMode, jobsDone; plus gpuProbed/gpuReachable/gpuState/vramUsedMb/vramTotalMb when a `gpuArbiterUrl` is configured), an `endpoints[]` array (id, type, backend, baseURL, model, options, role, state, probed, gateway, gatewayInferred — the AI endpoint registry with **liveness-only** probes, §2.14), a **`roles[]`** array (the Models page role board — see below), an `eta` object (the empirical ETA, §4: `{remainingChunks, workSeconds, calendarSeconds, calendarKnown, evalIncluded, hasWork, label}`; `null` when no estimate could be computed), a **`pipeline`** object (see below), a **`runs`** object (the `GET /api/v1/runs` body; `null` when its read failed), and a **`runnerReports[]`** array (§1.12: one summary per runner that self-reported, newest first — `runner, version, host, pid, startedAt, reportedAt, ageSeconds, gpu, lastError, logTailCount`; `[]` when none; `null` when its read failed or this server keeps no reports). `runnerReports` is additive: every other key is unchanged; and a **`lexicons`** object (§2.21 "Coverage": `{enabled, books, withLexicon, noLexicon, redoBooks, redoTranscripts, failedBooks}` — always present, `enabled:false` when the lexicon step is off; the counts `null` when this server keeps no lexicons or the read failed), additive likewise |
 | `GET` | `/api/v1/runs[?recent=N]` | none | — | `200 {"active":[…],"recent":[…],"staleAfterSeconds":120}` — the ad-hoc step runs (§1.10): `active` = open runs with a heartbeat under 24 h old, newest first; `recent` = the newest N (1–100, default 10) other runs. Each: `id, step, mode, status` (`running`·`stale`·`done`·`failed`·`cancelled`), `stale, recipeId, model, args, host, startedAt, heartbeatAt, finishedAt, total, done, progress` (0..1, null without a total), `elapsedSeconds, etaSeconds` (live runs with a total only), `counters, costUsd, message` (the current phase), `error`. `400` on a bad `recent`. |
 | `GET` | `/api/v1/audit/{source}[?after=ID \| order=desc[&before=ID]][&limit=N][&<filter>=V]` | none | — | `200 {"source":"…","rows":[…],"next":ID\|null}` — the audit trail served as stored: `source` is one of `finding_events`, `judge_passes`, `fn_calls`, `step_runs`, `pipeline_events`; by default `rows` are ordered by `id` ascending, strictly after `after` (default 0), at most `limit` (1–500, default 100), and `next` is the last row's `id` (feed it back as `after`); with `order=desc` they are **newest first**, strictly below `before` (default: from the newest row), and `next` is the last — lowest — row's `id` (feed it back as `before`); `next` is `null` exactly when `rows` is empty. `404` unknown source; `400` malformed query string, unknown/repeated/empty parameter, bad `after`/`before`/`limit`/`order`, `order=desc` together with `after`, `before` without `order=desc`, bad filter value; `429` (`Retry-After: 1`) three audit reads already running; `503` the query hit its 5 s statement timeout. Columns and filters per source: §2.12.2 |
 | `GET` | `/api/v1/pipeline/pause` | none | — | `200 {"paused":bool,"runLimit":int\|null}` |
@@ -3015,7 +3046,7 @@ actions (`/actions/*`, guarded by the `HX-Request` header). It writes the
 | `DELETE` | `/api/v1/pipeline/run` | bearer | — | `200` clears the bounded run (`run_limit→NULL`) |
 | `POST` | `/api/v1/runner/update` | bearer | `{"version":"<tag or 40-char SHA>"}` (empty/omitted clears) | `202 {runningVersion,desiredVersion,desiredSource,state,updateAvailable,…}` — request the runner self-update to that ref (sets `desired_runner_version` + `'requested'`, source `operator`); the runner performs the swap (§1.4). An operator request wins over `RUNNER_FOLLOW_SERVER_VERSION` until cleared; clearing resumes following (§1.4 "Following the server version") |
 | `GET` | `/api/v1/books/lexicon?book_dir=…\|asin=…` | none (control bearer optional) | — | `200` the book's current lexicon (§2.21): the newest `book_lexicons` row of the book directory; an ASIN is resolved through `book_metadata` to its one directory first, as the `POST` resolves it. Without an `Authorization` header: `id, asin, term_count, terms[], asr_terms[], created_at` — no `book_dir` (a server path), provider, model, prompt, recipe, actor or drop counts. With the control token: the full row, the `POST`'s shape (`id, stored, book_dir, asin, recipe_id, provider, model_alias, model_resolved, web_search, prompt_version, prompt_sha256, term_count, terms[], dropped {terms, variants}, asr_terms[], created_at, created_by`). `asr_terms` is the cleaned, capped list the ASR runner reads (§2.21 "ASR terms"). `404` none stored, or no book has the ASIN; `409` the ASIN names several book directories (open: `asin … matches more than one book: give a book_dir`, no directories named; with the token: the `POST`'s body, which names them); `401` any other bearer token (never downgraded to the open shape); `400` neither or both parameters, an empty or repeated one, or any other parameter; `503` this server keeps no lexicons (the demo). One indexed row |
-| `POST` | `/api/v1/books/lexicon` | bearer | `{"book_dir":…}` or `{"asin":…}`, optional `"dry_run":true`, `"web_search":bool`, `"hints":[…]` | Generates the book's lexicon synchronously through the lexicon step's model (§2.21) and, unless `dry_run`, appends it with its recipe: `201` the stored lexicon (the `GET`'s full, control-token shape), `200` a dry run's (`id`/`created_at`/`created_by` null, `stored:false`). `400` bad body (unknown fields rejected; exactly one of `book_dir`/`asin`); `404` no `book_metadata` row; `409` the ASIN names several book directories; `429` (`Retry-After`) one generation already running; `502` the provider failed or its reply was unusable — a garbled answer (`malformed_response`) included (nothing stored, provider bodies never echoed; unless `dry_run`, the failure is recorded as a `lexicon` pipeline event, §2.21 "Failures"); `503` token unset, no lexicon endpoint, an invalid lexicon model setting, or no lexicon store; `504` the call timed out |
+| `POST` | `/api/v1/books/lexicon` | bearer | `{"book_dir":…}` or `{"asin":…}`, optional `"dry_run":true`, `"web_search":bool`, `"hints":[…]` | Generates the book's lexicon synchronously through the lexicon step's model (§2.21) and, unless `dry_run`, appends it with its recipe: `201` the stored lexicon (the `GET`'s full, control-token shape), `200` a dry run's (`id`/`created_at`/`created_by` null, `stored:false`). `400` bad body (unknown fields rejected; exactly one of `book_dir`/`asin`); `404` no `book_metadata` row; `409` the ASIN names several book directories; `429` (`Retry-After`) one generation already running; `502` the provider failed or its reply was unusable — a garbled answer (`malformed_response`) included (nothing stored, provider bodies never echoed; unless `dry_run`, the failure is recorded as a `lexicon` pipeline event, §2.21 "Failures", and counted in `/api/v1/status` `lexicons.failedBooks`); `503` token unset, no lexicon endpoint, an invalid lexicon model setting, or no lexicon store; `504` the call timed out |
 | `GET` | `/api/v1/openapi.yaml` | none | — | `200` this API's OpenAPI 3.1 contract (`application/yaml`), served verbatim from bytes embedded in the binary so a deployed instance is self-describing |
 | `*` | `/api/v1/asr/*` | runner bearer | JSON | The ASR runner API — the runner's claim / heartbeat / done / fail / release protocol plus the gpu-arbiter gate's compatibility `resume`, 13 operations under `RUNNER_API_TOKEN`: §2.12.3 |
 
@@ -3539,10 +3570,10 @@ the status code alone, never the body (see Auth):
 |---|---|---|---|
 | `GET` | `/api/v1/asr/info` | — | `200 {"apiVersion":1,"serverVersion":"<build>","schemaVersion":<goose version>,"features":[…]}` — discovery; `features` names the supported route groups: `control`, `heartbeat`, `gpu-parked`, `update-state`, `claim`, `jobs`, `arbiter-resume`. |
 | `GET` | `/api/v1/asr/control` | — | `200 {"paused","runLimit","phase","pendingWork","desiredRunnerVersion","runnerUpdateState","runnerVersion","gpuParked","heartbeatAgeSeconds","desiredRunnerVersionSource"}` — one unlocked read of `runner_control` (missing row → not paused, `runLimit` null, `phase` `"idle"`, versions null; NULL phase → `"idle"`) plus `EXISTS (pending AND attempts < 3)`. `gpuParked` is `runner_gpu_parked` (only a definite `true` means parked); `heartbeatAgeSeconds` is `now() - runner_heartbeat_at` (null = never stamped); `desiredRunnerVersionSource` (added with migration 00021) is `operator`, `follow` or null — who set `desiredRunnerVersion` (§1.4 "Following the server version"), informational. Advisory, like the runner's own reads. |
-| `POST` | `/api/v1/asr/heartbeat` | `{"version":string}` + the optional self-report `{"runner","host","pid","startedAt","gpu","lastError","logTail"}` (§1.12) | `204` — `runner_heartbeat_at = now()`, plus `runner_version` when `version` is non-empty (empty/absent = liveness only). That UPDATE alone decides the response. With `runner` set, the self-report is then upserted into `runner_reports` best-effort: a malformed report is skipped and a failed upsert logged, never turning the `204` into an error (§1.12). |
+| `POST` | `/api/v1/asr/heartbeat` | `{"version":string}` + the optional self-report `{"runner","host","pid","startedAt","gpu","lastError","logTail","appliesLexicons"}` (§1.12) | `204` — `runner_heartbeat_at = now()`, plus `runner_version` when `version` is non-empty (empty/absent = liveness only). That UPDATE alone decides the response. With `runner` set, the self-report is then upserted into `runner_reports` best-effort: a malformed report is skipped and a failed upsert logged, never turning the `204` into an error (§1.12). |
 | `PUT` | `/api/v1/asr/gpu-parked` | `{"parked":bool}` (required) | `204` — `runner_gpu_parked = parked` (§1.4 "Acknowledgement"). |
 | `PUT` | `/api/v1/asr/update-state` | `{"state":"updating"\|"success"\|"failed","error":string\|null,"version"?:string\|null}` | `204` — `runner_update_state`, `runner_update_error` (NUL bytes dropped, truncated to 2000 characters), `runner_update_at = now()`. Any other state, `requested` and `idle` included (the control API's), → `400`. `version` (optional, additive) is the target the transition belongs to: when present the write applies only `WHERE desired_runner_version IS NOT DISTINCT FROM version` and is otherwise a **no-op that still answers `204`** (the target was replaced meanwhile; nothing to retry — §1.4 "Following the server version"); absent or `null` is the legacy unconditional write (older runners). A server that predates the field ignores it (unknown fields are ignored) and writes unconditionally. |
-| `POST` | `/api/v1/asr/claim` | `{"runner"}` | `200 {"job":{"id","filePath","checksum","biasTerms":[string]\|null}\|null,"reason":"claimed"\|"paused"\|"run_limit"\|"empty","resumed":bool}` — the gated claim of §1.4 in **one transaction**: `runner_control` row `FOR UPDATE` (missing → not paused, unlimited); paused → `paused`; a job still `claimed` by this runner is recovered (§1.3 "Claim recovery": under 3 attempts it is returned with `attempts + 1` and `resumed:true`, `run_limit` untouched; at 3 it is failed and the claim continues); `run_limit ≤ 0` → `run_limit`; else the §1.3 claim (`FOR UPDATE SKIP LOCKED`, `attempts < 3`, oldest first) and, only when a row was claimed and the run is bounded, `run_limit - 1`. `biasTerms` is `book_metadata.bias_terms` for the track's directory, as stored (the runner strips/filters), read after the commit, best-effort (error → logged, null). |
+| `POST` | `/api/v1/asr/claim` | `{"runner"}` | `200 {"job":{"id","filePath","checksum","biasTerms":[string]\|null,"lexicon":{"id","asrTerms":[string]}\|null}\|null,"reason":"claimed"\|"paused"\|"run_limit"\|"empty","resumed":bool}` — the gated claim of §1.4 in **one transaction**: `runner_control` row `FOR UPDATE` (missing → not paused, unlimited); paused → `paused`; a job still `claimed` by this runner is recovered (§1.3 "Claim recovery": under 3 attempts it is returned with `attempts + 1` and `resumed:true`, `run_limit` untouched; at 3 it is failed and the claim continues); `run_limit ≤ 0` → `run_limit`; else the §1.3 claim (`FOR UPDATE SKIP LOCKED`, `attempts < 3`, oldest first) and, only when a row was claimed and the run is bounded, `run_limit - 1`. `biasTerms` is `book_metadata.bias_terms` for the track's directory, as stored (the runner strips/filters), read after the commit, best-effort (error → logged, null). `lexicon` is the directory's **current** book lexicon (§2.21; the newest `book_lexicons` row): its `id` and its `asrTerms` (`lexicon.ASRTerms`, ≤ 150 strings — what `GET /api/v1/books/lexicon` serves as `asr_terms`), read after the commit, best-effort (none, error or undecodable terms → null, logged). A runner that boosts with it echoes the `id` as `lexiconId` on complete (§1.2). An older runner ignores the field. |
 | `GET` | `/api/v1/asr/jobs/{id}` | — | `200 {"id","status"}`; `404` unknown job. |
 | `POST` | `/api/v1/asr/jobs/{id}/heartbeat` | `{"runner"}` | `204` stamped (`updated_at = now()` guarded on `status='claimed' AND claimed_by`); **`409 {"error":"claim lost"}`** when nothing matched. |
 | `POST` | `/api/v1/asr/jobs/{id}/complete` | see below | `200 {"status":"done","alreadyDone":bool,"metricsWritten":bool}`; **`409`** claim lost. |
@@ -3555,7 +3586,12 @@ the status code alone, never the body (see Auth):
 non-empty), "durationSeconds" (required),
 "speakerCount"|null, "segments" (required, a JSON array stored verbatim as
 jsonb), "rawText", "embeddedAsin"|null, "asrModelSha256"|null,
-"asrRunnerVersion"|null, "asrParams" (object|null), "metrics" (object|null)}`.
+"asrRunnerVersion"|null, "asrParams" (object|null), "metrics" (object|null),
+"lexiconId" (integer|null, optional)}`. `lexiconId` is the claim's
+`lexicon.id` when the runner word-boosted with that lexicon's terms, else
+null or absent; the `INSERT` keeps it when it is a lexicon of the job's book
+directory (any version), else stores NULL and logs a warning — never a
+rejection (§1.2 `lexicon_id`).
 **U+0000 is dropped** before the write, from every text field (`rawText`,
 `language`, `modelName`, the provenance and metrics strings) and from every
 string — values and object keys — inside `segments`, `asrParams` and the
@@ -7357,8 +7393,9 @@ oracle name list lifted name recall from ~37 % to ~80 %
 (jedwards1230/earmark#240). `book_metadata.bias_terms` (§1.6) holds only
 author, narrator, series and title tokens. The **lexicon step** asks a model
 for the list from what earmark already knows about the book and stores it.
-The runner consuming it is a later change; this section is the producer and
-the list the runner will read ("ASR terms" below).
+The runner consuming it is a later change; this section is the producer, the
+list the runner will read ("ASR terms" below), and the bookkeeping that keeps
+the gap visible ("Coverage" below).
 
 **Driver** (`internal/lexicon`). The LiteLLM driver (`lexicon.LiteLLM`) turns
 a `Request` into a `Lexicon` — `Generate(ctx, Request) (Lexicon, error)` — and
@@ -7466,6 +7503,22 @@ a string (150 strings ≈ 600 tokens per 20-minute audio window). A GPU A/B (60
 vs 150 on Nemotron) is pending in the bench's Gate 0; the cap is revisited
 with its result.
 
+**How the runner uses it.** The claim carries the book's current lexicon
+(`job.lexicon: {id, asrTerms}`, §2.12.3), so the runner needs no extra call.
+With `ASR_BIASING_ENABLED` on and a provider that biases, the runner boosts
+with `asrTerms` when the claim has a lexicon and falls back to
+`book_metadata.bias_terms` only when it has none — the lexicon replaces the
+bias terms, never merges with them. NeMo word boosting splits the lexicon's
+`asrTerms` into single words, deduplicated case-insensitively in first-seen
+order (the bench: raw phrases 5.8 % WER, split words 3.2 %); `bias_terms`
+fallback terms are sent whole, as before. The split is the NeMo provider's,
+not the list's, and it keys off the terms' source passed with them
+(`transcribe(audio, bias_terms, bias_source)`). The run's caps (`capsApplied.context_biasing`,
+`capsSkippedReason` naming "lexicon terms" or "bias terms") say which source
+was used. The runner sends `lexiconId` on complete only when
+`context_biasing` was applied with the lexicon's terms; with biasing off
+nothing changes — no terms, `lexiconId` null, the same transcript as before.
+
 **Prompt `lexicon@v1`.** The system prompt asks for the proper nouns and
 invented or unusual words a listener hears in *this* book — characters,
 places, peoples and factions, ships, creatures, artefacts, titles, languages,
@@ -7546,6 +7599,57 @@ event (§1.7) naming the book in `detail.book_dir`, with the error class as
 run's failure is only returned to its caller. The newest failure per book is
 an index read (`pipeline_events_lexicon_idx`).
 
+**Coverage** (migrations 26 and 27; `db.LexiconCoverage`). No silent fail-open: a
+book transcribed without its lexicon is flagged for a redo, visibly. Each
+transcript records the lexicon it was biased with (`transcripts.lexicon_id`,
+§1.2 — NULL = none; the runner echoes the claim's lexicon id when it boosted
+with it, and the server keeps it when it is one of the book's lexicons), and
+a failed generation is a `lexicon` / `error` pipeline event ("Failures"
+above). Every book with a transcript, a stored lexicon or a recorded failure
+is classified, worst first:
+
+| State | When |
+|---|---|
+| `failed` | its newest failure event is newer than its current lexicon (or it has none) |
+| `no_lexicon` | it has transcripts and no stored lexicon |
+| `redo` | it has a current lexicon and ≥ 1 transcript whose `lexicon_id` is NULL or another lexicon's, **and a runner applies lexicons** |
+| `not_applied` | the same, but **no runner applies lexicons**: a requeue would transcribe it without the lexicon again |
+| `ok` | otherwise (every transcript carries the current lexicon, or there are none yet) |
+
+**The gate** (`runnerAppliesLexicons`). A runner applies lexicons when its
+self-report says so (`appliesLexicons`, `runner_reports.applies_lexicons`,
+§1.12; the Python runner reports `ASR_BIASING_ENABLED`). The gate is open
+while any runner that applies lexicons reported within the last **7 days**
+(`db.LexiconRunnerWindow`), read in the same snapshot as the counts. A runner
+that only stopped for a day or a deploy keeps it open; one switched off or
+gone for a week closes it. While it is closed, a book whose transcripts
+predate its lexicon is `not_applied` — counted in `notAppliedBooks`, never in
+`redoBooks` / `redoTranscripts`, and not listed as needing work — so nothing
+invites requeues that cannot help. The read is aggregates only,
+in one read-only snapshot under a 10 s statement timeout: `(file_path,
+lexicon_id)` from `transcripts_lexicon_coverage_idx` (index-only; one book's
+read first cuts the raw paths to the byte range under `<book_dir>/`, then
+matches the derived directory exactly, so sub-directories and sibling names
+are excluded), one `(book_dir, id, created_at)` per lexicon row, the newest failure per book from the partial
+`pipeline_events_lexicon_idx`; no transcript text, terms or event detail
+beyond its `book_dir`. `GET /api/v1/status` carries the counts as `lexicons`
+— `{enabled, runnerAppliesLexicons, books, withLexicon, noLexicon, redoBooks,
+redoTranscripts, notAppliedBooks, failedBooks}` (the counters overlap: a
+failed book can also need a redo; `redoBooks` and `notAppliedBooks` never
+both count, the gate picks one). The
+block is always present: `enabled:false` when the lexicon step is off (no
+`AI_ROLES.lexicon`, no lexicon model setting) — the counts are still read,
+since books transcribed without a lexicon matter either way — and the counts
+are `null` when this server keeps no lexicons or the read failed. `earmark
+lexicon status` lists the books that need work with the reason (`--json`
+adds `needing_work`, the whole worklist's length, plus
+`runner_applies_lexicons` and `not_applied_books`; the text says when
+`--limit` cut it, and with the gate closed names the not-applied count and why
+they are not listed). `--book` shows one book in any state, `not_applied`
+included; the directory is trimmed and cleaned (`db.CleanBookDir`: a trailing
+or doubled slash names the same book) and must be absolute — a relative path
+or `/` is an error, never an empty answer.
+
 **API** (§2.12): `POST /api/v1/books/lexicon` (control token, fails closed) —
 synchronous, one generation at a time (`429` while one runs); `GET
 /api/v1/books/lexicon?book_dir=…|asin=…` (open: the terms, `asr_terms` and the
@@ -7558,6 +7662,7 @@ earmark lexicon draft --title T --author A [--author B] [--narrator N] [--series
                       [--description-file F|-] [--chapters-file F] [--hint H]... [--web-search] [--search-context-size medium] \
                       --endpoint-url URL --model M [--api-key-env VAR] [--max-terms 150] [--max-tokens 16384] \
                       [--reasoning-effort E] [--timeout 5m] [--retries 2]
+earmark lexicon status [--book <book_dir>] [--json] [--limit 50]   # read-only: counts + books needing work, worst first
 ```
 
 `generate` and `draft` print the lexicon with `dropped` and `asr_terms`, and

@@ -44,6 +44,7 @@ confidence (CONTRACT §2.21). The ASR runner can bias toward that list.
             lexicon step (AI_ROLES.lexicon / earmark models set lexicon);
             a dry run unless --yes, which stores it in book_lexicons.
   draft     no database: the book and the endpoint come from flags.
+  status    which books need a lexicon, or a redo with theirs.
 
 generate and draft print the lexicon as JSON on stdout (with asr_terms, the
 cleaned list the ASR gets); diagnostics go to stderr.`,
@@ -103,7 +104,8 @@ func init() {
 	_ = generateCmd.MarkFlagRequired("book")
 
 	initDraftFlags()
-	LexiconCmd.AddCommand(generateCmd, draftCmd)
+	initStatusFlags()
+	LexiconCmd.AddCommand(generateCmd, draftCmd, statusCmd)
 }
 
 // Output is what both subcommands print: the lexicon, flattened, plus where

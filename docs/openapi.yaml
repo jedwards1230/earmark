@@ -700,6 +700,11 @@ paths:
         a bounded `run_limit` only when a job was claimed. No job →
         `reason: empty`. `biasTerms` is the book's `book_metadata.bias_terms`
         as stored, read after the commit; null when absent or unreadable.
+        `lexicon` is the book's current lexicon (CONTRACT §2.21 "ASR terms"),
+        also read after the commit: its id and `asrTerms`, the same list
+        `GET /api/v1/books/lexicon` serves; null when the book has none or it
+        is unreadable. A runner that boosts uses `asrTerms` in place of
+        `biasTerms`, and reports `lexiconId` on complete.
       security:
         - runnerBearer: []
       requestBody:
@@ -715,7 +720,7 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/ASRClaimResponse" }
               example:
-                job: { id: "3f1c9a52-6a0e-4a43-9a43-0d2a4f7d9b10", filePath: "/books/Author/Title/01.m4b", checksum: "9f86d0…", biasTerms: ["Muad'Dib"] }
+                job: { id: "3f1c9a52-6a0e-4a43-9a43-0d2a4f7d9b10", filePath: "/books/Author/Title/01.m4b", checksum: "9f86d0…", biasTerms: ["Muad'Dib"], lexicon: { id: 12, asrTerms: ["Muad'Dib", "Usul", "Chani"] } }
                 reason: claimed
                 resumed: false
         "400": { $ref: "#/components/responses/ASRBadRequest" }
@@ -1360,11 +1365,32 @@ components:
             The job id (UUID).
           format: uuid
           type: string
+        lexicon:
+          description: |
+            The book's current lexicon (CONTRACT §2.21 "ASR terms"): its `book_lexicons.id` and `asrTerms`, the
+            cleaned, capped biasing list (at most 150 strings, aliases counted). `null` when the book has none
+            or its stored terms are unreadable.
+          properties:
+            asrTerms:
+              items:
+                type: string
+              type:
+                - array
+                - "null"
+            id:
+              type: integer
+          required:
+            - id
+            - asrTerms
+          type:
+            - object
+            - "null"
       required:
         - id
         - filePath
         - checksum
         - biasTerms
+        - lexicon
       type: object
     ASRCompleteRequest:
       description: |
@@ -1407,6 +1433,15 @@ components:
           description: |
             Detected language (`transcripts.language`). Required, non-empty.
           type: string
+        lexiconId:
+          description: |
+            The claim's `lexicon.id`, sent only when word-boosting actually ran with that lexicon's terms; `null`
+            or absent otherwise (an older runner omits it). Stored in `transcripts.lexicon_id` when it is a lexicon
+            of the job's book (any version; an older one counts as stale in coverage); another book's or an
+            unknown id is stored as NULL and logged, never refused (CONTRACT §1.2).
+          type:
+            - integer
+            - "null"
         metrics:
           description: |
             The run_metrics slice; absent or null writes no metrics.
@@ -1573,6 +1608,13 @@ components:
       description: |
         Liveness heartbeat. An absent or empty `version` stamps liveness only.
       properties:
+        appliesLexicons:
+          description: |
+            The runner boosts with book lexicons (`ASR_BIASING_ENABLED` on). Stored with the self-report; the
+            lexicon coverage's redo gate (CONTRACT §2.21 "Coverage"). Absent or null reads as false.
+          type:
+            - boolean
+            - "null"
         gpu:
           oneOf:
             - $ref: '#/components/schemas/RunnerGPU'
@@ -2615,6 +2657,10 @@ components:
       properties:
         ageSeconds:
           type: number
+        appliesLexicons:
+          type:
+            - boolean
+            - "null"
         gpu:
           oneOf:
             - $ref: '#/components/schemas/RunnerGPU'
@@ -2656,11 +2702,16 @@ components:
         - gpu
         - lastError
         - logTailCount
+        - appliesLexicons
       type: object
     RunnerReportDetail:
       properties:
         ageSeconds:
           type: number
+        appliesLexicons:
+          type:
+            - boolean
+            - "null"
         gpu:
           oneOf:
             - $ref: '#/components/schemas/RunnerGPU'
@@ -2709,6 +2760,7 @@ components:
         - lastError
         - logTailCount
         - logTail
+        - appliesLexicons
       type: object
     RunnerUpdate:
       description: |
@@ -2876,6 +2928,55 @@ components:
           description: UTC RFC 3339 heartbeat timestamp. Omitted when never seen.
           format: date-time
           type: string
+        lexicons:
+          description: |
+            Book lexicon coverage (CONTRACT §2.21 "Coverage"). Always present: `enabled` is false when the lexicon step is off (no `AI_ROLES.lexicon`, no lexicon model setting), and the counts are still read. `books` has a transcript, a stored lexicon or a recorded failure; `withLexicon` has a stored lexicon; `noLexicon` has transcripts and none; `redoBooks` has a lexicon and transcripts made without it (`redoTranscripts` of them in all) while a runner applies lexicons; `notAppliedBooks` are the same books while none does (`runnerAppliesLexicons` false: no runner reported `appliesLexicons` in the last 7 days), when `redoBooks` and `redoTranscripts` are 0 since a requeue would transcribe without the lexicon again; `failedBooks` had its newest generation fail. The counters overlap. Every count is null when this server keeps no lexicons (the demo keeps a fixture) or the read failed.
+          properties:
+            books:
+              type:
+                - integer
+                - "null"
+            enabled:
+              type: boolean
+            failedBooks:
+              type:
+                - integer
+                - "null"
+            noLexicon:
+              type:
+                - integer
+                - "null"
+            notAppliedBooks:
+              type:
+                - integer
+                - "null"
+            redoBooks:
+              type:
+                - integer
+                - "null"
+            redoTranscripts:
+              type:
+                - integer
+                - "null"
+            runnerAppliesLexicons:
+              type:
+                - boolean
+                - "null"
+            withLexicon:
+              type:
+                - integer
+                - "null"
+          required:
+            - enabled
+            - runnerAppliesLexicons
+            - books
+            - withLexicon
+            - noLexicon
+            - redoBooks
+            - redoTranscripts
+            - notAppliedBooks
+            - failedBooks
+          type: object
         paused:
           type: boolean
         pending:
@@ -2957,6 +3058,7 @@ components:
         - gateways
         - pipeline
         - runnerReports
+        - lexicons
       type: object
     StepRun:
       properties:

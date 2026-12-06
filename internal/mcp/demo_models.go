@@ -110,7 +110,10 @@ var demoAIEndpoints = []config.AIEndpoint{
 		BaseURL: "http://llm-gateway.demo:4000", Model: demoJevModel, Gateway: "litellm"},
 }
 
-var demoAIRoles = &config.AIRoles{Embeddings: "litellm-embed", Eval: "litellm-judge", Decide: "litellm-jev", Scan: "litellm-jev"}
+// The lexicon step (CONTRACT §2.21) shares the judge's chat endpoint, so the
+// status lexicons block reads enabled (the empty scenario binds no roles).
+var demoAIRoles = &config.AIRoles{Embeddings: "litellm-embed", Eval: "litellm-judge", Decide: "litellm-jev", Scan: "litellm-jev",
+	Lexicon: "litellm-judge"}
 
 // demoLegacyEndpoints is the empty scenario's registry: what LoadConfig
 // synthesizes from the deprecated EMBEDDINGS_* vars on a fresh install.

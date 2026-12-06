@@ -300,6 +300,17 @@ type ClaimedJob struct {
 	// stored (the runner strips and filters). nil when there is no row, the
 	// column is NULL, or the lookup failed.
 	BiasTerms []string
+	// Lexicon is the book's current lexicon (CONTRACT §2.21 "ASR terms"): nil
+	// when it has none or the lookup failed.
+	Lexicon *ClaimedLexicon
+}
+
+// ClaimedLexicon is the book's current lexicon as the claim reads it: its id
+// and its stored terms (book_lexicons.terms, a JSON array; internal/mcp turns
+// them into asr_terms).
+type ClaimedLexicon struct {
+	ID    int64
+	Terms []byte
 }
 
 // ClaimResult is ClaimJob's outcome: Job is set exactly when Reason is
@@ -352,8 +363,8 @@ const claimSQL = `
 //  4. claim one pending job and — only when a row was claimed and the run is
 //     bounded — decrement run_limit.
 //
-// A missing control row is not paused and unlimited. The book's bias terms are
-// read after the commit, best-effort.
+// A missing control row is not paused and unlimited. The book's bias terms and
+// current lexicon are read after the commit, best-effort.
 func (db *DB) ClaimJob(ctx context.Context, runner string) (ClaimResult, error) {
 	tx, err := db.pool.Begin(ctx)
 	if err != nil {
@@ -386,6 +397,7 @@ func (db *DB) ClaimJob(ctx context.Context, runner string) (ClaimResult, error) 
 			return ClaimResult{}, fmt.Errorf("claim: commit resume: %w", err)
 		}
 		resumed.BiasTerms = db.bookBiasTerms(ctx, resumed.FilePath)
+		resumed.Lexicon = db.bookLexicon(ctx, resumed.FilePath)
 		return ClaimResult{Job: resumed, Reason: ClaimClaimed, Resumed: true}, nil
 	}
 
@@ -415,6 +427,7 @@ func (db *DB) ClaimJob(ctx context.Context, runner string) (ClaimResult, error) 
 		return ClaimResult{Reason: ClaimEmpty}, nil
 	}
 	job.BiasTerms = db.bookBiasTerms(ctx, job.FilePath)
+	job.Lexicon = db.bookLexicon(ctx, job.FilePath)
 	return ClaimResult{Job: &job, Reason: ClaimClaimed}, nil
 }
 
@@ -479,6 +492,25 @@ func (db *DB) bookBiasTerms(ctx context.Context, filePath string) []string {
 	return terms
 }
 
+// bookLexicon is the claim's lexicon read: the newest book_lexicons row of the
+// track's parent directory (one row, book_lexicons_book_dir_idx). Best-effort,
+// like bookBiasTerms: an error is logged and reads as no lexicon, so the job
+// falls back to the bias terms rather than not running.
+func (db *DB) bookLexicon(ctx context.Context, filePath string) *ClaimedLexicon {
+	var l ClaimedLexicon
+	err := db.pool.QueryRow(ctx,
+		`SELECT id, terms FROM book_lexicons WHERE book_dir = $1 ORDER BY id DESC LIMIT 1`,
+		path.Dir(filePath)).Scan(&l.ID, &l.Terms)
+	if err != nil {
+		if !errors.Is(err, pgx.ErrNoRows) {
+			db.log.Warn("book lexicon lookup failed; job proceeds without it",
+				"book_dir", path.Dir(filePath), "error", err)
+		}
+		return nil
+	}
+	return &l
+}
+
 // JobHeartbeat keeps a claimed job fresh against the stale sweep (_heartbeat,
 // CONTRACT §1.3 "Heartbeat"), guarded on the caller's claim. false = the row
 // is no longer claimed by runner (claim lost).
@@ -514,6 +546,10 @@ type TranscriptResult struct {
 	// Metrics is the runner's run_metrics slice (CONTRACT §1.5); nil writes
 	// nothing.
 	Metrics *RunnerMetrics
+	// LexiconID is the lexicon the runner boosted with (CONTRACT §2.21
+	// "Coverage"); nil when it applied none. CompleteJob stores it only when
+	// it is one of the book's lexicons (any version), else NULL.
+	LexiconID *int64
 }
 
 // RunnerMetrics is the runner-owned slice of run_metrics (CONTRACT §1.5
@@ -650,17 +686,18 @@ func (db *DB) CompleteJob(ctx context.Context, jobID string, r TranscriptResult)
 		return CompleteResult{}, fmt.Errorf("complete: lock job: %w", err)
 	}
 
-	if _, err := tx.Exec(ctx, `
-		INSERT INTO transcripts
-		    (job_id, file_path, checksum, language, duration_seconds,
-		     speaker_count, segments, raw_text, model_name,
-		     embedded_asin, asr_model_sha256, asr_runner_version, asr_params)
-		VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, $9, $10, $11, $12, $13::jsonb)
-		ON CONFLICT (job_id) DO NOTHING`,
+	var lexiconID *int64
+	err = tx.QueryRow(ctx, insertTranscriptSQL,
 		jobID, filePath, checksum, r.Language, r.DurationSeconds,
 		r.SpeakerCount, r.Segments, r.RawText, r.ModelName,
-		r.EmbeddedASIN, r.ASRModelSHA256, r.ASRRunnerVersion, r.ASRParams); err != nil {
+		r.EmbeddedASIN, r.ASRModelSHA256, r.ASRRunnerVersion, r.ASRParams,
+		path.Dir(filePath), r.LexiconID).Scan(&lexiconID)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) { // no row: ON CONFLICT, the transcript exists
 		return CompleteResult{}, fmt.Errorf("complete: insert transcript: %w", err)
+	}
+	if err == nil && r.LexiconID != nil && lexiconID == nil {
+		db.log.Warn("complete: lexiconId is not a lexicon of this book; transcript stored with NULL",
+			"job_id", jobID, "lexicon_id", *r.LexiconID, "book_dir", path.Dir(filePath))
 	}
 	tag, err := tx.Exec(ctx, `
 		UPDATE transcription_jobs
@@ -683,6 +720,23 @@ func (db *DB) CompleteJob(ctx context.Context, jobID string, r TranscriptResult)
 	}
 	return res, nil
 }
+
+// insertTranscriptSQL is CompleteJob's transcript INSERT. lexicon_id ($15) is
+// kept when it names a lexicon of the track's book directory ($14), any
+// version: a lexicon regenerated mid-job leaves the transcript recording the
+// one it was made with, and coverage counts it stale against the current one.
+// Another book's id or an unknown one is stored as NULL, never refused — that
+// would lose a finished transcript — and the caller logs it (CONTRACT §1.2).
+// RETURNING the stored value; no row on ON CONFLICT.
+const insertTranscriptSQL = `
+	INSERT INTO transcripts
+	    (job_id, file_path, checksum, language, duration_seconds,
+	     speaker_count, segments, raw_text, model_name,
+	     embedded_asin, asr_model_sha256, asr_runner_version, asr_params, lexicon_id)
+	VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, $9, $10, $11, $12, $13::jsonb,
+	        (SELECT id FROM book_lexicons WHERE id = $15::bigint AND book_dir = $14::text))
+	ON CONFLICT (job_id) DO NOTHING
+	RETURNING lexicon_id`
 
 // upsertMetricsSavepoint runs the metrics upsert inside a savepoint of tx and
 // rolls back to it on failure, leaving tx usable. Reports success.
