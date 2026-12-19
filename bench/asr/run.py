@@ -6,7 +6,8 @@
         [--window 300] [--batch 4] [--bias none|names] [--bias-top 60]
 
 Writes ``<out>/<tag>/<clip>.json`` ({text, audio_sec, wall_sec, windows}; nemotron adds
-``words`` and ``window_meta``, one {finish_reason, usage} per window) and
+``words`` and ``window_meta``, one {finish_reason, usage} per window; a nemotron request
+that outlasts --request-timeout is abandoned and sent again) and
 ``<out>/<tag>/run.json`` (model, revision, params, torch/CUDA, peak VRAM). A clip
 whose result already exists is skipped, so an interrupted run resumes.
 
@@ -209,6 +210,45 @@ def parse_reply(reply: dict, counter: Any = None) -> tuple[str, list[list[Any]],
         counter.word_times += 1  # native CTC word timestamps came back
     meta = {"finish_reason": choice.get("finish_reason"), "usage": reply.get("usage")}
     return choice["message"]["content"].strip(), words, meta
+
+
+def request_deadline(audio_sec: float, timeout: float | None = None) -> float:
+    """Seconds one nemo-speech request may take before it is abandoned and sent again.
+
+    ``timeout`` > 0 overrides. The default is about ten times the measured latency
+    (2026-12-19, desktop-2, 4 concurrent requests: 1.3 s for a 120 s window, 3.4 s
+    for 300 s, 14 s for 1,200 s) plus 30 s of slack for a busy server.
+    """
+    if timeout and timeout > 0:
+        return float(timeout)
+    return 30.0 + 0.1 * audio_sec
+
+
+def post_json(url: str, body: dict, deadline: float, attempts: int = 3, counter: Any = None) -> dict:
+    """POST ``body`` and return the JSON reply, abandoning a request after ``deadline``
+    seconds and sending it again, ``attempts`` times in all (2026-12-19: one 120 s
+    window hung until the old one-hour timeout). An HTTP error is not retried."""
+    import urllib.error
+    import urllib.request
+
+    data = json.dumps(body).encode()
+    attempts = max(1, attempts or 1)
+    for attempt in range(1, attempts + 1):
+        req = urllib.request.Request(url, data=data, method="POST",
+                                     headers={"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=deadline) as r:
+                return json.loads(r.read())
+        except urllib.error.HTTPError as e:
+            raise RuntimeError(f"nemo-speech {e.code}: {e.read()[:500]!r}") from e
+        except (TimeoutError, urllib.error.URLError, ConnectionError) as e:
+            if counter is not None:
+                counter.timeouts = getattr(counter, "timeouts", 0) + 1
+            print(f"nemo-speech request failed ({e!r}), deadline {deadline:.0f} s, "
+                  f"attempt {attempt}/{attempts}", file=sys.stderr, flush=True)
+            if attempt == attempts:
+                raise RuntimeError(f"nemo-speech: no reply in {attempts} attempts") from e
+    raise AssertionError("unreachable")
 
 
 class Backend:
@@ -435,8 +475,6 @@ class NemotronBackend(Backend):
     def _one(self, audio: Any, terms: list[str]) -> tuple[str, list[list[Any]], dict[str, Any]]:
         import base64
         import io
-        import urllib.error
-        import urllib.request
         import wave
 
         import numpy as np
@@ -459,14 +497,9 @@ class NemotronBackend(Backend):
             body["temperature"] = self.args.temperature
         if self.args.seed is not None:
             body["seed"] = self.args.seed
-        req = urllib.request.Request(self.args.server.rstrip("/") + "/v1/chat/completions",
-                                     data=json.dumps(body).encode(), method="POST",
-                                     headers={"Content-Type": "application/json"})
-        try:
-            with urllib.request.urlopen(req, timeout=3600) as r:
-                reply = json.loads(r.read())
-        except urllib.error.HTTPError as e:
-            raise RuntimeError(f"nemo-speech {e.code}: {e.read()[:500]!r}") from e
+        deadline = request_deadline(len(audio) / SAMPLE_RATE, getattr(self.args, "request_timeout", None))
+        reply = post_json(self.args.server.rstrip("/") + "/v1/chat/completions", body, deadline,
+                          getattr(self.args, "request_attempts", 3), self)
         return parse_reply(reply, self)
 
     def transcribe(self, audios: list[Any], terms: list[str]) -> list[str]:
@@ -489,6 +522,7 @@ class NemotronBackend(Backend):
         return {"peak_card_used_mib": self._peak, "server": self.args.server,
                 "server_model_id": getattr(self, "model_id", None),
                 "windows_with_word_times": getattr(self, "word_times", 0),
+                "request_timeouts": getattr(self, "timeouts", 0),
                 "note": "VRAM is nvidia-smi memory.used for the whole card"}
 
 
@@ -526,6 +560,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--instruction", help=f"nemotron: instruction text (default {NemotronBackend.instruction!r})")
     ap.add_argument("--temperature", type=float, help="nemotron: sampling temperature (default: greedy)")
     ap.add_argument("--seed", type=int, help="nemotron: sampling seed")
+    ap.add_argument("--request-timeout", type=float, default=0.0,
+                    help="nemotron: seconds before a request is abandoned and resent "
+                         "(default 30 + 0.1 x window seconds)")
+    ap.add_argument("--request-attempts", type=int, default=3,
+                    help="nemotron: tries per window before the run fails")
     args = ap.parse_args(argv)
 
     man = json.loads(args.manifest.read_text(encoding="utf-8"))
@@ -589,7 +628,8 @@ def main(argv: list[str] | None = None) -> int:
                    "lexicon_words": args.lexicon_words if args.bias == "lexicon" else None,
                    "lexicon_aliases": args.lexicon_aliases if args.bias == "lexicon" else None,
                    "bias_alpha": args.bias_alpha if args.backend == "nemo" and args.bias != "none" else None,
-                   **({"instruction": args.instruction, "temperature": args.temperature, "seed": args.seed}
+                   **({"instruction": args.instruction, "temperature": args.temperature, "seed": args.seed,
+                       "request_timeout": args.request_timeout, "request_attempts": args.request_attempts}
                       if args.backend == "nemotron" else {})},
         "load_sec": round(load_sec, 1), **backend.device_info(),
         "python": sys.version.split()[0], "os": platform.platform(),

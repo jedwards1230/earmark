@@ -44,7 +44,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
-from align import DEL, INS, OK, align, char_distance, levenshtein_ops
+from align import INS, align, char_distance, dropped_spans
 from prepare import cut, silences
 from textnorm import name_key, norm_words
 
@@ -310,50 +310,10 @@ def hyp_window(i: int, j: int, r2h: dict[int, int], ins_after: dict[int, list[in
 
 
 def dropped_runs(al, ref: list[str], hyp: list[str]) -> list[int]:
-    """Lengths of every run of production words the candidate is missing.
-
-    Inside the anchored range a run is consecutive deletions. The aligner leaves
-    production words before the first anchor and after the last out of
-    ``al.ops``; there, the unanchored head (and tail) of both sides are aligned
-    word by word, and a run is consecutive production words with no exact match
-    (deleted or substituted). Without an anchor nothing vouches for a
-    substitution, so a window that came back as invented text, or a transcript
-    that stops early, counts as dropped; matching edge words do not. An edge
-    where under half the production words match exactly is one run as a whole:
-    unrelated text still pairs up common words ("the", "and") by chance, and
-    those would otherwise split a hallucinated window into short pieces.
-    """
-    def edge(r: list[str], h: list[str], r0: int, h0: int) -> list[int]:
-        ops = levenshtein_ops(r, h, r0, h0)
-        if 2 * sum(op.kind == OK for op in ops) < len(r):
-            return [len(r)] if r else []
-        runs, run = [], 0
-        for op in ops:
-            if op.kind == INS:
-                continue
-            if op.kind == OK:
-                if run:
-                    runs.append(run)
-                run = 0
-            else:
-                run += 1
-        return runs + ([run] if run else [])
-
-    if not al.ops:  # no anchor at all: the whole track is unvouched for
-        return edge(list(ref), list(hyp), 0, 0)
-    runs = edge(ref[:al.ref_start], hyp[:al.hyp_head], 0, 0)
-    run = 0
-    for op in al.ops:
-        if op.kind == DEL:
-            run += 1
-        else:
-            if run:
-                runs.append(run)
-            run = 0
-    if run:
-        runs.append(run)
-    h_end = len(hyp) - al.hyp_tail
-    return runs + edge(ref[al.ref_end:], hyp[h_end:], al.ref_end, h_end)
+    """Lengths of every run of production words the candidate is missing
+    (``align.dropped_spans``: deletions inside the anchors, unmatched words at
+    the unanchored edges)."""
+    return [e - s for s, e in dropped_spans(al, ref, hyp)]
 
 
 def near(a: str, b: str) -> bool:
@@ -368,6 +328,10 @@ def score_arm(work: Path, arm: str | None, spec: dict) -> dict:
     content = {"tracks": 0, "prod_words": 0, "hyp_words": 0, "longest_del_run": 0,
                "del_runs_ge20": 0, "del_runs_ge20_at": [], "ratio_out_of_band": [], "unaligned_frac": [],
                "coarse_gaps": []}
+    # Drop guard (guard.py): what the pass leans on. Filled words are production's own,
+    # so a guarded arm's P3 says little without them.
+    guard = {"tracks": 0, "words": 0, "filled_words": 0, "fills": 0, "flags": 0, "clips": 0,
+             "retry_ok": 0, "tries": 0, "unresolved": 0, "unverified": 0, "filled_at": []}
     missing: list[str] = []            # manifest clips with no result file for this arm
     misses: list[dict] = []
     book_rules: dict[str, list[dict]] = defaultdict(list)
@@ -387,7 +351,17 @@ def score_arm(work: Path, arm: str | None, spec: dict) -> dict:
             if not hp.exists():
                 missing.append(c["id"])
                 continue
-            htoks = keys(json.loads(hp.read_text())["text"])
+            res = json.loads(hp.read_text())
+            htoks = keys(res["text"])
+            g = res.get("guard")
+            if g:
+                guard["tracks"] += 1
+                guard["words"] += g["words"]
+                guard["filled_words"] += g["filled_words"]
+                for k in ("fills", "flags", "clips", "retry_ok", "tries", "unresolved", "unverified"):
+                    guard[k] += g["counts"][k]
+                if g["filled_words"]:
+                    guard["filled_at"].append([c["id"], g["filled_words"]])
         al = align(ptoks, htoks)
         r2h, ins_after = ref_to_hyp(al.ops)
 
@@ -487,6 +461,7 @@ def score_arm(work: Path, arm: str | None, spec: dict) -> dict:
         "consistency": {"pooled": round(tot_exact / tot_all, 4) if tot_all else None,
                         "names": dict(sorted(cons.items()))},
         "content": content,
+        "guard": guard if guard["tracks"] else None,
         "missing_clips": missing,
         "misses": misses,
     }
@@ -524,6 +499,12 @@ def verdict_text(v: dict | None, missing: list[str]) -> str:
     return "FAIL " + " ".join(failed)
 
 
+def fills_text(g: dict | None) -> str:
+    if not g:
+        return "-"
+    return f"{g['filled_words']} ({100 * g['filled_words'] / max(1, g['words']):.2f}%, {g['fills']} spans)"
+
+
 def cmd_score(args: argparse.Namespace) -> int:
     work = args.work
     spec = json.loads((work / "manifest.json").read_text(encoding="utf-8"))
@@ -548,8 +529,8 @@ def cmd_score(args: argparse.Namespace) -> int:
 
     lines = ["# Gate 0 — weak-label fantasy check", "", "```", CRITERIA, "```", "",
              ("| Arm | Strict sites fixed | Name sites | Book-wide sites fixed | Name consistency "
-              "| Longest dropped run | Words vs prod | Verdict |"),
-             "|---|---|---|---|---|---|---|---|"]
+              "| Longest dropped run | Words vs prod | Filled from prod | Verdict |"),
+             "|---|---|---|---|---|---|---|---|---|"]
     for a in [prod, *arms]:
         s, b, c = a["sites"]["strict"], a["sites"]["book"], a["content"]
         v = a.get("verdict")
@@ -557,7 +538,11 @@ def cmd_score(args: argparse.Namespace) -> int:
             f"| {a['arm']} | {pct(s['fixed'])} of {s['n']} | {pct(s['name_fixed'])} of {s['name_n']} "
             f"| {pct(b['fixed'])} of {b['n']} | {pct(a['consistency']['pooled'])} "
             f"| {c['longest_del_run']} | {c['hyp_words'] / max(1, c['prod_words']):.3f} "
-            f"| {verdict_text(v, a['missing_clips'])} |")
+            f"| {fills_text(a.get('guard'))} | {verdict_text(v, a['missing_clips'])} |")
+    if any(a.get("guard") for a in arms):
+        lines += ["", ("Filled from prod: words the drop guard (guard.py) copied from production "
+                       "where Nemotron's retries failed, and the spans filled. Those words are "
+                       "production's by construction, so read a guarded arm's P3 next to them.")]
     if any("judge-names" in a["arm"] and "heldout" not in a["arm"] for a in arms):
         lines += ["", ("judge-names arms are biased with the very fixes the strict sites come "
                   "from: their P1 is an upper bound. Read judge-names-heldout for the estimate.")]
@@ -572,6 +557,13 @@ def cmd_score(args: argparse.Namespace) -> int:
         if a["missing_clips"]:
             lines += ["", f"Missing results ({len(a['missing_clips'])} of {len(spec['clips'])} "
                           "clips, scored without them): " + ", ".join(a["missing_clips"])]
+        g = a.get("guard")
+        if g:
+            lines += ["", (f"Drop guard: {g['flags']} flags, {g['clips']} retry clips, {g['retry_ok']} "
+                           f"fixed by a retry ({g['tries']} tries), {g['fills']} fills "
+                           f"({g['filled_words']} words), {g['unresolved']} unresolved, "
+                           f"{g['unverified']} unverified inserts. Filled tracks: "
+                           + (", ".join(f"{cid} ({n})" for cid, n in g["filled_at"]) or "none"))]
         if a["content"]["coarse_gaps"]:
             lines += ["", "Coarse alignment gaps (paired by position, approximate): "
                       + ", ".join(f"{cid} ({n})" for cid, n in a["content"]["coarse_gaps"])]

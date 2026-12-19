@@ -14,10 +14,11 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import gate0
+import guard
 import score
-from align import DEL, INS, OK, SUB, align, char_distance, levenshtein_ops
+from align import DEL, INS, OK, SUB, align, char_distance, dropped_spans, levenshtein_ops
 from gate0 import judge_lexicon, judge_term
-from run import asr_terms, clean_entry, parse_reply, plan_windows
+from run import asr_terms, clean_entry, parse_reply, plan_windows, post_json, request_deadline
 from textnorm import (
     extract_names,
     name_forms,
@@ -177,6 +178,7 @@ class Gate0Tests(unittest.TestCase):
         # invents text instead of the last 60 words.
         hyp = ref[40:120] + ref[145:240] + [f"x{i}" for i in range(70)]
         self.assertEqual(gate0.dropped_runs(align(ref, hyp), ref, hyp), [40, 25, 60])
+        self.assertEqual(dropped_spans(align(ref, hyp), ref, hyp), [(0, 40), (120, 145), (240, 300)])
         self.assertEqual(gate0.dropped_runs(align(ref, ref), ref, ref), [])
         self.assertEqual(gate0.dropped_runs(align(ref, []), ref, []), [300])
 
@@ -306,6 +308,225 @@ class JudgeNamesTests(unittest.TestCase):
         self.assertEqual([t["term"] for t in lex["terms"]], ["Saphira", "Galbatorix"])
         held = judge_lexicon(rows, "n_out")
         self.assertEqual([(t["term"], t["count"]) for t in held["terms"]], [("Saphira", 3)])
+
+
+def lw(i: int) -> str:
+    """A distinct letters-only word per index (numbers would be spelt out)."""
+    s = ""
+    i += 26 * 27
+    while i:
+        i, d = divmod(i, 26)
+        s = chr(97 + d) + s
+    return s
+
+
+class GuardTests(unittest.TestCase):
+    """The drop guard on a 300 s track: 600 reference words, one every 0.5 s,
+    a silence every 5 s, read as one window."""
+
+    N = 600
+
+    def ref(self) -> list[list]:
+        return [[lw(i), i * 0.5, i * 0.5 + 0.4] for i in range(self.N)]
+
+    def text(self, a: int = 0, b: int | None = None, skip: range = range(0)) -> str:
+        b = self.N if b is None else b
+        return " ".join(lw(i) for i in range(a, b) if i not in skip)
+
+    def run_guard(self, text: str, transcribe=None, terms=(), meta=None) -> guard.Result:
+        raw = {"windows": [[0.0, 300.0, text]], "window_meta": [meta]}
+        sil = [float(s) for s in range(5, 300, 5)]
+        return guard.guard_track(self.ref(), raw, list(terms), sil, 300.0, transcribe)
+
+    def perfect(self, a: float, b: float, attempt: int) -> str:
+        return self.text(int(a * 2), int(b * 2))
+
+    def test_words_keep_raw_form_and_keys(self):
+        ws = guard.words_of("In 1893, Harker's — well")
+        self.assertEqual([w.raw for w in ws], ["In", "1893,", "Harker's", "well"])
+        self.assertEqual(ws[1].keys, ["eighteen", "ninety", "three"])
+        self.assertEqual(ws[2].keys, ["harker"])
+
+    def test_clean_track_is_untouched(self):
+        res = self.run_guard(self.text(), self.perfect)
+        self.assertEqual(res.report["counts"]["flags"], 0)
+        self.assertEqual(" ".join(w.raw for w in res.words), self.text())
+
+    def test_skip_retried_and_spliced(self):
+        calls = []
+
+        def tr(a, b, attempt):
+            calls.append((a, b, attempt))
+            return self.perfect(a, b, attempt)
+
+        res = self.run_guard(self.text(skip=range(200, 230)), tr)
+        rep = res.report
+        self.assertEqual([f["kind"] for f in rep["flags"]], ["drop"])
+        self.assertEqual(rep["flags"][0]["words"], 30)
+        self.assertEqual(len(calls), 1)
+        a, b, _ = calls[0]
+        self.assertLessEqual(b - a, 90)
+        self.assertLessEqual(a, 100 - 10)      # word 200 is at 100 s; 10 s of context
+        self.assertGreaterEqual(b, 114.5 + 10)
+        self.assertIn(a, [float(s) for s in range(5, 300, 5)])
+        self.assertEqual(rep["counts"]["retry_ok"], 1)
+        self.assertEqual(rep["filled_words"], 0)
+        self.assertEqual(" ".join(w.raw for w in res.words), self.text())
+
+    def test_skip_that_retries_keep_dropping_is_filled(self):
+        tries = []
+
+        def still_drops(a, b, attempt):
+            tries.append(attempt)
+            return " ".join(lw(i) for i in range(int(a * 2), int(b * 2)) if not 200 <= i < 230)
+
+        res = self.run_guard(self.text(skip=range(200, 230)), still_drops)
+        rep = res.report
+        self.assertEqual(tries, [0, 1, 2])
+        self.assertEqual(rep["counts"]["retry_failed"], 1)
+        self.assertEqual(rep["counts"]["fills"], 1)
+        self.assertEqual(rep["filled_words"], 30)
+        self.assertEqual(" ".join(w.raw for w in res.words), self.text())
+        self.assertEqual([w.src for w in res.words].count("ref"), 30)
+        self.assertEqual(rep["residual"]["longest_run"], 0)
+        rows = guard.word_rows(res.words, guard.Ref.build(self.ref()))
+        self.assertEqual(rows[200], [lw(200), 100.0, 100.4, "ref"])
+        self.assertEqual(rows[199], [lw(199), 99.5, 99.9])
+
+    def test_short_skip_is_left_unresolved(self):
+        res = self.run_guard(self.text(skip=range(300, 306)), lambda a, b, n: "")
+        rep = res.report
+        self.assertEqual(rep["counts"]["fills"], 0)
+        self.assertEqual(rep["counts"]["unresolved"], 1)
+        self.assertEqual(rep["filled_words"], 0)
+
+    def test_short_skip_under_drop_min_is_not_flagged(self):
+        res = self.run_guard(self.text(skip=range(300, 304)), self.perfect)
+        self.assertEqual(res.report["counts"]["flags"], 0)
+
+    def test_parakeet_repeat_is_ignored(self):
+        keys = ["a", "b", "c", "d", "e", "a", "b", "c", "d", "e", "f"]
+        self.assertTrue(guard.is_ref_repeat(keys, 5, 10))
+        self.assertFalse(guard.is_ref_repeat(keys, 6, 11))
+
+    def test_loop_flags_the_window_and_offline_fills_it(self):
+        loop = " ".join([lw(1), lw(2), lw(3), lw(4), lw(5), lw(6), lw(7), lw(8)] * 5)
+        text = self.text(0, 400) + " " + loop
+        res = self.run_guard(text, None)
+        rep = res.report
+        kinds = {f["kind"] for f in rep["flags"]}
+        self.assertIn("loop", kinds)
+        self.assertIn("drop", kinds)                 # the 200 words after the loop
+        self.assertTrue(all(c["result"] == "not_tried" for c in rep["clips"]))
+        self.assertGreater(rep["filled_words"], 190)
+        self.assertEqual(rep["residual"]["longest_run"], 0)
+        self.assertEqual(rep["residual"]["insert_runs"], 0)
+
+    def test_hallucinated_tail_is_retried(self):
+        fake = " ".join(f"zz{lw(i)}" for i in range(150))
+        res = self.run_guard(self.text(0, 450) + " " + fake, self.perfect)
+        rep = res.report
+        self.assertEqual(rep["counts"]["retry_failed"], 0)
+        self.assertGreaterEqual(rep["counts"]["retry_ok"], 1)
+        self.assertEqual(rep["filled_words"], 0)
+        self.assertEqual(" ".join(w.raw for w in res.words), self.text())
+
+    def test_term_echo(self):
+        terms = [f"Zq{lw(i)}" for i in range(40)]
+        echoed = " ".join(terms[:30])
+        tk = guard.term_keys(terms)
+        head = guard.words_of(echoed)
+        self.assertTrue(guard.is_echo([k for w in head for k in w.keys], ["a", "b"], tk, 0.5))
+        # Terms the reference also says at that spot are speech, not an echo.
+        said = [k for w in head for k in w.keys]
+        self.assertFalse(guard.is_echo(said, said, tk, 0.5))
+
+    def test_ratio_counts_letters_not_words(self):
+        self.assertFalse(guard.off_ratio(["tianming"] * 20, ["tian", "ming"] * 20, 0.97, 1.03, 10))
+        self.assertTrue(guard.off_ratio(["tianming"] * 10, ["tian", "ming"] * 20, 0.97, 1.03, 10))
+
+    def test_loop_rule_ignores_a_refrain_the_reference_has(self):
+        refrain = ["there", "is", "an", "order", "to", "life", "in", "the"]
+        hyp = refrain * 3
+        self.assertEqual(guard.has_loop(hyp, hyp, 8, 3), "")
+        self.assertEqual(guard.has_loop(hyp, refrain, 8, 3), " ".join(refrain))
+
+    def test_plan_clips_bounded_silence_cut_and_disjoint(self):
+        sil = [float(s) for s in range(7, 600, 7)]
+        clips = guard.plan_clips([(100, 110), (115, 120), (300, 520)], sil, 600, guard.TH)
+        for a, b in clips:
+            self.assertLessEqual(b - a, 90)
+            self.assertIn(a, sil)
+        for (_, b1), (a2, _) in zip(clips, clips[1:]):
+            self.assertLessEqual(b1, a2)
+        covered = lambda t: any(a <= t <= b for a, b in clips)  # noqa: E731
+        for t in (90, 100, 120, 130, 290, 400, 520, 530):
+            self.assertTrue(covered(t), t)
+        self.assertEqual(guard.plan_clips([], sil, 600, guard.TH), [])
+
+    def test_failed_request_is_a_failed_try(self):
+        def boom(a, b, attempt):
+            raise RuntimeError("nemo-speech: no reply in 2 attempts")
+
+        res = self.run_guard(self.text(skip=range(200, 230)), boom)
+        row = res.report["clips"][0]
+        self.assertEqual(row["result"], "failed")
+        self.assertEqual(len(row["tries"]), 3)
+        self.assertIn("RuntimeError", row["tries"][0]["why"][0])
+        self.assertEqual(res.report["filled_words"], 30)
+
+    def test_gate0_reports_fills(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            spec = Gate0Tests()._work(d)
+            for c in spec["clips"]:
+                rep = {"words": 100, "filled_words": 12, "counts": {
+                    "fills": 1, "flags": 2, "clips": 1, "retry_ok": 0, "tries": 3,
+                    "unresolved": 0, "unverified": 0}}
+                (d / "results" / "arm" / f"{c['id']}.json").write_text(
+                    json.dumps({"text": BOOK, "guard": rep}), encoding="utf-8")
+            arm = gate0.score_arm(d, "arm", spec)
+            self.assertEqual(arm["guard"]["filled_words"], 24)
+            self.assertEqual(arm["guard"]["tries"], 6)
+            self.assertEqual(gate0.fills_text(arm["guard"]), "24 (12.00%, 2 spans)")
+            self.assertIsNone(gate0.score_arm(d, None, spec)["guard"])
+
+
+class RequestDeadlineTests(unittest.TestCase):
+    def test_default_and_override(self):
+        self.assertEqual(request_deadline(120), 42.0)
+        self.assertEqual(request_deadline(1200), 150.0)
+        self.assertEqual(request_deadline(120, 5), 5.0)
+
+    def test_post_json_resends_after_a_timeout(self):
+        from unittest import mock
+
+        class Reply(io.BytesIO):
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        calls = []
+
+        def fake(req, timeout):
+            calls.append(timeout)
+            if len(calls) == 1:
+                raise TimeoutError("timed out")
+            return Reply(b'{"ok": 1}')
+
+        counter = argparse.Namespace()
+        with mock.patch("urllib.request.urlopen", fake), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(post_json("http://x/v1", {}, 7.0, 3, counter), {"ok": 1})
+        self.assertEqual(calls, [7.0, 7.0])
+        self.assertEqual(counter.timeouts, 1)
+
+        calls.clear()
+        with mock.patch("urllib.request.urlopen", lambda req, timeout: (_ for _ in ()).throw(TimeoutError())), \
+                contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(RuntimeError):
+                post_json("http://x/v1", {}, 1.0, 2)
 
 
 if __name__ == "__main__":

@@ -95,6 +95,47 @@ clips are listed in `gate0.json` and `gate0.md`. `fetch` exits with an error whe
 tracks get the same clip id (per-disc track numbers) before it reads any cache, and
 `fetch`/`names` warn when a query returns exactly its row cap.
 
+## Drop guard (`guard.py`)
+
+Nemotron 3.5 Transcribe sometimes skips a passage, loops, stops a window early,
+writes its term list out as speech or invents a window, and replays of the same
+request move the failures around. `guard.py` repairs a raw `run.py` result against
+production's parakeet words for the same track (`gate0.py fetch` writes them to
+`<work>/prod/`), which cannot fail that way:
+
+1. **Detect.** It aligns the two on normalised words and flags runs of 5 or more
+   production words missing, 40 or more with no exact match, 15 or more Nemotron
+   words with no production counterpart, and windows that look bad: length outside
+   0.97–1.03 of production's (in letters, so word splits do not count; skips flagged
+   on their own are discounted), under half of production's words matched, an
+   8-gram repeated 3 or more times beyond what production says, completion tokens
+   per production word under 75% of the track's median, or a head made mostly of
+   context terms that production does not say there.
+2. **Retry.** Each flag is re-transcribed on silence-cut clips of at most 90 s with
+   10 s of context, up to 3 tries (greedy, then temperature 0.2 with seeds 1 and 2),
+   and the first try that aligns clean over the same span is spliced in.
+3. **Fill.** A clip whose window failure survived every try is replaced by
+   production's words for it; then every run of 8 or more production words still
+   missing is inserted. Filled words are lowercase parakeet words marked `ref`.
+   Shorter runs stay as Nemotron wrote them (`unresolved`).
+
+Word times come from the alignment to production, never from Nemotron's CTC
+timestamps. Each guarded result keeps the raw text's tag and a `guard` report
+(flags, clips and tries, spans with their action, filled words, retry wall time,
+residual runs). `gate0.py score` shows a **Filled from prod** column, so a pass
+that leans on fills is visible; score the raw and the guarded tag side by side.
+
+```bash
+# On the GPU host with nemo-speech serve running, after run.py wrote results/<tag>/:
+python guard.py --manifest g0/manifest.json --results g0/results --tag nemotron+lex@w300 \
+    --ref-dir g0/prod           # writes results/nemotron+lex@w300+guard/
+python guard.py ... --offline   # detection and fills only, no retries (anywhere)
+```
+
+`run.py` abandons a Nemotron request after `--request-timeout` seconds (default
+30 + 0.1 × the window's seconds, about ten times the measured latency) and sends it
+again, up to `--request-attempts` times, so one stalled window cannot hold a run.
+
 ## Workflow
 
 ```bash

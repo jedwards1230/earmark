@@ -195,3 +195,51 @@ def char_distance(a: str, b: str) -> int:
             cur.append(min(prev[j - 1] + (ca != cb), prev[j] + 1, cur[j - 1] + 1))
         prev = cur
     return prev[-1]
+
+
+
+def _miss_runs(ops: Sequence[Op], count_sub: bool) -> list[tuple[int, int]]:
+    """``(start, end)`` of each run of consecutive reference words in ``ops`` that
+    are deleted, or with ``count_sub`` deleted or substituted."""
+    out: list[tuple[int, int]] = []
+    start = end = -1
+    for op in ops:
+        if op.kind == INS:
+            continue
+        if op.kind == DEL or (count_sub and op.kind == SUB):
+            if start < 0:
+                start = op.ref
+            end = op.ref + 1
+        elif start >= 0:
+            out.append((start, end))
+            start = -1
+    if start >= 0:
+        out.append((start, end))
+    return out
+
+
+def dropped_spans(al: Alignment, ref: Sequence[str], hyp: Sequence[str]) -> list[tuple[int, int]]:
+    """Every run of reference words the hypothesis is missing, as ``(start, end)``.
+
+    Inside the anchored range a run is consecutive deletions. ``align`` leaves
+    reference words before the first anchor and after the last out of
+    ``al.ops``; there, the unanchored head (and tail) of both sides are aligned
+    word by word, and a run is consecutive reference words with no exact match
+    (deleted or substituted). Without an anchor nothing vouches for a
+    substitution, so a window that came back as invented text, or a transcript
+    that stops early, counts as dropped; matching edge words do not. An edge
+    where under half the reference words match exactly is one run as a whole:
+    unrelated text still pairs up common words ("the", "and") by chance, and
+    those would otherwise split a hallucinated window into short pieces.
+    """
+    def edge(r0: int, r1: int, h0: int, h1: int) -> list[tuple[int, int]]:
+        ops = levenshtein_ops(ref[r0:r1], hyp[h0:h1], r0, h0)
+        if 2 * sum(op.kind == OK for op in ops) < r1 - r0:
+            return [(r0, r1)] if r1 > r0 else []
+        return _miss_runs(ops, count_sub=True)
+
+    if not al.ops:  # no anchor at all: the whole track is unvouched for
+        return edge(0, len(ref), 0, len(hyp))
+    h_end = len(hyp) - al.hyp_tail
+    return (edge(0, al.ref_start, 0, al.hyp_head) + _miss_runs(al.ops, count_sub=False)
+            + edge(al.ref_end, len(ref), h_end, len(hyp)))
