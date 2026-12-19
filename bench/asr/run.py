@@ -445,6 +445,8 @@ class NemotronBackend(Backend):
         self.args = args
         self._peak = 0
         self._stop = False
+        self.word_times = 0  # counters parse_reply/post_json bump; set here, not in load(),
+        self.timeouts = 0    # because guard.py's retries call _one without load()
 
     def _vram_mib(self) -> int:
         import subprocess
@@ -460,7 +462,6 @@ class NemotronBackend(Backend):
         with urllib.request.urlopen(self.args.server.rstrip("/") + "/v1/models", timeout=30) as r:
             # `model` is a required request field: the id the server lists.
             self.model_id = json.loads(r.read())["data"][0]["id"]
-        self.word_times = 0
 
         def sample() -> None:
             while not self._stop:

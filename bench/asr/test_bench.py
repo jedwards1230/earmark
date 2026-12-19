@@ -528,6 +528,42 @@ class RequestDeadlineTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 post_json("http://x/v1", {}, 1.0, 2)
 
+    def test_server_transcriber_runs_a_retry_without_load(self):
+        # guard.py retries build a fresh NemotronBackend and call _one without load();
+        # a counter set only in load() failed every retry on desktop-2 (2026-12-19).
+        from unittest import mock
+
+        # CI has no numpy: _one only needs (clip(...) * k).astype(...).tobytes()
+        clipped = mock.MagicMock()
+        clipped.__mul__.return_value.astype.return_value.tobytes.return_value = b"\0\0" * 10
+        fake_np = mock.Mock(clip=mock.Mock(return_value=clipped))
+
+        class Reply(io.BytesIO):
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        sent = []
+
+        def fake(req, timeout):
+            sent.append(json.loads(req.data))
+            return Reply(json.dumps({"choices": [{"message": {"content": " the grey sea "},
+                                                  "finish_reason": "stop"}],
+                                     "transcription": {"words": [{"word": "the", "start": 0.0, "end": 0.2}]}}
+                                    ).encode())
+
+        args = argparse.Namespace(server="http://x", instruction=None, request_timeout=0.0, model_id="m")
+        go = guard.server_transcriber(args, [0.0] * (16000 * 4), ["Ged"])
+        with mock.patch("urllib.request.urlopen", fake), mock.patch.dict(sys.modules, {"numpy": fake_np}):
+            self.assertEqual(go(1.0, 3.0, 0), "the grey sea")
+            self.assertEqual(go(1.0, 3.0, 2), "the grey sea")
+        self.assertNotIn("temperature", sent[0])
+        self.assertEqual((sent[1]["temperature"], sent[1]["seed"]), (0.2, 2))
+        self.assertEqual(sent[0]["model"], "m")
+        self.assertIn("Context terms: Ged.", sent[0]["messages"][0]["content"][0]["text"])
+
 
 if __name__ == "__main__":
     unittest.main()
