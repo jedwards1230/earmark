@@ -25,6 +25,7 @@ var correctionSQL = map[string]string{
 	"setPatchStateDecidedSQL":     setPatchStateDecidedSQL,
 	"markChunkStaleForFindingSQL": markChunkStaleForFindingSQL,
 	"clearEmbeddingStaleSQL":      clearEmbeddingStaleSQL,
+	"lockStaleChunksSQL":          lockStaleChunksSQL,
 	"staleChunkTranscriptsSQL":    staleChunkTranscriptsSQL,
 	// The reviewer surface (review.go) — added here so the same
 	// never-touches-transcript-provenance guard below covers it too.
@@ -267,6 +268,12 @@ func TestClearEmbeddingStaleSQL_IsWatermarkGuarded(t *testing.T) {
 	if !strings.Contains(norm(lockReplayedFindingsSQL), "ORDER BY id FOR SHARE") {
 		t.Errorf("lockReplayedFindingsSQL must lock the replayed findings in id order:\n%s", lockReplayedFindingsSQL)
 	}
+	// The flagged chunks are locked in chunk-id order before the UPDATE: the
+	// order the decide write locks chunks in (applyDecisionsChunksSQL), so the
+	// two cannot deadlock (jedwards1230/earmark#260).
+	if !strings.Contains(norm(lockStaleChunksSQL), "WHERE transcript_id = $1 AND embedding_stale ORDER BY id FOR NO KEY UPDATE") {
+		t.Errorf("lockStaleChunksSQL must lock the transcript's flagged chunks in id order:\n%s", lockStaleChunksSQL)
+	}
 	// Scoped to one transcript, and only ever touches flagged rows.
 	if !strings.Contains(clearEmbeddingStaleSQL, "c.transcript_id = $1") {
 		t.Errorf("clearEmbeddingStaleSQL must be scoped to one transcript:\n%s", clearEmbeddingStaleSQL)
@@ -292,6 +299,8 @@ func TestClearEmbeddingStale_BindsWatermarkAndAcceptedState(t *testing.T) {
 	mock.ExpectExec(setLocalLockTimeoutSQL).WillReturnResult(pgxmock.NewResult("SET", 0))
 	mock.ExpectExec(lockReplayedFindingsSQL).WithArgs(replayed).
 		WillReturnResult(pgxmock.NewResult("SELECT", 2))
+	mock.ExpectExec(lockStaleChunksSQL).WithArgs("t-1").
+		WillReturnResult(pgxmock.NewResult("SELECT", 1))
 	mock.ExpectExec(clearEmbeddingStaleSQL).
 		WithArgs("t-1", watermark, patch.StateAccepted, replayed, overlayStates).
 		WillReturnResult(pgxmock.NewResult("UPDATE", 1))
@@ -313,6 +322,8 @@ func TestClearEmbeddingStale_BindsWatermarkAndAcceptedState(t *testing.T) {
 	defer mock2.Close()
 	mock2.ExpectBegin()
 	mock2.ExpectExec(setLocalLockTimeoutSQL).WillReturnResult(pgxmock.NewResult("SET", 0))
+	mock2.ExpectExec(lockStaleChunksSQL).WithArgs("t-1").
+		WillReturnResult(pgxmock.NewResult("SELECT", 1))
 	mock2.ExpectExec(clearEmbeddingStaleSQL).
 		WithArgs("t-1", watermark, patch.StateAccepted, []string{}, overlayStates).
 		WillReturnResult(pgxmock.NewResult("UPDATE", 1))

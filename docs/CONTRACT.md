@@ -5988,7 +5988,9 @@ the corrections it actually applied to the embedded text
 own transaction, bounded by `SET LOCAL lock_timeout = '5s'` (the worker's
 context has no deadline; on a timeout the chunk stays flagged, the worker
 logs it and the next rebuild clears it): it locks those findings `FOR SHARE`
-in id order, then unflags
+in id order, then the transcript's flagged chunks `FOR NO KEY UPDATE` in
+chunk-id order (the order the decide write locks chunks in, so the two
+cannot deadlock over them), then unflags
 only chunks where none of them has moved out of `accepted`/`applied`
 (`f.id = ANY(replayed) AND f.patch_state <> ALL(overlay states)`). A writer
 already holding one of them (a clear, revert, reject — all lock findings
@@ -6680,6 +6682,19 @@ in scope and writes the decisions (`decide.Apply`). `--sample`, `--seed` and
   a reviewer, `earmark reanchor`, another shard — or no longer in scope, or
   whose chunk's pristine text no longer hashes to what the model saw. No
   network I/O happens while a lock is held.
+- **Lock conflicts.** A batch transaction Postgres aborts as a deadlock
+  victim (`40P01`) or a serialization failure (`40001`) is rolled back and run
+  again from the start — re-locked, re-checked — up to 3 attempts with
+  jittered backoff (25–50 ms, then 50–100 ms), each retry logged at Warn.
+  Only the attempt that commits is written and counted, so a retry never
+  writes a batch twice or skews the counts and `--max-accepts`. After the
+  third failure, or on any other error, the run fails as before: earlier
+  batches stay committed, the run's `step_runs` row ends `failed`, and the
+  next run picks up the rest. The usual partner is the worker clearing
+  `embedding_stale` on chunks this run just flagged; it locks a transcript's
+  flagged chunks in chunk-id order (`ClearEmbeddingStale`, §2.17 "The
+  watermark"), the order this write takes them `FOR SHARE`, so the two
+  normally queue rather than deadlock.
 - **What is written.** Every decision is a `decision` event (outcome, reason,
   `p`, evidence, `fn_call_id`, chunk hash, related finding). apply → `accepted` (its chunk
   flagged `embedding_stale`; the next rebuild replays it and marks it
@@ -7307,7 +7322,8 @@ one scope flag is required; together they narrow (AND). Dry-run unless
    cached. Optionally `earmark decide --sample 300 --calibrate --human mcp,cli`
    against past human decisions before trusting the thresholds.
 2. **Bounded run.** `earmark decide --yes --limit 2000 --max-accepts 500`
-   (repeat runs pick up where it stopped). Run while the pipeline is idle or
+   (repeat runs pick up where it stopped; so does a run that failed partway,
+   e.g. on a lock conflict that outlasted its retries). Run while the pipeline is idle or
    in the analyze phase: every accept costs a whole-transcript re-embed.
 3. **Spot-check.** Review a sample of the accepted findings (MCP review tools,
    `db.FindingHistory`) and `earmark_decisions` by issue type and evidence.

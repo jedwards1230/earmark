@@ -664,6 +664,12 @@ var markDuplicatesSQL = `
 // duplicate whose representative cannot be locked is skipped. Model
 // calls belong before this call, never inside it.
 //
+// A transaction Postgres aborts as a deadlock victim (40P01) or a
+// serialization failure (40001) is run again from Begin, at most
+// txRetryAttempts times with jittered backoff (retryTx): every attempt
+// re-reads and re-locks, the failed ones rolled back, so the result is that
+// of the one transaction that committed.
+//
 // Every event must belong to recipeID, the recipe must be registered, and a
 // finding may appear once.
 func (db *DB) ApplyDecisions(ctx context.Context, recipeID string, evs []DecisionEvent) (ApplyResult, error) {
@@ -671,7 +677,9 @@ func (db *DB) ApplyDecisions(ctx context.Context, recipeID string, evs []Decisio
 }
 
 func applyDecisions(ctx context.Context, b txBeginner, recipeID string, evs []DecisionEvent) (ApplyResult, error) {
-	return applyDecisionsWith(ctx, b, recipeID, evs, applyDecisionsLockSQL, false)
+	return retryTx(ctx, "apply decisions", func() (ApplyResult, error) {
+		return applyDecisionsWith(ctx, b, recipeID, evs, applyDecisionsLockSQL, false)
+	})
 }
 
 // ApplyRecheckDecisions writes a decide recipe's verdicts on findings an
@@ -680,13 +688,16 @@ func applyDecisions(ctx context.Context, b txBeginner, recipeID string, evs []De
 // apply and hold are recorded and the correction stays (a hold is listed for
 // review); reject is recorded and the correction is undone — accepted →
 // rejected, applied → reverted — as "jev:<recipeID>". Findings no longer
-// accepted/applied by another decide recipe are skipped.
+// accepted/applied by another decide recipe are skipped. A deadlock or
+// serialization failure is retried like ApplyDecisions'.
 func (db *DB) ApplyRecheckDecisions(ctx context.Context, recipeID string, evs []DecisionEvent) (ApplyResult, error) {
 	return applyRecheckDecisions(ctx, db.pool, recipeID, evs)
 }
 
 func applyRecheckDecisions(ctx context.Context, b txBeginner, recipeID string, evs []DecisionEvent) (ApplyResult, error) {
-	return applyDecisionsWith(ctx, b, recipeID, evs, applyRecheckLockSQL, true)
+	return retryTx(ctx, "apply re-check decisions", func() (ApplyResult, error) {
+		return applyDecisionsWith(ctx, b, recipeID, evs, applyRecheckLockSQL, true)
+	})
 }
 
 // decideMove is where a written decision moves its finding from its locked

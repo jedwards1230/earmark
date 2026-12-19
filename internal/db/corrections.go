@@ -213,7 +213,9 @@ func (db *DB) getCorrectionOverlay(ctx context.Context, b txBeginner, transcript
 // waited for, and the UPDATE — a new statement under READ COMMITTED — then
 // sees its committed state; one that comes later waits for this transaction
 // and re-flags the chunk itself. Findings are locked before chunks, like every
-// other writer.
+// other writer, and the flagged chunks are then locked in chunk-id order
+// (lockStaleChunksSQL) before the UPDATE — the order the decide write takes
+// them FOR SHARE in — so the two queue instead of deadlocking (40P01).
 //
 // A blocked chunk is simply rebuilt again next cycle, so the failure mode is
 // one redundant re-embed rather than a lost correction.
@@ -238,6 +240,21 @@ var lockReplayedFindingsSQL = `
 	 WHERE id = ANY($1::uuid[])
 	 ORDER BY id
 	   FOR SHARE
+`
+
+// lockStaleChunksSQL locks a transcript's flagged chunks in id order — the
+// order applyDecisionsChunksSQL takes them FOR SHARE in — before
+// ClearEmbeddingStale's UPDATE, whose own scan would lock them in whatever
+// order the plan reads them (chunk ids are random UUIDs, unrelated to
+// chunk_index) and so could deadlock against a decide write over the same
+// chunks (jedwards1230/earmark#260). FOR NO KEY UPDATE is the lock the UPDATE
+// of a non-key column takes anyway. Taken after the findings, like every
+// writer's chunk locks.
+var lockStaleChunksSQL = `
+	SELECT id FROM transcript_chunks
+	 WHERE transcript_id = $1 AND embedding_stale
+	 ORDER BY id
+	   FOR NO KEY UPDATE
 `
 
 // ClearEmbeddingStale clears the rebuild flag for the chunks of one transcript
@@ -266,6 +283,9 @@ func (db *DB) clearEmbeddingStale(ctx context.Context, b txBeginner, transcriptI
 		if _, err := tx.Exec(ctx, lockReplayedFindingsSQL, replayed); err != nil {
 			return fmt.Errorf("lock replayed findings for transcript %s: %w", transcriptID, err)
 		}
+	}
+	if _, err := tx.Exec(ctx, lockStaleChunksSQL, transcriptID); err != nil {
+		return fmt.Errorf("lock stale chunks for transcript %s: %w", transcriptID, err)
 	}
 	if _, err := tx.Exec(ctx, clearEmbeddingStaleSQL,
 		transcriptID, watermark, patch.StateAccepted, replayed, overlayStates); err != nil {
