@@ -309,6 +309,31 @@ def hyp_window(i: int, j: int, r2h: dict[int, int], ins_after: dict[int, list[in
     return []
 
 
+def dropped_runs(al, n_ref: int) -> list[int]:
+    """Lengths of every run of production words the candidate is missing.
+
+    The aligner leaves production words before the first anchor and after the
+    last one out of ``al.ops``. Those are dropped too: a window that came back as
+    invented text, or a transcript that stops early, leaves its production words
+    there. They count as one run each, the head and the tail.
+    """
+    runs = [al.ref_start] if al.ref_start else []
+    run = 0
+    for op in al.ops:
+        if op.kind == DEL:
+            run += 1
+        else:
+            if run:
+                runs.append(run)
+            run = 0
+    if run:
+        runs.append(run)
+    tail = n_ref - al.ref_end
+    if tail > 0:
+        runs.append(tail)
+    return runs
+
+
 def near(a: str, b: str) -> bool:
     return a != b and a[:1] == b[:1] and char_distance(a, b) <= max(1, len(b) // 4)
 
@@ -348,13 +373,11 @@ def score_arm(work: Path, arm: str | None, spec: dict) -> dict:
         content["tracks"] += 1
         content["prod_words"] += len(ptoks)
         content["hyp_words"] += len(htoks)
-        run = 0
-        for op in al.ops:
-            run = run + 1 if op.kind == DEL else 0
-            if run == 20:
+        for n in dropped_runs(al, len(ptoks)):
+            if n >= 20:
                 content["del_runs_ge20"] += 1
                 content["del_runs_ge20_at"].append(c["id"])
-            content["longest_del_run"] = max(content["longest_del_run"], run)
+            content["longest_del_run"] = max(content["longest_del_run"], n)
         ratio = len(htoks) / max(1, len(ptoks))
         if not 0.95 <= ratio <= 1.05:
             content["ratio_out_of_band"].append([c["id"], round(ratio, 3)])

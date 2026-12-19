@@ -84,6 +84,11 @@ lists:
 - `lex/judge-names-heldout`: the same lists without the scored tracks. This is the
   honest estimate.
 
+P3 counts every run of production words the candidate is missing, including the words
+before the first and after the last alignment anchor. Those cover a transcript that
+stops early or ends in invented text: `alien-clay-24` once came back with 1,155 invented
+words in place of the audio's last 1,021, and its word ratio stayed inside 0.95–1.05.
+
 An arm missing a result for any manifest clip fails (`INCOMPLETE`), and the missing
 clips are listed in `gate0.json` and `gate0.md`. `fetch` exits with an error when two
 tracks get the same clip id (per-disc track numbers) before it reads any cache, and

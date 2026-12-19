@@ -171,6 +171,36 @@ class Gate0Tests(unittest.TestCase):
             self.assertFalse(v["pass"])
             self.assertIn("INCOMPLETE (1 missing)", gate0.verdict_text(v, arm["missing_clips"]))
 
+    def test_dropped_runs_count_unaligned_head_and_tail(self):
+        ref = [f"w{i}" for i in range(300)]
+        # Candidate starts late (head of 40 missing), skips 25 mid-way, then
+        # invents text instead of the last 60 words.
+        hyp = ref[40:120] + ref[145:240] + [f"x{i}" for i in range(70)]
+        al = align(ref, hyp)
+        self.assertEqual(gate0.dropped_runs(al, len(ref)), [40, 25, 60])
+        self.assertEqual(gate0.dropped_runs(align(ref, ref), len(ref)), [])
+        self.assertEqual(gate0.dropped_runs(align(ref, []), len(ref)), [300])
+
+    def test_invented_tail_fails_p3(self):
+        # alien-clay-24: the second window came back as invented words of about
+        # the same count, so the ratio stayed in band and P3 used to pass.
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            spec = self._work(d)
+            words = norm_words(BOOK)
+            keep = len(words) * 2 // 3
+            fake = " ".join(f"zz{i}" for i in range(len(words) - keep))
+            for c in spec["clips"]:
+                (d / "results" / "arm" / f"{c['id']}.json").write_text(
+                    json.dumps({"text": " ".join(words[:keep]) + " " + fake}), encoding="utf-8")
+            prod = gate0.score_arm(d, None, spec)
+            arm = gate0.score_arm(d, "arm", spec)
+            self.assertEqual(arm["content"]["ratio_out_of_band"], [])
+            self.assertEqual(arm["content"]["del_runs_ge20"], 2)
+            self.assertGreaterEqual(arm["content"]["longest_del_run"], len(words) - keep - 4)
+            self.assertFalse(gate0.verdict(arm, prod)["P3"])
+            self.assertTrue(gate0.verdict(prod, prod)["P3"])
+
     def test_fetch_refuses_duplicate_clip_ids(self):
         with tempfile.TemporaryDirectory() as d:
             d = Path(d)
