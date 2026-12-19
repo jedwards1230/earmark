@@ -1,6 +1,6 @@
 // Package lexmatch decides whether a book's lexicon (CONTRACT §2.21) supports
 // a proposed correction — the rule behind the decide step's book-lexicon
-// evidence (CONTRACT §2.19 "Book lexicon evidence", rule lexicon_words@v1).
+// evidence (CONTRACT §2.19 "Book lexicon evidence", rule lexicon_words@v2).
 //
 // A correction is supported when it swaps a short misheard span for words the
 // book's lexicon spells, and the words it removes are neither the lexicon's own
@@ -15,7 +15,13 @@
 //     SCOWL-derived list) — "old" from an alias "Old Sanze" never supports
 //     "hold" → "old" on its own;
 //   - no word the correction removes is a lexicon word (the book already
-//     spells it that way) or a function word ("and her" → "Ender").
+//     spells it that way) or a function word ("and her" → "Ender"), or a
+//     derived form of an added word ("trantorian" → "Trantor": the adjective
+//     was right);
+//   - every other word of the replacement — the words the correction keeps —
+//     is a lexicon word or English (the embedded SCOWL size-60 list, accents
+//     folded): "aragon protested but bromm was firm" → "eragon … bromm" fixes
+//     one name and leaves another misspelt, so it is not supported.
 //
 // The rule does not ask which of the book's names the removed words sound
 // most like: a "closer lexicon name" guard ("coroned" is Corund, not
@@ -31,6 +37,12 @@
 // a common-word guard on the removed side cost ~90 mostly-correct fixes,
 // while the function-word guard alone blocks the observed failures.
 //
+// v2 added the derived-form and kept-word checks after a blind label of 300
+// v1-style supported findings (72 books): 290 right, 8 wrong, 2 unsure. On
+// those rows v2 supports 272 right, 0 wrong, 1 unsure; over the 3,601
+// lexicon applies of the v1 dry runs it holds 44 (1.2%), most of them
+// partial fixes that leave another misspelt name in the span.
+//
 // Pure: no I/O. internal/decide loads the lexicon and applies the outcome.
 package lexmatch
 
@@ -40,7 +52,11 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
+	"unicode"
 	"unicode/utf8"
+
+	"golang.org/x/text/unicode/norm"
 
 	"github.com/jedwards1230/earmark/internal/spelling"
 )
@@ -50,7 +66,7 @@ import (
 // change a verdict — the function words, the common-word list, the tokens.
 const (
 	// RuleID names the rule set (decide recipe param lexicon_rule).
-	RuleID = "lexicon_words@v1"
+	RuleID = "lexicon_words@v2"
 	// DetailRung is finding_events.detail.rung on the events it lifts.
 	DetailRung = "lexicon"
 	// MaxHunkWords is the most differing words either side may have.
@@ -72,6 +88,12 @@ const (
 	RemovedLexicon = "removed_lexicon"
 	// RemovedFunctionWord — a removed word is a function word.
 	RemovedFunctionWord = "removed_function_word"
+	// RemovedDerived — a removed word is an added word plus a derivational
+	// suffix (trantorian → trantor, zimiamvian → zimiamvia).
+	RemovedDerived = "removed_derived"
+	// KeptUnknownWord — a word the correction keeps is neither a lexicon word
+	// nor English: another misspelt name left in the span.
+	KeptUnknownWord = "kept_unknown_word"
 	// AddedCommonOnly — every added word is common English.
 	AddedCommonOnly = "added_common_only"
 )
@@ -99,12 +121,13 @@ func DecodeEntries(raw []byte) ([]Entry, error) {
 // at least MinWordRunes long and not a function word, mapped to the first
 // term it came from.
 type Vocab struct {
-	words map[string]string
+	words  map[string]string
+	folded map[string]bool // words with accents folded (Fold)
 }
 
 // NewVocab builds the vocabulary of es, in order.
 func NewVocab(es []Entry) *Vocab {
-	v := &Vocab{words: map[string]string{}}
+	v := &Vocab{words: map[string]string{}, folded: map[string]bool{}}
 	for _, e := range es {
 		for _, s := range append([]string{e.Term}, e.Aliases...) {
 			for _, w := range spelling.Tokens(s) {
@@ -114,6 +137,7 @@ func NewVocab(es []Entry) *Vocab {
 				if _, ok := v.words[w]; !ok {
 					v.words[w] = e.Term
 				}
+				v.folded[Fold(w)] = true
 			}
 		}
 	}
@@ -139,12 +163,14 @@ func (v *Vocab) Has(w string) bool {
 
 // Result is Check's verdict: Reason is Supported or the first check that
 // failed; Added and Removed are the differing words (nil when there is no
-// hunk); Terms the canonical terms the added lexicon words come from, sorted.
+// hunk); Terms the canonical terms the added lexicon words come from, sorted;
+// Unknown the kept words that failed KeptUnknownWord.
 type Result struct {
 	Reason  string
 	Added   []string
 	Removed []string
 	Terms   []string
+	Unknown []string
 }
 
 // OK reports whether the lexicon supports the correction.
@@ -172,12 +198,73 @@ func (v *Vocab) Check(original, replacement string) Result {
 		r.Reason = RemovedLexicon
 	case slices.ContainsFunc(removed, IsFunctionWord):
 		r.Reason = RemovedFunctionWord
+	case derivedForm(removed, added):
+		r.Reason = RemovedDerived
 	case !slices.ContainsFunc(added, func(w string) bool { return !IsCommon(w) }):
 		r.Reason = AddedCommonOnly
 	default:
-		r.Reason = Supported
+		if r.Unknown = v.unknownKept(replacement, added); len(r.Unknown) > 0 {
+			r.Reason = KeptUnknownWord
+		} else {
+			r.Reason = Supported
+		}
 	}
 	return r
+}
+
+// derivationalSuffixes turn a name into an adjective or demonym. The short
+// ones ("n", "ns") count only after a vowel (Zimiamvia → Zimiamvian).
+var derivationalSuffixes = []string{"ian", "ians", "ean", "eans", "an", "ans", "ese", "ish", "ic", "ics", "ite", "ites", "n", "ns"}
+
+// derivedForm reports whether a removed word is an added word (≥ 4 bytes)
+// plus a derivational suffix.
+func derivedForm(removed, added []string) bool {
+	for _, r := range removed {
+		for _, a := range added {
+			if len(a) < 4 || len(r) <= len(a) || !strings.HasPrefix(r, a) {
+				continue
+			}
+			rest := r[len(a):]
+			if !slices.Contains(derivationalSuffixes, rest) {
+				continue
+			}
+			if len(rest) > 2 || strings.ContainsAny(a[len(a)-1:], "aei") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// unknownKept is the words of replacement outside the added ones (≥
+// MinWordRunes, no digit, not function words) that are neither lexicon
+// words nor English, accents folded on both.
+func (v *Vocab) unknownKept(replacement string, added []string) []string {
+	var out []string
+	for _, w := range spelling.Tokens(replacement) {
+		if slices.Contains(added, w) || utf8.RuneCountInString(w) < MinWordRunes || IsFunctionWord(w) ||
+			strings.ContainsFunc(w, unicode.IsDigit) || v.Has(w) {
+			continue
+		}
+		if f := Fold(w); v.folded[f] || IsEnglish(w) || IsEnglish(f) {
+			continue
+		}
+		out = append(out, w)
+	}
+	return out
+}
+
+// Fold is w with its combining marks removed (NFD): "húrin" → "hurin".
+func Fold(w string) string {
+	if !strings.ContainsFunc(w, func(r rune) bool { return r >= utf8.RuneSelf }) {
+		return w
+	}
+	return strings.Map(func(r rune) rune {
+		if unicode.Is(unicode.Mn, r) {
+			return -1
+		}
+		return r
+	}, norm.NFD.String(w))
 }
 
 // Hunk is the differing words of a correction: both sides as spelling.Tokens
@@ -217,12 +304,30 @@ func IsCommon(w string) bool {
 // CommonWords is the size of the embedded common-word list.
 func CommonWords() int { return len(commonWords) }
 
+// IsEnglish reports whether w (lower-case) is an English word: common
+// (IsCommon), or in the embedded SCOWL size-60 list (englishwords.txt).
+func IsEnglish(w string) bool {
+	return IsCommon(w) || englishWords()[strings.ToLower(w)]
+}
+
+// EnglishWords is the size of the embedded list beyond the common words.
+func EnglishWords() int { return len(englishWords()) }
+
+//go:embed englishwords.txt
+var englishWordsTxt string
+
+// englishWords is parsed on first use: only decide's lexicon pass needs it.
+var englishWords = sync.OnceValue(func() map[string]bool { return parseWordList(englishWordsTxt) })
+
 //go:embed commonwords.txt
 var commonWordsTxt string
 
-var commonWords = func() map[string]bool {
+var commonWords = parseWordList(commonWordsTxt)
+
+// parseWordList reads one word per line, skipping blanks and # comments.
+func parseWordList(txt string) map[string]bool {
 	m := map[string]bool{}
-	for _, line := range strings.Split(commonWordsTxt, "\n") {
+	for line := range strings.SplitSeq(txt, "\n") {
 		line = strings.TrimSpace(line)
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
@@ -230,7 +335,7 @@ var commonWords = func() map[string]bool {
 		m[line] = true
 	}
 	return m
-}()
+}
 
 // functionWords is the closed-class English vocabulary, apostrophes removed.
 // A copy of decide's evidence stopwords (d2a_new_tokens_verbatim@v1) on

@@ -1,4 +1,4 @@
-# Common English words for the lexicon_words@v1 rule (internal/lexmatch, CONTRACT §2.19 "Book lexicon evidence").
+# Common English words for the lexicon_words@v2 rule (internal/lexmatch, CONTRACT §2.19 "Book lexicon evidence").
 # Derived from SCOWL 2020.12.07 (http://wordlist.aspell.net/, scowl-2020.12.07.tar.gz sha256
 # 5587667caa20c4891390c2d42dbb4d5c4c3f41bee77af1457ece3ba23fb859cc): final/{english,american,british}-words.{10,20},
 # converted from ISO-8859-1 to UTF-8, lower-cased, a trailing 's dropped, entries still holding an apostrophe dropped,

@@ -20,6 +20,10 @@ func testVocab() *Vocab {
 		{Term: "Lethrblaka"},
 		{Term: "Corinius"},
 		{Term: "Corund"},
+		{Term: "Trantor"},
+		{Term: "Zimiamvia"},
+		{Term: "Eragon"},
+		{Term: "Húrin"},
 	})
 }
 
@@ -49,11 +53,23 @@ func TestCheck(t *testing.T) {
 		{"long rewrite", "oreis shouted from glayda's back", "Oromis shouted from Glaedr's back", NoHunk, nil},
 		{"three-word hunk", "a b c", "orogene x y", NoHunk, nil},
 		{"insertion", "the", "the orogene", NoHunk, nil},
+		// v2: derived forms and kept words.
+		{"removed demonym of the added name", "trantorian trader", "Trantor trader", RemovedDerived, nil},
+		{"removed adjective of the added name", "zimiamvian caravel", "Zimiamvia caravel", RemovedDerived, nil},
+		{"removed word longer by a plain letter", "helgrinds", "Helgrind", Supported, nil},
+		{"kept misspelt name left in the span", "aragon protested but bromm was firm", "eragon protested but bromm was firm", KeptUnknownWord, nil},
+		{"kept English words", "aragon protested but he was firm", "Eragon protested, but he was firm", Supported, []string{"Eragon"}},
+		{"kept lexicon word, accents folded", "said hurin to the leather blocker", "said hurin to the Lethrblaka", Supported, nil},
+		{"kept contraction", "we're watching the leather blocker", "we’re watching the Lethrblaka", Supported, nil},
+		{"kept number", "the leather blocker at 1937", "the Lethrblaka at 1937", Supported, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := v.Check(tc.orig, tc.repl)
 			if r.Reason != tc.want {
 				t.Fatalf("%q → %q: reason %q (added %v removed %v), want %q", tc.orig, tc.repl, r.Reason, r.Added, r.Removed, tc.want)
+			}
+			if (r.Reason == KeptUnknownWord) != (len(r.Unknown) > 0) {
+				t.Errorf("unknown %v with reason %q", r.Unknown, r.Reason)
 			}
 			if tc.terms != nil && !slices.Equal(r.Terms, tc.terms) {
 				t.Errorf("terms %v, want %v", r.Terms, tc.terms)
@@ -134,5 +150,36 @@ func TestDecodeEntries(t *testing.T) {
 	}
 	if _, err := DecodeEntries([]byte(`{"term":"x"}`)); err == nil {
 		t.Error("an object is not a terms array")
+	}
+}
+
+func TestUnknownKept(t *testing.T) {
+	r := testVocab().Check("aragon protested but bromm was firm", "eragon protested but bromm was firm")
+	if !slices.Equal(r.Unknown, []string{"bromm"}) {
+		t.Errorf("unknown %v, want [bromm]", r.Unknown)
+	}
+}
+
+func TestEnglishWords(t *testing.T) {
+	if n := EnglishWords(); n < 60000 || n > 75000 {
+		t.Errorf("%d English words beyond the common list; the embedded file is not the expected one", n)
+	}
+	for _, w := range []string{"and", "protested", "slouched", "raiment", "don't", "we're", "Coolly"} {
+		if !IsEnglish(w) {
+			t.Errorf("%q is not English", w)
+		}
+	}
+	for _, w := range []string{"bromm", "wenus", "eragon", "orogene", "caravelx"} {
+		if IsEnglish(w) {
+			t.Errorf("%q is English", w)
+		}
+	}
+}
+
+func TestFold(t *testing.T) {
+	for in, want := range map[string]string{"húrin": "hurin", "islanzadí": "islanzadi", "pharazôn": "pharazon", "fëanor": "feanor", "plain": "plain"} {
+		if got := Fold(in); got != want {
+			t.Errorf("Fold(%q) = %q, want %q", in, got, want)
+		}
 	}
 }

@@ -656,7 +656,7 @@ should_apply reasons, the audio-vote rung's, and — since decide step_version
 "pilots":{model:n},"production":n}},"action":…,"prior_reason":…}` (CONTRACT
 §2.19 "One spelling per book"). Since decide step_version 5 the book-lexicon
 pass adds `lexicon_supported` (apply; evidence stays `none`) with `detail`
-`{"rung":"lexicon","rule":"lexicon_words@v1","lexicon_id":n,"added":[…],
+`{"rung":"lexicon","rule":"lexicon_words@v2","lexicon_id":n,"added":[…],
 "removed":[…],"terms":[…],"prior_reason":…,"spelling":{…}}` (`spelling` only
 when the spelling pass had held it; CONTRACT §2.19 "Book lexicon evidence").
 No migration: both columns already exist.

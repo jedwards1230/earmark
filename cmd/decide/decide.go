@@ -182,7 +182,8 @@ Book lexicon evidence (CONTRACT §2.19 "Book lexicon evidence"): when the
 policy's apply_evidence includes book_lexicon (the clef preset does), a held
 misheard_proper_noun / misheard_word / homophone finding whose differing words
 (one or two each side) become words of the book's stored lexicon — removing no
-lexicon word and no function word, adding at least one uncommon word — is
+lexicon word, function word or derived form of the name, adding at least one
+uncommon word, and keeping no word that is neither English nor the lexicon's — is
 applied lexicon_supported at p ≥ lexicon_apply_p (default 0.20). Rejects are
 never lifted. The match is recorded in finding_events.detail (rung "lexicon");
 the report's lexicon line counts what the pass saw.

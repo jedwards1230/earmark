@@ -55,9 +55,10 @@ const (
 //	         excluded); reject at p ≤ 0.20 only a lowercase replacement or
 //	         p < 0.10 (55 such rejects, 96% junk) — a capitalised low-p
 //	         replacement holds. Book-lexicon evidence at p ≥ 0.20
-//	         (2026-12-19, 10 books + a 2,000-finding library sample: 223
-//	         hand-checked lifts, 220 right; Clef's p does not separate the
-//	         wrong ones, 86/87 right below p 0.40).
+//	         (2026-12-19, rule lexicon_words@v2: 500 of 503 labelled
+//	         supported findings right, a blind 300-finding gold set and
+//	         hand-checked lifts; Clef's p does not separate the wrong ones,
+//	         86/87 v1 lifts right below p 0.40).
 //
 // ok=false for any other model.
 func PresetFor(model string) (name string, p ShouldApplyParams, ok bool) {

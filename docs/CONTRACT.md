@@ -6496,7 +6496,7 @@ both models, 446 of them labelled from context):
 | Preset | Policy | Evidence |
 |---|---|---|
 | `jev` | the default: `apply_p` 0.85 with either evidence kind, `reject_p` 0.20 | at `p ≥ 0.85` with evidence Jev made 27 applies over the 2,000, 100% precision (the old 0.95 threshold left them held). Jev never rejects usefully below its minimum `p` of 0.20, so `reject_p` stays 0.20 |
-| `clef` | `apply_p` 0.85 with `asin_verbatim`, or `book_lexicon` at `lexicon_apply_p` 0.20; `reject_p` 0.20 with `reject_requires_lowercase` and `reject_floor` 0.10 | on `asin_verbatim` alone 26/26 applies at `p ≥ 0.85` were good; Clef over-scores `exact_repeat` (intentional repetition), so that kind is excluded. Its rejects are safe only for an all-lowercase replacement or `p < 0.10` (55 such rejects, 96% junk); a capitalised low-`p` replacement — usually a name Clef does not know — holds. With a book lexicon, ~220 of ~223 hand-checked lexicon applies were right, 86 of 87 below `p` 0.40 among them ("Book lexicon evidence" below) |
+| `clef` | `apply_p` 0.85 with `asin_verbatim`, or `book_lexicon` at `lexicon_apply_p` 0.20; `reject_p` 0.20 with `reject_requires_lowercase` and `reject_floor` 0.10 | on `asin_verbatim` alone 26/26 applies at `p ≥ 0.85` were good; Clef over-scores `exact_repeat` (intentional repetition), so that kind is excluded. Its rejects are safe only for an all-lowercase replacement or `p < 0.10` (55 such rejects, 96% junk); a capitalised low-`p` replacement — usually a name Clef does not know — holds. With a book lexicon, 500 of 503 labelled findings the lexicon rule supports are right, and Clef's `p` does not separate right from wrong among them (86 of 87 v1 lifts below `p` 0.40 were right), so `lexicon_apply_p` sits at `reject_p` ("Book lexicon evidence" below) |
 
 The policy is part of the decide recipe's params, so a policy change is a new
 recipe, and `current_recipes` follows the resolved policy (`decide.CurrentRecipe`).
@@ -6515,7 +6515,7 @@ effective policy and its source (e.g. `db (reject_floor) over preset clef`).
 `fallback_words` 25) and the relevance caps (`max_relevant_sentences` 4,
 `max_relevant_runes` 600, `max_sentence_runes` 200, `clip_words` 12) and the
 spelling pass (`spelling_rule` `one_spelling@v1`, `spelling_min_pilot` 3) and
-the lexicon pass (`lexicon_rule` `lexicon_words@v1`, `lexicon_apply_p`) are all
+the lexicon pass (`lexicon_rule` `lexicon_words@v2`, `lexicon_apply_p`) are all
 params of the decide recipe (§1.9), so changing any of them yields a new
 recipe. Params must satisfy the policy rules above and
 `0 < phonetic_min_sim ≤ 1`. *History:* `apply_p` was 0.95 until the
@@ -6978,7 +6978,7 @@ catalogue record rarely names them (`asin_verbatim`). The book's lexicon
 (§2.21) does: a correction that turns a misheard span into a word the lexicon
 spells is a correction toward the book's own spelling. The **lexicon pass**
 (`decide/lexicon.go` over the pure `internal/lexmatch`; rule
-`lexicon_words@v1`, decide `step_version` 5) runs after the spelling pass and
+`lexicon_words@v2`, decide `step_version` 5) runs after the spelling pass and
 **before** conflicts are ranked, in the dry run and `--yes` alike, only when
 the policy's `apply_evidence` includes `book_lexicon` (the `clef` preset does;
 `jev` and the default do not). The lexicon is evidence, not a model input:
@@ -7000,16 +7000,30 @@ the `should_apply` state is unchanged.
      already spells it that way: "sanze" → "sanzed");
   4. `removed_function_word` — a word it removes is a closed-class function
      word ("and her" → "Ender": a real phrase, not a mishearing);
-  5. `added_common_only` — every added word is common English ("hold" →
+  5. `removed_derived` — a word it removes is an added word (≥ 4 letters)
+     plus a derivational suffix (`ian`, `ean`, `an`, `ese`, `ish`, `ic`,
+     `ite`, their plurals, or `n`/`ns` after a vowel): "trantorian trader" →
+     "Trantor trader" and "zimiamvian caravel" → "Zimiamvia caravel" undo a
+     right adjective;
+  6. `added_common_only` — every added word is common English ("hold" →
      "old" on the strength of an alias "Old Sanze"; "kink" → "king" from
      "Lord … King");
-  6. `supported`.
+  7. `kept_unknown_word` — a word the correction keeps (every replacement
+     word outside the added ones, ≥ 3 letters, no digit, not a function word)
+     is neither a lexicon word nor English, accents folded on both sides
+     (NFD, combining marks dropped: "hurin" matches "Húrin"): "aragon
+     protested but bromm was firm" → "eragon … bromm" fixes one name and
+     leaves another misspelt;
+  8. `supported`.
 
-  Common English is an embedded, fixed list (`internal/lexmatch/commonwords.txt`,
-  11,112 words): SCOWL 2020.12.07 size 10 and 20 of the english, american and
-  british word lists, lower-cased, possessives and apostrophe entries dropped
-  (SCOWL's notice is in `NOTICE`); nothing is fetched at run time. A change to
-  the list, the function words or the tokens bumps `lexicon_rule`. Removed
+  Two embedded, fixed lists, both from SCOWL 2020.12.07 (english, american
+  and british word lists, lower-cased, possessive `'s` dropped; SCOWL's
+  notice is in `NOTICE`); nothing is fetched at run time. **Common** English
+  (`internal/lexmatch/commonwords.txt`, 11,112 words) is sizes 10 and 20,
+  apostrophe entries dropped. **English** (`englishwords.txt`, 68,783 more
+  words) adds sizes 35 to 60 and the English contractions — 60 is SCOWL's
+  recommended spell-checking size. A change to either list, the suffixes,
+  the function words or the tokens bumps `lexicon_rule`. Removed
   words that are common content words are allowed on purpose: the ASR maps
   an invented name onto the nearest real word ("origins" → orogenes, "hell
   grind" → Helgrind), and those are most of what the lexicon fixes.
@@ -7026,7 +7040,7 @@ the `should_apply` state is unchanged.
   name, and a target the lexicon prints is the book's spelling.
 - **Recorded.** Evidence stays `none` (the column's CHECK allows only the
   text kinds; `book_lexicon` is never stored), reason `lexicon_supported`,
-  and `finding_events.detail`: `{"rung":"lexicon","rule":"lexicon_words@v1",
+  and `finding_events.detail`: `{"rung":"lexicon","rule":"lexicon_words@v2",
   "lexicon_id":n,"added":[…],"removed":[…],"terms":[…],"prior_reason":"…",
   "spelling":{…}}` — `terms` the lexicon terms the added words come from,
   `spelling` the spelling pass's detail when it had held the finding. The
@@ -7046,26 +7060,52 @@ the `should_apply` state is unchanged.
 - **Report** (`lexicon`, when the pass ran): books with an eligible finding,
   those with a lexicon, findings checked, supported, lifted by prior reason,
   `below_p`, `rejected_supported`, and the verdict counts.
-- **Measured** (prod, dry runs 2026-12-19, `clef:27b`, recipe as shipped).
+- **Measured** (prod, dry runs 2026-12-19, `clef:27b`, the `clef` preset,
+  rule v2).
 
   | Scope | Findings | Before apply / hold / reject | After | Lifted |
   |---|---|---|---|---|
-  | 10 pilot books, every proposed finding | 6,102 | 0 / 6,101 / 1 | 2,926 / 3,019 / 157 | 3,062 |
-  | library `--sample 2000` (141 of 142 books with a lexicon) | 2,000 | 0 / 2,000 / 0 | 675 / 1,289 / 36 | 708 |
+  | 10 pilot books, every proposed finding | 6,102 | 0 / 6,101 / 1 | 2,895 / 3,051 / 156 | 3,022 |
+  | library `--sample 2000` (142 of 142 books with a lexicon) | 2,000 | 0 / 2,000 / 0 | 670 / 1,295 / 35 | 702 |
 
-  The new rejects are `overlap_dup` losers to a lifted fix. Hand-checked
-  against the chunk text: 100 random pilot lifts (98 right), all 87 pilot
-  lifts below `p` 0.40 (86), 40 random library lifts (40) and 25 from
-  newly stored lexicons (25) — about 249 of 252. The wrong ones: "coroned" →
-  Corinius where the book means Corund (*The Worm Ouroboros*), "silmarilli" →
-  silmarils where the book prints Silmarilli, and "zimiamvian caravel" →
-  Zimiamvia (the adjective was right).
+  The new rejects are `overlap_dup` losers to a lifted fix. Precision, rule
+  by rule against labelled findings and the books' stored lexicons:
+
+  | Label set | Supported: right / wrong / unsure | Held: right / wrong / unsure |
+  |---|---|---|
+  | blind gold set: 300 library-random findings a v1-style rule supported, 72 books (291 with a stored lexicon) | 272 / 0 / 1 | 9 / 8 / 1 |
+  | hand-checked v1 lifts (100 random pilot, all 87 below `p` 0.40, 40 library, 25 from newly stored lexicons; 242 with a stored lexicon) | 228 / 2 / 0 | 11 / 1 / 0 |
+
+  Together 500 of 503 supported are right (99.4%, an unsure counted wrong).
+  Still supported and wrong: "coroned" → Corinius where *The Worm Ouroboros*
+  means Corund, and "silmarilli" → silmarils where the book prints
+  Silmarilli; unsure: "palace" → Pallas (the word occurs literally in that
+  book). Held and wrong under v1: partial fixes leaving another misspelt
+  name (`kept_unknown_word`: "bromm" twice, "wenus", and "doris" / "chiang"
+  where the book's names are Dors and Shi Qiang), derived forms
+  (`removed_derived`: Trantorian, Zimiamvian), "cap'n" → captain
+  (`added_common_only`), and "annie" → anna (held only because the span also
+  keeps "claire", which no list knows — incidental). v1 → v2 held 40 pilot
+  and 6 library lifts; of the 44 v1 lifts the rule now holds, about 30 keep
+  a misspelt name (Fadawa, Odre, O'Dreide, Sapphira, Vardon) and about 14 are
+  right fixes whose span keeps a correct word no list knows (Rivendell,
+  Orodreth, cookfire, facto, Mikhail Vadimov).
+
+  **Residual risk** the rule cannot see: the lexicon's own spelling may be
+  wrong (the generated term was "Shi Chiang" for a book that prints Shi
+  Qiang), a nickname or dialect form may be the printed one ("Annie",
+  "Cap'n"), and a name may be swapped for a different lexicon name that
+  sounds alike.
 - **Not shipped** (measured on the same books): a "closer lexicon name"
   guard — hold when the removed words sound more like another lexicon name
   than the target — caught ~10 wrong names (Corund/Corinius, Orik/Eragon) but
   blocked ~60 right ones (19 "glayda" → Glaedr lost to the place Gil'ead); a
-  common-English guard on the removed side cost ~90 mostly right fixes;
-  findings longer than 2 words each side were left out rather than gated.
+  common-English guard on the removed side cost ~90 mostly right fixes; any
+  removed word that merely starts with the added one (not a derivational
+  suffix) would have held 64 lifts, nearly all right ("aliah" → Alia,
+  "bromm" → Brom); adding SCOWL's capitalised-word lists to the English list
+  changed no outcome. Findings longer than 2 words each side are left out
+  rather than gated.
 - **Known limitation.** As with the spelling pass, `db.DecideWork` treats a
   recipe's holds as final: a book whose lexicon is stored after a `--yes` run
   decided it is not seen until the next decide recipe. Run `--yes` once the

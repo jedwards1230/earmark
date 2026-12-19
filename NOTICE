@@ -28,8 +28,12 @@ Word Lists), release 2020.12.07 (http://wordlist.aspell.net/):
 
   internal/lexmatch/commonwords.txt — sizes 10 and 20 of SCOWL's english,
   american and british word lists, converted to UTF-8, lower-cased, with
-  possessives and apostrophe entries dropped, merged and sorted (the file's
-  header records the steps and the source archive's sha256)
+  possessives and apostrophe entries dropped, merged and sorted
+  internal/lexmatch/englishwords.txt — sizes 10 to 60 of the same lists plus
+  SCOWL's english contractions, processed the same way (apostrophe entries
+  kept), minus the words in commonwords.txt
+
+Each file's header records the steps and the source archive's sha256.
 
 SCOWL's full copyright and permission notices, including those of the lists
 it draws on, are in internal/lexmatch/SCOWL-Copyright.txt. Its main notice
