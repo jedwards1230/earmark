@@ -176,10 +176,20 @@ class Gate0Tests(unittest.TestCase):
         # Candidate starts late (head of 40 missing), skips 25 mid-way, then
         # invents text instead of the last 60 words.
         hyp = ref[40:120] + ref[145:240] + [f"x{i}" for i in range(70)]
+        self.assertEqual(gate0.dropped_runs(align(ref, hyp), ref, hyp), [40, 25, 60])
+        self.assertEqual(gate0.dropped_runs(align(ref, ref), ref, ref), [])
+        self.assertEqual(gate0.dropped_runs(align(ref, []), ref, []), [300])
+
+    def test_unanchored_edges_that_match_are_not_dropped(self):
+        # A repeated closing phrase has no unique 4-gram, so it sits outside the
+        # anchors on both sides; it is there, so it is not a dropped run.
+        body = [f"w{i}" for i in range(200)]
+        coda = ["send", "a", "man", "to", "the", "heart", "of", "the", "enemy"]
+        ref = coda + body + coda
+        hyp = coda + body + ["sent"] + coda[1:]
         al = align(ref, hyp)
-        self.assertEqual(gate0.dropped_runs(al, len(ref)), [40, 25, 60])
-        self.assertEqual(gate0.dropped_runs(align(ref, ref), len(ref)), [])
-        self.assertEqual(gate0.dropped_runs(align(ref, []), len(ref)), [300])
+        self.assertGreater(al.ref_start + len(ref) - al.ref_end, 0)
+        self.assertEqual(gate0.dropped_runs(al, ref, hyp), [1])
 
     def test_invented_tail_fails_p3(self):
         # alien-clay-24: the second window came back as invented words of about

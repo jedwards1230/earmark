@@ -44,7 +44,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
-from align import DEL, INS, align, char_distance
+from align import DEL, INS, OK, align, char_distance, levenshtein_ops
 from prepare import cut, silences
 from textnorm import name_key, norm_words
 
@@ -309,15 +309,39 @@ def hyp_window(i: int, j: int, r2h: dict[int, int], ins_after: dict[int, list[in
     return []
 
 
-def dropped_runs(al, n_ref: int) -> list[int]:
+def dropped_runs(al, ref: list[str], hyp: list[str]) -> list[int]:
     """Lengths of every run of production words the candidate is missing.
 
-    The aligner leaves production words before the first anchor and after the
-    last one out of ``al.ops``. Those are dropped too: a window that came back as
-    invented text, or a transcript that stops early, leaves its production words
-    there. They count as one run each, the head and the tail.
+    Inside the anchored range a run is consecutive deletions. The aligner leaves
+    production words before the first anchor and after the last out of
+    ``al.ops``; there, the unanchored head (and tail) of both sides are aligned
+    word by word, and a run is consecutive production words with no exact match
+    (deleted or substituted). Without an anchor nothing vouches for a
+    substitution, so a window that came back as invented text, or a transcript
+    that stops early, counts as dropped; matching edge words do not. An edge
+    where under half the production words match exactly is one run as a whole:
+    unrelated text still pairs up common words ("the", "and") by chance, and
+    those would otherwise split a hallucinated window into short pieces.
     """
-    runs = [al.ref_start] if al.ref_start else []
+    def edge(r: list[str], h: list[str], r0: int, h0: int) -> list[int]:
+        ops = levenshtein_ops(r, h, r0, h0)
+        if 2 * sum(op.kind == OK for op in ops) < len(r):
+            return [len(r)] if r else []
+        runs, run = [], 0
+        for op in ops:
+            if op.kind == INS:
+                continue
+            if op.kind == OK:
+                if run:
+                    runs.append(run)
+                run = 0
+            else:
+                run += 1
+        return runs + ([run] if run else [])
+
+    if not al.ops:  # no anchor at all: the whole track is unvouched for
+        return edge(list(ref), list(hyp), 0, 0)
+    runs = edge(ref[:al.ref_start], hyp[:al.hyp_head], 0, 0)
     run = 0
     for op in al.ops:
         if op.kind == DEL:
@@ -328,10 +352,8 @@ def dropped_runs(al, n_ref: int) -> list[int]:
             run = 0
     if run:
         runs.append(run)
-    tail = n_ref - al.ref_end
-    if tail > 0:
-        runs.append(tail)
-    return runs
+    h_end = len(hyp) - al.hyp_tail
+    return runs + edge(ref[al.ref_end:], hyp[h_end:], al.ref_end, h_end)
 
 
 def near(a: str, b: str) -> bool:
@@ -373,7 +395,7 @@ def score_arm(work: Path, arm: str | None, spec: dict) -> dict:
         content["tracks"] += 1
         content["prod_words"] += len(ptoks)
         content["hyp_words"] += len(htoks)
-        for n in dropped_runs(al, len(ptoks)):
+        for n in dropped_runs(al, ptoks, htoks):
             if n >= 20:
                 content["del_runs_ge20"] += 1
                 content["del_runs_ge20_at"].append(c["id"])

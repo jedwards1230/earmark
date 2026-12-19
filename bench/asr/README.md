@@ -84,9 +84,10 @@ lists:
 - `lex/judge-names-heldout`: the same lists without the scored tracks. This is the
   honest estimate.
 
-P3 counts every run of production words the candidate is missing, including the words
-before the first and after the last alignment anchor. Those cover a transcript that
-stops early or ends in invented text: `alien-clay-24` once came back with 1,155 invented
+P3 counts every run of production words the candidate is missing, including words
+before the first and after the last alignment anchor that the candidate does not match
+word for word (an edge where under half match counts whole). That covers a transcript
+that stops early or ends in invented text: `alien-clay-24` once came back with 1,155 invented
 words in place of the audio's last 1,021, and its word ratio stayed inside 0.95–1.05.
 
 An arm missing a result for any manifest clip fails (`INCOMPLETE`), and the missing
