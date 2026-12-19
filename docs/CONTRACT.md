@@ -6685,7 +6685,7 @@ in scope and writes the decisions (`decide.Apply`). `--sample`, `--seed` and
 - **Lock conflicts.** A batch transaction Postgres aborts as a deadlock
   victim (`40P01`) or a serialization failure (`40001`) is rolled back and run
   again from the start — re-locked, re-checked — up to 3 attempts with
-  jittered backoff (50–100 ms, then 100–200 ms), each retry logged at Warn.
+  jittered backoff (25–50 ms, then 50–100 ms), each retry logged at Warn.
   Only the attempt that commits is written and counted, so a retry never
   writes a batch twice or skews the counts and `--max-accepts`. After the
   third failure, or on any other error, the run fails as before: earlier
