@@ -17,6 +17,7 @@ import (
 	"github.com/jedwards1230/earmark/internal/db"
 	"github.com/jedwards1230/earmark/internal/fn"
 	"github.com/jedwards1230/earmark/internal/genai"
+	"github.com/jedwards1230/earmark/internal/lexmatch"
 	"github.com/jedwards1230/earmark/internal/recipe"
 	"github.com/jedwards1230/earmark/internal/spelling"
 	"github.com/jedwards1230/earmark/internal/systemone"
@@ -37,8 +38,10 @@ const (
 	// instead of judge confidence (CONTRACT §2.19 "Agreeing and conflicting
 	// findings"). 4: the one-spelling-per-book pass (spelling.RuleID) runs
 	// between evaluation and conflict ranking (CONTRACT §2.19 "One spelling
-	// per book").
-	ShouldApplyStepVersion = 4
+	// per book"). 5: the book-lexicon pass (lexmatch.RuleID) runs after the
+	// spelling pass and may apply a hold the book's lexicon supports
+	// (CONTRACT §2.19 "Book lexicon evidence").
+	ShouldApplyStepVersion = 5
 	// questionKey is the System One question name.
 	questionKey = "should_apply"
 )
@@ -159,8 +162,9 @@ type ShouldApplyParams struct {
 	ApplyP float64
 	// RejectP: p at or below it rejects. Default 0.20.
 	RejectP float64
-	// ApplyEvidence are the text-evidence kinds an apply needs (a subset of
-	// asin_verbatim, exact_repeat; non-empty). Default both.
+	// ApplyEvidence are the evidence kinds an apply may rest on (a subset of
+	// asin_verbatim, exact_repeat, book_lexicon; non-empty). Default the two
+	// text kinds. book_lexicon turns the lexicon pass on (LexiconApplyP).
 	ApplyEvidence []string
 	// RejectRequiresLowercase: a p ≤ reject_p reject also needs a replacement
 	// with no uppercase letter, or p < RejectFloor; otherwise it holds
@@ -169,33 +173,56 @@ type ShouldApplyParams struct {
 	// RejectFloor: with RejectRequiresLowercase, p below it rejects whatever
 	// the case. In [0, reject_p]; must be 0 without RejectRequiresLowercase.
 	RejectFloor float64
+	// LexiconApplyP: with book_lexicon in ApplyEvidence, a hold the book's
+	// lexicon supports (lexmatch) is applied at p ≥ LexiconApplyP. In [0, 1].
+	// Default DefaultLexiconApplyP.
+	LexiconApplyP float64
 	// PhoneticMinSim is rung 0's sound-alike threshold. Default 0.67.
 	PhoneticMinSim float64
 }
 
+// DefaultLexiconApplyP is lexicon_apply_p unless a preset or setting says
+// otherwise (CONTRACT §2.19 "Book lexicon evidence"): the default reject_p,
+// so a lexicon lifts what the model held above its reject band and never a
+// hold it leaned against.
+const DefaultLexiconApplyP = 0.20
+
 // applyEvidenceKinds are the evidence kinds an apply may rest on, in
 // canonical order.
-var applyEvidenceKinds = []string{EvidenceASINVerbatim, EvidenceExactRepeat}
+var applyEvidenceKinds = []string{EvidenceASINVerbatim, EvidenceExactRepeat, EvidenceBookLexicon}
+
+// textEvidenceKinds are the kinds TextEvidence finds, which Decide applies on.
+var textEvidenceKinds = []string{EvidenceASINVerbatim, EvidenceExactRepeat}
 
 // DefaultShouldApplyParams returns the default policy: apply at p ≥ 0.85
-// with either kind of text evidence, reject at p ≤ 0.20. It is also Jev's
-// preset (CONTRACT §2.19 "Decide policy").
+// with either kind of text evidence, reject at p ≤ 0.20, no book-lexicon
+// evidence. It is also Jev's preset (CONTRACT §2.19 "Decide policy").
 func DefaultShouldApplyParams() ShouldApplyParams {
 	return ShouldApplyParams{
 		ApplyP: 0.85, RejectP: 0.20,
-		ApplyEvidence:  slices.Clone(applyEvidenceKinds),
+		ApplyEvidence:  slices.Clone(textEvidenceKinds),
+		LexiconApplyP:  DefaultLexiconApplyP,
 		PhoneticMinSim: DefaultParams().SoundAlikeThreshold,
 	}
 }
 
+// LexiconEnabled reports whether book_lexicon is an allowed apply evidence
+// kind: the lexicon pass runs only then.
+func (p ShouldApplyParams) LexiconEnabled() bool {
+	return slices.Contains(p.ApplyEvidence, EvidenceBookLexicon)
+}
+
 // Validate requires 0 ≤ reject_p < apply_p ≤ 1, a non-empty set of known
 // apply evidence kinds without repeats, 0 ≤ reject_floor ≤ reject_p (and 0
-// unless reject_requires_lowercase), and a sound-alike threshold in (0, 1].
+// unless reject_requires_lowercase), 0 ≤ lexicon_apply_p ≤ 1, and a
+// sound-alike threshold in (0, 1].
 func (p ShouldApplyParams) Validate() error {
 	ok := func(f float64) bool { return !math.IsNaN(f) && f >= 0 && f <= 1 }
 	switch {
 	case !ok(p.ApplyP) || !ok(p.RejectP) || p.RejectP >= p.ApplyP:
 		return fmt.Errorf("decide: need 0 ≤ reject_p (%v) < apply_p (%v) ≤ 1", p.RejectP, p.ApplyP)
+	case !ok(p.LexiconApplyP):
+		return fmt.Errorf("decide: lexicon_apply_p %v outside [0, 1]", p.LexiconApplyP)
 	case !ok(p.PhoneticMinSim) || p.PhoneticMinSim == 0:
 		return fmt.Errorf("decide: phonetic_min_sim %v outside (0, 1]", p.PhoneticMinSim)
 	case len(p.ApplyEvidence) == 0:
@@ -240,15 +267,30 @@ func (p ShouldApplyParams) PolicyParams() map[string]any {
 		config.ParamApplyEvidence:           p.applyEvidence(),
 		config.ParamRejectRequiresLowercase: p.RejectRequiresLowercase,
 		config.ParamRejectFloor:             p.RejectFloor,
+		config.ParamLexiconApplyP:           p.LexiconApplyP,
 	}
 }
 
 // Describe is the policy in one line: "apply p ≥ 0.85 with asin_verbatim or
-// exact_repeat · reject p ≤ 0.20". Thresholds print exactly (at least two
+// exact_repeat · reject p ≤ 0.20", with ", or p ≥ 0.40 with book_lexicon"
+// after the text kinds when the lexicon pass is on. Thresholds print exactly (at least two
 // decimals, more when the value has them: 0.855 is never shown as 0.85), so
 // the line a reviewer gates a run on is the policy the recipe holds.
 func (p ShouldApplyParams) Describe() string {
-	s := fmt.Sprintf("apply p ≥ %s with %s · reject p ≤ %s", fmtP(p.ApplyP), strings.Join(p.applyEvidence(), " or "), fmtP(p.RejectP))
+	var text []string
+	for _, k := range p.applyEvidence() {
+		if k != EvidenceBookLexicon {
+			text = append(text, k)
+		}
+	}
+	var applies []string
+	if len(text) > 0 {
+		applies = append(applies, fmt.Sprintf("p ≥ %s with %s", fmtP(p.ApplyP), strings.Join(text, " or ")))
+	}
+	if p.LexiconEnabled() {
+		applies = append(applies, fmt.Sprintf("p ≥ %s with %s", fmtP(p.LexiconApplyP), EvidenceBookLexicon))
+	}
+	s := fmt.Sprintf("apply %s · reject p ≤ %s", strings.Join(applies, ", or "), fmtP(p.RejectP))
 	if p.RejectRequiresLowercase {
 		if p.RejectFloor > 0 {
 			s += fmt.Sprintf(" if the replacement is lowercase or p < %s", fmtP(p.RejectFloor))
@@ -289,6 +331,8 @@ func (p ShouldApplyParams) recipeParams() map[string]any {
 		"clip_words":                ClipWords,
 		"spelling_rule":             spelling.RuleID,
 		"spelling_min_pilot":        spelling.MinPilot,
+		"lexicon_rule":              lexmatch.RuleID,
+		"lexicon_apply_p":           p.LexiconApplyP,
 	}
 }
 

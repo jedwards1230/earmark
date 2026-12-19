@@ -191,7 +191,7 @@ func init() {
 	f.StringVar(&setOpts.model, "model", "", "model id to request (default: the endpoint's model)")
 	f.StringVar(&setOpts.expectedModel, "expected-model", "", "pin: the model that should answer (default: the requested model)")
 	f.StringVar(&setOpts.revision, "revision", "", "pin: weights revision (HF commit, Ollama digest, provider snapshot)")
-	f.StringArrayVar(&setOpts.params, "param", nil, "pin param key=value (known: usd_per_mtok_in; propose: reasoning_effort, chat_template_kwargs, temperature; decide policy: apply_p, reject_p, apply_evidence, reject_requires_lowercase, reject_floor); repeatable")
+	f.StringArrayVar(&setOpts.params, "param", nil, "pin param key=value (known: usd_per_mtok_in; propose: reasoning_effort, chat_template_kwargs, temperature; decide policy: apply_p, reject_p, apply_evidence, reject_requires_lowercase, reject_floor, lexicon_apply_p); repeatable")
 	f.StringVar(&setOpts.note, "note", "", "why, recorded in the history")
 	f.BoolVar(&setOpts.noProbe, "no-probe", false, "embed only: store without embedding a probe string to check the vector dimension (running processes still probe before switching)")
 	unsetCmd.Flags().StringVar(&unsetNote, "note", "", "why, recorded in the history")

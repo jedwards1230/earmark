@@ -40,6 +40,12 @@
 // strong spellings for a future context consumer; nothing feeds them to a
 // model yet.
 //
+// The lexicon pass (lexicon.go, CONTRACT §2.19 "Book lexicon evidence") runs
+// after the spelling pass and before conflicts are ranked, only when the
+// policy's apply_evidence includes book_lexicon: a held mishearing whose
+// 1–2-word change the book's current lexicon supports (internal/lexmatch) is
+// applied lexicon_supported at p ≥ lexicon_apply_p. Rejects are never lifted.
+//
 // DryRun (`earmark decide`) runs the whole step over a deterministic sample
 // and builds a Report — outcomes, reasons, a p histogram, cost and a backlog
 // projection — and, in calibration mode, agreement with decisions people

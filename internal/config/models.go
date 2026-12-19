@@ -266,11 +266,16 @@ const (
 	// ParamRejectFloor: with reject_requires_lowercase, p below it rejects
 	// whatever the case; [0, 1].
 	ParamRejectFloor = "reject_floor"
+	// ParamLexiconApplyP: with book_lexicon in apply_evidence, the p at or
+	// above which a hold the book's lexicon supports is applied; [0, 1]
+	// (CONTRACT §2.19 "Book lexicon evidence").
+	ParamLexiconApplyP = "lexicon_apply_p"
 )
 
 // DecidePolicyParams are the decide policy keys, in display order.
 var DecidePolicyParams = []string{
 	ParamApplyP, ParamRejectP, ParamApplyEvidence, ParamRejectRequiresLowercase, ParamRejectFloor,
+	ParamLexiconApplyP,
 }
 
 // IsDecidePolicyParam reports whether key is a decide policy key.
@@ -461,7 +466,7 @@ func validatePinParams(step string, params map[string]any) error {
 			if _, err := JudgePromptParam(v); err != nil {
 				return &pinParamError{fmt.Sprintf(".%s %v", k, err)}
 			}
-		case ParamApplyP, ParamRejectP, ParamRejectFloor:
+		case ParamApplyP, ParamRejectP, ParamRejectFloor, ParamLexiconApplyP:
 			if f, ok := toFloat(v); !ok || f < 0 || f > 1 || math.IsNaN(f) {
 				return &pinParamError{fmt.Sprintf(".%s must be a number in [0, 1], got %v", k, v)}
 			}

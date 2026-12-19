@@ -22,3 +22,26 @@ Apache Commons Codec's NOTICE reads:
 
   This product includes software developed at
   The Apache Software Foundation (https://www.apache.org/).
+
+This product includes a word list derived from SCOWL (Spell Checker Oriented
+Word Lists), release 2020.12.07 (http://wordlist.aspell.net/):
+
+  internal/lexmatch/commonwords.txt — sizes 10 and 20 of SCOWL's english,
+  american and british word lists, converted to UTF-8, lower-cased, with
+  possessives and apostrophe entries dropped, merged and sorted (the file's
+  header records the steps and the source archive's sha256)
+
+SCOWL's full copyright and permission notices, including those of the lists
+it draws on, are in internal/lexmatch/SCOWL-Copyright.txt. Its main notice
+reads:
+
+  Copyright 2000-2018 by Kevin Atkinson
+
+  Permission to use, copy, modify, distribute and sell these word
+  lists, the associated scripts, the output created from the scripts,
+  and its documentation for any purpose is hereby granted without fee,
+  provided that the above copyright notice appears in all copies and
+  that both that copyright notice and this permission notice appear in
+  supporting documentation. Kevin Atkinson makes no representations
+  about the suitability of this array for any purpose. It is provided
+  "as is" without express or implied warranty.

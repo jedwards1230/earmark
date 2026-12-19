@@ -338,6 +338,9 @@ func TestReportGolden(t *testing.T) {
 
 	rep.Grouping = grouping
 	rep.addShadowCalls([]*item{mk(IssueMisheardWord, DecisionHold, ReasonUncertain, EvidenceNone, true, p(0.5), false, 700*time.Millisecond, "")})
+	rep.Lexicon = &LexiconStats{Books: 3, WithLexicon: 2, Checked: 9, Supported: 5, BelowP: 1, RejectedSupported: 1,
+		Lifted:   map[string]int{ReasonUncertain: 2, ReasonSpellingConflict: 1},
+		Verdicts: map[string]int{"supported": 5, "added_not_lexicon": 3, "no_hunk": 1}}
 
 	wrep := buildReport(RunOptions{Scope: db.DecideScope{Sample: 2000}}, strings.Repeat("ab", 32), items, nil)
 	wrep.DryRun = false

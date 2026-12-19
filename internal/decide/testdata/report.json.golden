@@ -5,9 +5,11 @@
   "model": "jev-1.13.0",
   "policy": {
     "apply_evidence": [
-      "asin_verbatim"
+      "asin_verbatim",
+      "book_lexicon"
     ],
     "apply_p": 0.85,
+    "lexicon_apply_p": 0.2,
     "reject_floor": 0.1,
     "reject_p": 0.2,
     "reject_requires_lowercase": true
@@ -37,6 +39,23 @@
     "conflict_lines": [
       "1a2b3c4d \"walked\" → \"woked\" p 0.60 kept · 5e6f7a8b \"walked\" → \"worked\" p 0.40 overlap_dup → 1a2b3c4d"
     ]
+  },
+  "lexicon": {
+    "books": 3,
+    "with_lexicon": 2,
+    "checked": 9,
+    "supported": 5,
+    "lifted": {
+      "spelling_conflict": 1,
+      "uncertain": 2
+    },
+    "below_p": 1,
+    "rejected_supported": 1,
+    "verdicts": {
+      "added_not_lexicon": 3,
+      "no_hunk": 1,
+      "supported": 5
+    }
   },
   "cells": [
     {

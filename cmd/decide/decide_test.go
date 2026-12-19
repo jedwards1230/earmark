@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -403,7 +404,7 @@ func TestResolvePolicyInEveryMode(t *testing.T) {
 				t.Errorf("report policy %v (%s)", rep.Policy, rep.PolicySource)
 			}
 			for _, r := range store.recipes {
-				if ev, _ := r.Params["apply_evidence"].([]string); len(ev) != 1 || ev[0] != decidepkg.EvidenceASINVerbatim {
+				if ev, _ := r.Params["apply_evidence"].([]string); !slices.Equal(ev, []string{decidepkg.EvidenceASINVerbatim, decidepkg.EvidenceBookLexicon}) {
 					t.Errorf("registered recipe apply_evidence %v", r.Params["apply_evidence"])
 				}
 			}

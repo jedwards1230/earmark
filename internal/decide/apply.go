@@ -143,6 +143,7 @@ func Apply(ctx context.Context, store WriteStore, asker Asker, o ApplyOptions) (
 
 	ws := &WriteStats{}
 	spellings := newSpellingPass(store) // one book model per book for the whole run
+	lexicons := newLexiconPass(store, o.Params)
 	var all, shadows []*item
 	var grouping Grouping
 	scope := db.DecideWorkScope{
@@ -190,6 +191,9 @@ func Apply(ctx context.Context, store WriteStore, asker Asker, o ApplyOptions) (
 		if err := spellings.run(ctx, prep.items); err != nil {
 			return nil, err
 		}
+		if err := lexicons.run(ctx, prep.items); err != nil {
+			return nil, err
+		}
 		resolveConflicts(prep.items, &grouping, false)
 		// Written: the page's findings and the duplicates grouped with them.
 		// A conflict shadow was only asked for its p; it is decided on its
@@ -227,6 +231,7 @@ func Apply(ctx context.Context, store WriteStore, asker Asker, o ApplyOptions) (
 	rep.Write = ws
 	rep.Grouping = grouping
 	rep.SpellingSkippedBooks = spellings.skipped
+	rep.Lexicon = lexicons.statsOrNil()
 	rep.addShadowCalls(shadows)
 	return rep, nil
 }

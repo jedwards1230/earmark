@@ -207,11 +207,13 @@ func TestCurrentRecipeFollowsPolicy(t *testing.T) {
 }
 
 func TestParsePolicyFlags(t *testing.T) {
-	got, err := ParsePolicyFlags([]string{"apply_p=0.9", "reject_requires_lowercase=true", "apply_evidence=asin_verbatim"})
+	got, err := ParsePolicyFlags([]string{"apply_p=0.9", "reject_requires_lowercase=true", "apply_evidence=asin_verbatim",
+		"lexicon_apply_p=0.3"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := map[string]any{config.ParamApplyP: 0.9, config.ParamRejectRequiresLowercase: true, config.ParamApplyEvidence: "asin_verbatim"}
+	want := map[string]any{config.ParamApplyP: 0.9, config.ParamRejectRequiresLowercase: true, config.ParamApplyEvidence: "asin_verbatim",
+		config.ParamLexiconApplyP: 0.3}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("got %#v, want %#v", got, want)
 	}
@@ -229,9 +231,11 @@ func TestPolicyDescribe(t *testing.T) {
 	_, clef, _ := PresetFor("clef:27b")
 	for p, want := range map[*ShouldApplyParams]string{
 		ptr(DefaultShouldApplyParams()): "apply p ≥ 0.85 with asin_verbatim or exact_repeat · reject p ≤ 0.20",
-		&clef:                           "apply p ≥ 0.85 with asin_verbatim · reject p ≤ 0.20 if the replacement is lowercase or p < 0.10",
+		&clef:                           "apply p ≥ 0.85 with asin_verbatim, or p ≥ 0.20 with book_lexicon · reject p ≤ 0.20 if the replacement is lowercase or p < 0.10",
 		{ApplyP: 0.855, RejectP: 0.2, ApplyEvidence: []string{EvidenceExactRepeat}, RejectRequiresLowercase: true, RejectFloor: 0.005}: "apply p ≥ 0.855 with exact_repeat · reject p ≤ 0.20 if the replacement is lowercase or p < 0.005",
 		{ApplyP: 1, RejectP: 0, ApplyEvidence: []string{EvidenceASINVerbatim}}:                                                         "apply p ≥ 1.00 with asin_verbatim · reject p ≤ 0.00",
+		{ApplyP: 0.85, RejectP: 0.2, ApplyEvidence: []string{EvidenceBookLexicon, EvidenceASINVerbatim}, LexiconApplyP: 0.3}:           "apply p ≥ 0.85 with asin_verbatim, or p ≥ 0.30 with book_lexicon · reject p ≤ 0.20",
+		{ApplyP: 0.85, RejectP: 0.2, ApplyEvidence: []string{EvidenceBookLexicon}, LexiconApplyP: 0}:                                   "apply p ≥ 0.00 with book_lexicon · reject p ≤ 0.20",
 	} {
 		if got := p.Describe(); got != want {
 			t.Errorf("Describe() = %q, want %q", got, want)
@@ -240,3 +244,31 @@ func TestPolicyDescribe(t *testing.T) {
 }
 
 func ptr[T any](v T) *T { return &v }
+
+// lexicon_apply_p resolves like every policy key, and only a value of the
+// right type is taken.
+func TestPolicyLexiconApplyP(t *testing.T) {
+	p := DefaultShouldApplyParams()
+	set, err := p.with(map[string]any{config.ParamLexiconApplyP: 0.25, config.ParamApplyEvidence: "asin_verbatim,book_lexicon"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(set, []string{config.ParamApplyEvidence, config.ParamLexiconApplyP}) || p.LexiconApplyP != 0.25 || !p.LexiconEnabled() {
+		t.Errorf("set %v, params %+v", set, p)
+	}
+	if err := p.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.with(map[string]any{config.ParamLexiconApplyP: "high"}); err == nil {
+		t.Error("a string lexicon_apply_p was accepted")
+	}
+	// The policy is in the recipe: changing lexicon_apply_p is a new recipe.
+	a, _ := ShouldApplyFn(p)
+	p.LexiconApplyP = 0.5
+	b, _ := ShouldApplyFn(p)
+	ida, _ := a.Recipe("").ID()
+	idb, _ := b.Recipe("").ID()
+	if ida == idb {
+		t.Error("lexicon_apply_p is not in the recipe")
+	}
+}

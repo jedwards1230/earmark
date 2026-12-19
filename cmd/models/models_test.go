@@ -324,7 +324,7 @@ func TestDecidePolicy(t *testing.T) {
 		params: []string{"reject_floor=0.05", "usd_per_mtok_in=0.01"}}, "cli:justin"))
 	assert.Equal(t, 0.05, st.rows["decide"].Params[config.ParamRejectFloor])
 	out := buf.String()
-	assert.Contains(t, out, "decide policy: apply p ≥ 0.85 with asin_verbatim · reject p ≤ 0.20 if the replacement is lowercase or p < 0.05")
+	assert.Contains(t, out, "decide policy: apply p ≥ 0.85 with asin_verbatim, or p ≥ 0.20 with book_lexicon · reject p ≤ 0.20 if the replacement is lowercase or p < 0.05")
 	assert.Contains(t, out, "source db (reject_floor) over preset clef")
 	assert.Contains(t, out, "usd_per_mtok_in=0.01")
 	assert.NotContains(t, out, "reject_floor=0.05", "policy keys are not shown as pins")

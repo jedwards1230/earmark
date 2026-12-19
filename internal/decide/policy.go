@@ -54,7 +54,10 @@ const (
 //	         it over-scores intentional repetition, so exact_repeat is
 //	         excluded); reject at p ≤ 0.20 only a lowercase replacement or
 //	         p < 0.10 (55 such rejects, 96% junk) — a capitalised low-p
-//	         replacement holds.
+//	         replacement holds. Book-lexicon evidence at p ≥ 0.20
+//	         (2026-12-19, 10 books + a 2,000-finding library sample: 223
+//	         hand-checked lifts, 220 right; Clef's p does not separate the
+//	         wrong ones, 86/87 right below p 0.40).
 //
 // ok=false for any other model.
 func PresetFor(model string) (name string, p ShouldApplyParams, ok bool) {
@@ -67,7 +70,8 @@ func PresetFor(model string) (name string, p ShouldApplyParams, ok bool) {
 		return PresetJev, DefaultShouldApplyParams(), true
 	case strings.HasPrefix(id, "clef"):
 		p := DefaultShouldApplyParams()
-		p.ApplyEvidence = []string{EvidenceASINVerbatim}
+		p.ApplyEvidence = []string{EvidenceASINVerbatim, EvidenceBookLexicon}
+		p.LexiconApplyP = DefaultLexiconApplyP
 		p.RejectRequiresLowercase = true
 		p.RejectFloor = 0.10
 		return PresetClef, p, true
@@ -158,7 +162,7 @@ func (p *ShouldApplyParams) with(params map[string]any) ([]string, error) {
 		}
 		v := params[k]
 		switch k {
-		case config.ParamApplyP, config.ParamRejectP, config.ParamRejectFloor:
+		case config.ParamApplyP, config.ParamRejectP, config.ParamRejectFloor, config.ParamLexiconApplyP:
 			f, ok := config.ParamFloat(v)
 			if !ok {
 				return nil, fmt.Errorf("%s must be a number, got %v", k, v)
@@ -168,6 +172,8 @@ func (p *ShouldApplyParams) with(params map[string]any) ([]string, error) {
 				p.ApplyP = f
 			case config.ParamRejectP:
 				p.RejectP = f
+			case config.ParamLexiconApplyP:
+				p.LexiconApplyP = f
 			default:
 				p.RejectFloor = f
 			}
