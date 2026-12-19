@@ -390,7 +390,7 @@ func TestIntegrationPolicyInModelSettings(t *testing.T) {
 	params := map[string]any{
 		config.ParamRejectFloor:             0.05,
 		config.ParamRejectRequiresLowercase: true,
-		config.ParamApplyEvidence:           []string{EvidenceASINVerbatim},
+		config.ParamApplyEvidence:           []string{EvidenceASINVerbatim, EvidenceBookLexicon},
 		config.ParamUSDPerMTokIn:            0.01,
 	}
 	if _, _, err := d.SetModelSetting(ctx, db.ModelSetting{Step: "decide", EndpointID: "litellm-s1", Model: "clef:27b",

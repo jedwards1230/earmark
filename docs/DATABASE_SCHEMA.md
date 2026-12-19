@@ -624,7 +624,7 @@ CREATE TABLE finding_events (
     created_at        TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
     anchor_offset     INTEGER,                -- migration 13: the OLD offset on a reanchor_moved row
     related_finding_id UUID,                  -- migration 15: a duplicate's representative / an overlap_dup's winner (no FK)
-    detail            JSONB                   -- migration 19: a decision's audit record (the audio-vote rung's votes, rung "asr_vote"; the spelling pass's group, rung "spelling"); object or NULL
+    detail            JSONB                   -- migration 19: a decision's audit record (the audio-vote rung's votes, rung "asr_vote"; the spelling pass's group, rung "spelling"; the lexicon pass's match, rung "lexicon"); object or NULL
 );
 -- indexes: (finding_id, id DESC), (recipe_id, created_at), (transcript_id, created_at),
 --          finding_events_related_idx: (related_finding_id) WHERE related_finding_id IS NOT NULL
@@ -654,7 +654,12 @@ should_apply reasons, the audio-vote rung's, and — since decide step_version
 "targets":[…],"original":…,"target":…,"contradictory":bool,"strong":…,
 "strong_source":"applied|pilots|","counts":{spelling:{"applied":n,
 "pilots":{model:n},"production":n}},"action":…,"prior_reason":…}` (CONTRACT
-§2.19 "One spelling per book"). No migration: both columns already exist.
+§2.19 "One spelling per book"). Since decide step_version 5 the book-lexicon
+pass adds `lexicon_supported` (apply; evidence stays `none`) with `detail`
+`{"rung":"lexicon","rule":"lexicon_words@v2","lexicon_id":n,"added":[…],
+"removed":[…],"terms":[…],"prior_reason":…,"spelling":{…}}` (`spelling` only
+when the spelling pass had held it; CONTRACT §2.19 "Book lexicon evidence").
+No migration: both columns already exist.
 
 ### 11a. `judge_passes` — Judge passes (CONTRACT §2.15 "Lineage")
 

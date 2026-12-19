@@ -22,6 +22,13 @@ const (
 	EvidenceExactRepeat = "exact_repeat"
 	// EvidenceNone — no text evidence.
 	EvidenceNone = "none"
+	// EvidenceBookLexicon — the book's lexicon supports the correction
+	// (lexmatch, CONTRACT §2.19 "Book lexicon evidence"). A policy kind
+	// (apply_evidence), not a TextEvidence result, and never persisted as
+	// finding_events.evidence (its CHECK allows the three above): an apply it
+	// lifts records evidence none, reason lexicon_supported, and the
+	// lexicon's words in detail.
+	EvidenceBookLexicon = "book_lexicon"
 )
 
 // EvidenceRule names the rule TextEvidence implements (user decision D2(a)).

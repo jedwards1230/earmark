@@ -113,7 +113,7 @@ call is made for it and nothing about the decisions changes.
 
 Policy: each decide model has its own apply/reject rule (CONTRACT §2.19
 "Decide policy") — apply_p, reject_p, apply_evidence,
-reject_requires_lowercase, reject_floor — resolved per key: --policy
+reject_requires_lowercase, reject_floor, lexicon_apply_p — resolved per key: --policy
 key=value for this run, else the decide step's model_settings params
 ('earmark models set decide --param apply_p=0.9'), else MODELS_FILE
 steps.decide.params, else the built-in preset for the model (jev-*, clef*),
@@ -177,6 +177,16 @@ finding established is applied spelling_established. A book over a read cap
 is skipped (counted in the report). Rejects,
 duplicates and other holds are untouched. The group is recorded in
 finding_events.detail (rung "spelling"). A dry run shows the reasons too.
+
+Book lexicon evidence (CONTRACT §2.19 "Book lexicon evidence"): when the
+policy's apply_evidence includes book_lexicon (the clef preset does), a held
+misheard_proper_noun / misheard_word / homophone finding whose differing words
+(one or two each side) become words of the book's stored lexicon — removing no
+lexicon word, function word or derived form of the name, adding at least one
+uncommon word, and keeping no word that is neither English nor the lexicon's — is
+applied lexicon_supported at p ≥ lexicon_apply_p (default 0.20). Rejects are
+never lifted. The match is recorded in finding_events.detail (rung "lexicon");
+the report's lexicon line counts what the pass saw.
 
 --audio-vote runs the audio-vote rung instead (CONTRACT §2.19 "Audio-vote
 rung"): it asks no model. It takes every HELD finding (proposed, latest
@@ -242,7 +252,7 @@ func init() {
 	f.IntVar(&opts.maxAccepts, "max-accepts", 0, "with --yes: stop after N accepts (bounds the re-embed; 0 = no cap)")
 	f.StringVar(&opts.overrideEndpoint, "endpoint", "", "this run only: the AI_ENDPOINTS id (a systemone endpoint) to ask (default: the decide step's effective endpoint)")
 	f.StringVar(&opts.overrideModel, "model", "", "this run only: the pinned System One model id to ask (default: the decide step's effective model)")
-	f.StringArrayVar(&opts.policyFlags, "policy", nil, "this run only: a decide policy key=value (apply_p, reject_p, apply_evidence, reject_requires_lowercase, reject_floor) over the model's policy; repeatable")
+	f.StringArrayVar(&opts.policyFlags, "policy", nil, "this run only: a decide policy key=value (apply_p, reject_p, apply_evidence, reject_requires_lowercase, reject_floor, lexicon_apply_p) over the model's policy; repeatable")
 	f.BoolVar(&opts.audioVote, "audio-vote", false, "decide held findings from second-ASR votes (no model call; CONTRACT §2.19 \"Audio-vote rung\")")
 	f.StringArrayVar(&opts.audioModels, "audio-model", nil, "with --audio-vote: a pilot model <model_id>@<revision> that must agree; repeatable, at least 2; with --audio-rule, replaces MODELS_FILE audio_vote")
 	f.StringVar(&opts.audioRule, "audio-rule", "", "with --audio-vote: the vote rule counted (finding_asr_votes.detail.rule); with --audio-model, replaces MODELS_FILE audio_vote")

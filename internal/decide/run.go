@@ -155,6 +155,10 @@ func DryRun(ctx context.Context, store RunStore, asker Asker, o RunOptions) (*Re
 	var grouping Grouping
 	grouping.addGroups(prep.groups, true)
 	spellings := newSpellingPass(store)
+	var lexicons *lexiconPass
+	if !o.Rung0Only {
+		lexicons = newLexiconPass(store, o.Params)
+	}
 	if o.Rung0Only {
 		rec.Phase("rung-0")
 		rung0Outcomes(prep.items)
@@ -169,6 +173,9 @@ func DryRun(ctx context.Context, store RunStore, asker Asker, o RunOptions) (*Re
 		if err := spellings.run(ctx, prep.items); err != nil {
 			return nil, err
 		}
+		if err := lexicons.run(ctx, prep.items); err != nil {
+			return nil, err
+		}
 		resolveConflicts(prep.items, &grouping, true)
 	}
 	if err := ctx.Err(); err != nil {
@@ -178,6 +185,7 @@ func DryRun(ctx context.Context, store RunStore, asker Asker, o RunOptions) (*Re
 	rep := buildReport(o, recipeID, items, backlog)
 	rep.Grouping = grouping
 	rep.SpellingSkippedBooks = spellings.skipped
+	rep.Lexicon = lexicons.statsOrNil()
 	rep.addShadowCalls(shadows)
 	if o.Scope.Calibrate {
 		sweep := o.Sweep

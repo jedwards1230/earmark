@@ -31,7 +31,7 @@ func TestShouldApplyPromptPinned(t *testing.T) {
 	if ShouldApplyPromptSHA256 != want {
 		t.Errorf("ShouldApplyPromptSHA256 = %s, want %s — bump ShouldApplyPromptVersion when the question changes", ShouldApplyPromptSHA256, want)
 	}
-	if ShouldApplyPromptVersion != "should_apply@v2" || ShouldApplyModel != "jev-1.13.0" || ShouldApplyStepVersion != 4 {
+	if ShouldApplyPromptVersion != "should_apply@v2" || ShouldApplyModel != "jev-1.13.0" || ShouldApplyStepVersion != 5 {
 		t.Errorf("identity changed: %s %s step %d", ShouldApplyPromptVersion, ShouldApplyModel, ShouldApplyStepVersion)
 	}
 	// An earlier prompt's hash must never come back: its cached answers would
@@ -239,6 +239,12 @@ func TestShouldApplyParamsValidate(t *testing.T) {
 		"floor above reject_p":    func(p *ShouldApplyParams) { p.RejectRequiresLowercase, p.RejectFloor = true, 0.25 },
 		"floor negative":          func(p *ShouldApplyParams) { p.RejectRequiresLowercase, p.RejectFloor = true, -0.01 },
 		"floor NaN":               func(p *ShouldApplyParams) { p.RejectRequiresLowercase, p.RejectFloor = true, math.NaN() },
+		"lexicon_apply_p > 1":     func(p *ShouldApplyParams) { p.LexiconApplyP = 1.01 },
+		"lexicon_apply_p < 0":     func(p *ShouldApplyParams) { p.LexiconApplyP = -0.1 },
+		"lexicon_apply_p NaN":     func(p *ShouldApplyParams) { p.LexiconApplyP = math.NaN() },
+		"book_lexicon twice": func(p *ShouldApplyParams) {
+			p.ApplyEvidence = []string{EvidenceBookLexicon, EvidenceBookLexicon}
+		},
 	}
 	for name, mut := range tests {
 		t.Run(name, func(t *testing.T) {
@@ -258,6 +264,23 @@ func TestShouldApplyParamsValidate(t *testing.T) {
 	ok.RejectRequiresLowercase = true
 	if err := ok.Validate(); err != nil {
 		t.Errorf("lowercase rule without a floor should validate: %v", err)
+	}
+	ok.ApplyEvidence = []string{EvidenceBookLexicon}
+	if err := ok.Validate(); err != nil || !ok.LexiconEnabled() {
+		t.Errorf("book_lexicon alone should validate and enable the pass: %v", err)
+	}
+}
+
+// book_lexicon is a policy kind only: finding_events.evidence's CHECK knows
+// three values, and a lexicon apply records none.
+func TestBookLexiconNeverPersisted(t *testing.T) {
+	for _, k := range []string{db.EvidenceASINVerbatim, db.EvidenceExactRepeat, db.EvidenceNone} {
+		if k == EvidenceBookLexicon {
+			t.Fatalf("book_lexicon is a persisted evidence value")
+		}
+	}
+	if got, _ := DefaultShouldApplyParams().Decide(0.99, EvidenceBookLexicon, IssueMisheardWord, "x"); got != DecisionHold {
+		t.Errorf("Decide on book_lexicon as text evidence = %s, want hold (the pass lifts, Decide never does)", got)
 	}
 }
 
@@ -587,8 +610,9 @@ func TestEvaluatorRecipe(t *testing.T) {
 	}
 }
 
-// Step version 4 (the one-spelling-per-book pass; 3 added grouping of agreeing
-// findings and conflicts ranked by p) is a new decide recipe: the same model,
+// Step version 5 (the book-lexicon pass; 4 added the one-spelling-per-book
+// pass, 3 grouping of agreeing findings and conflicts ranked by p) is a new
+// decide recipe: the same model,
 // prompt and policy under an older step has another id, so older decisions are
 // re-checked rather than taken as this recipe's, and "decided under this
 // recipe" never matches an older run.
@@ -599,7 +623,7 @@ func TestStepVersionBumpChangesRecipe(t *testing.T) {
 	}
 	cur := f.Recipe("")
 	old := cur
-	old.StepVersion = 3
+	old.StepVersion = 4
 	curID, err := cur.ID()
 	if err != nil {
 		t.Fatal(err)
@@ -608,8 +632,8 @@ func TestStepVersionBumpChangesRecipe(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cur.StepVersion != 4 || curID == oldID {
-		t.Errorf("step %d: id %s, step-3 id %s — the bump must mint a new recipe", cur.StepVersion, curID, oldID)
+	if cur.StepVersion != 5 || curID == oldID {
+		t.Errorf("step %d: id %s, step-4 id %s — the bump must mint a new recipe", cur.StepVersion, curID, oldID)
 	}
 }
 

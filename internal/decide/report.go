@@ -66,6 +66,10 @@ type Report struct {
 	// SpellingSkippedBooks counts the books the spelling pass skipped for
 	// being over a read cap (CONTRACT §2.19 "One spelling per book").
 	SpellingSkippedBooks int `json:"spelling_skipped_books,omitempty"`
+	// Lexicon is what the book-lexicon pass saw and lifted; nil when the
+	// policy does not allow book_lexicon evidence (CONTRACT §2.19 "Book
+	// lexicon evidence").
+	Lexicon *LexiconStats `json:"lexicon,omitempty"`
 	// Cells is outcome × issue_type × evidence.
 	Cells []Cell `json:"cells"`
 	// Reasons counts the decision rule's reasons (holds and model rejects).
@@ -369,6 +373,12 @@ func (r *Report) Print(w io.Writer, asJSON bool) error {
 	if r.SpellingSkippedBooks > 0 {
 		p("spelling pass:    skipped %d book(s) over a read cap\n", r.SpellingSkippedBooks)
 	}
+	if l := r.Lexicon; l != nil {
+		p("lexicon pass:     %d/%d book(s) with a lexicon · checked %d · supported %d · lifted %d (%s) · below lexicon_apply_p %d · model-rejected %d\n",
+			l.WithLexicon, l.Books, l.Checked, l.Supported, sumCounts(l.Lifted), counts(l.Lifted, sortedKeys(l.Lifted)),
+			l.BelowP, l.RejectedSupported)
+		p("lexicon verdicts: %s\n", counts(l.Verdicts, sortedKeys(l.Verdicts)))
+	}
 	if r.Rung0Only {
 		r.printRung0Only(p)
 		_, err := io.WriteString(w, b.String())
@@ -497,4 +507,13 @@ func (g Grouping) print(p func(string, ...any)) {
 	for _, l := range g.ConflictLines {
 		p("  %s\n", l)
 	}
+}
+
+// sumCounts is the total of m.
+func sumCounts(m map[string]int) int {
+	n := 0
+	for _, v := range m {
+		n += v
+	}
+	return n
 }

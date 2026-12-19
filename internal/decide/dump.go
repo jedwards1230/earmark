@@ -39,6 +39,9 @@ type DumpRecord struct {
 	DuplicateOf   string   `json:"duplicate_of,omitempty"`
 	OverlapWinner string   `json:"overlap_winner,omitempty"`
 	Conflicts     []string `json:"conflicts,omitempty"`
+	// Detail is the decision's finding_events.detail: the spelling pass's
+	// group, or the lexicon pass's words (rung "lexicon").
+	Detail json.RawMessage `json:"detail,omitempty"`
 }
 
 // DumpRung0 is the rung-0 verdict in a DumpRecord.
@@ -69,6 +72,7 @@ func dumpRecord(it *item) DumpRecord {
 		if o.Reason == ReasonOverlapDup {
 			r.OverlapWinner = o.Related
 		}
+		r.Detail = o.Detail
 	}
 	return r
 }

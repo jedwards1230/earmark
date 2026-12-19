@@ -118,7 +118,7 @@ func TestDecidePolicyOnCard(t *testing.T) {
 
 	d = decideCard(applyModelSettings(cfg(), []db.ModelSetting{{Step: recipe.StepDecide, EndpointID: "litellm-s1",
 		Model: "clef:27b", Params: map[string]any{config.ParamRejectFloor: 0.05}}}))
-	assert.Contains(t, d.DecidePolicy, "with asin_verbatim · reject p ≤ 0.20 if the replacement is lowercase or p < 0.05")
+	assert.Contains(t, d.DecidePolicy, "with asin_verbatim, or p ≥ 0.20 with book_lexicon · reject p ≤ 0.20 if the replacement is lowercase or p < 0.05")
 	assert.Equal(t, "db (reject_floor) over preset clef", d.DecidePolicySource)
 	assert.Empty(t, d.DecidePolicyError)
 	html := renderRoleCard(t, d)

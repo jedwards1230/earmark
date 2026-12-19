@@ -1,5 +1,5 @@
 decide dry run · recipe abababababab · model jev-1.13.0 · seed "golden"
-policy: apply p ≥ 0.85 with asin_verbatim · reject p ≤ 0.20 if the replacement is lowercase or p < 0.10 (source db (reject_floor) over preset clef)
+policy: apply p ≥ 0.85 with asin_verbatim, or p ≥ 0.20 with book_lexicon · reject p ≤ 0.20 if the replacement is lowercase or p < 0.10 (source db (reject_floor) over preset clef)
 sampled 10 of 10 requested · scope 929
 
 outcomes: apply 2 · hold 3 · reject 3 · duplicate 1 · reanchor 1
@@ -21,6 +21,8 @@ duplicates grouped: 1 group(s) · 1 duplicate(s) (agreeing findings: one represe
   0b5c11aa [accepted · accepted/applied] "auto sebo" → "Arecibo" · duplicates: 7d2e90f1
 conflicts ranked by p: 1 set(s) · 2 finding(s) · 1 overlap_dup · 0 overlap_pending (winner held)
   1a2b3c4d "walked" → "woked" p 0.60 kept · 5e6f7a8b "walked" → "worked" p 0.40 overlap_dup → 1a2b3c4d
+lexicon pass:     2/3 book(s) with a lexicon · checked 9 · supported 5 · lifted 3 (spelling_conflict 1 · uncertain 2) · below lexicon_apply_p 1 · model-rejected 1
+lexicon verdicts: added_not_lexicon 3 · no_hunk 1 · supported 5
 
 p histogram (answered 7):
   [0.0,0.1)     1 ##########

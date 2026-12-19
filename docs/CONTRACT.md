@@ -6194,7 +6194,7 @@ audio_vote:                      # optional — `earmark decide --audio-vote` (�
 | `expected_model` | the model the endpoint should report serving; the current recipe's `model_resolved`. Unset → the requested model |
 | `revision` | HF commit / `.nemo` sha256 / Ollama digest / provider snapshot |
 | `prompt_version` | the prompt version this deployment expects; the code's own version is authoritative, a mismatch is logged |
-| `params` | optional step settings. Known keys: `usd_per_mtok_in` (any step; used by decide, scan) — a non-negative number, the System One input price used when the gateway reports no cost (§2.14); `reasoning_effort`, `chat_template_kwargs` and `temperature` (propose only) — the judge's per-model request knobs (§2.15 "Thinking controls"); `judge_prompt` (propose only) — `v2` (the default) or `v3`, the judge prompt version (§2.15 "Book context"); on `decide` only, the decide policy keys `apply_p`, `reject_p`, `reject_floor` (numbers in [0, 1]), `reject_requires_lowercase` (boolean) and `apply_evidence` (a list, or a comma-separated string, of evidence kinds) — §2.19 "Decide policy". An unknown key, a key the step does not accept, or a bad value is a startup error; a decide policy that is invalid once merged (e.g. `reject_p ≥ apply_p`) fails every decide run |
+| `params` | optional step settings. Known keys: `usd_per_mtok_in` (any step; used by decide, scan) — a non-negative number, the System One input price used when the gateway reports no cost (§2.14); `reasoning_effort`, `chat_template_kwargs` and `temperature` (propose only) — the judge's per-model request knobs (§2.15 "Thinking controls"); `judge_prompt` (propose only) — `v2` (the default) or `v3`, the judge prompt version (§2.15 "Book context"); on `decide` only, the decide policy keys `apply_p`, `reject_p`, `reject_floor`, `lexicon_apply_p` (numbers in [0, 1]), `reject_requires_lowercase` (boolean) and `apply_evidence` (a list, or a comma-separated string, of evidence kinds) — §2.19 "Decide policy". An unknown key, a key the step does not accept, or a bad value is a startup error; a decide policy that is invalid once merged (e.g. `reject_p ≥ apply_p`) fails every decide run |
 
 Because `expected_model` becomes the current recipe's `model_resolved`, a
 response served by any other model (a LiteLLM fallback, or an alias silently
@@ -6357,8 +6357,9 @@ an error: every failure after rung 0 is a retryable `hold`.
      include at least one non-stopword of ≥ 4 characters;
    - `none` — anything else, including every finding of a book with no
      reference.
-5. **Model call** — `fn` `should_apply`, step `decide` (`step_version` 4:
-   3 plus the one-spelling-per-book pass, "One spelling per book" below; 3 was
+5. **Model call** — `fn` `should_apply`, step `decide` (`step_version` 5:
+   4 plus the book-lexicon pass, "Book lexicon evidence" below; 4 was 3 plus
+   the one-spelling-per-book pass, "One spelling per book" below; 3 was
    2 plus the grouping of agreeing findings and conflicts ranked by `p`),
    prompt `should_apply@v2`, the decide step's effective model — by default
    `jev-1.13.0`, or another pinned System One model through a runtime model
@@ -6450,7 +6451,9 @@ an error: every failure after rung 0 is a retryable `hold`.
    ("Audio-vote rung" below) can apply a finding this rule held, but only one
    whose latest hold carries such an answer (`p` recorded) and whose reason
    says the model did not lean reject; it never applies a `jev_unavailable`
-   hold, and never a `dropped_word` or `number_artifact`.
+   hold, and never a `dropped_word` or `number_artifact`. The book-lexicon
+   pass ("Book lexicon evidence" below) is bound the same way: it applies only
+   a hold with `p` recorded, of a mishearing issue type, never a reject.
 
 **Decide policy.** The decision rule's knobs are the decide policy, and each
 decide model has its own — models calibrate differently, so one threshold
@@ -6460,14 +6463,15 @@ cannot serve them all:
 |---|---|---|
 | `apply_p` | 0.85 | `p` at or above it may apply (with allowed evidence) |
 | `reject_p` | 0.20 | `p` at or below it rejects |
-| `apply_evidence` | `[asin_verbatim, exact_repeat]` | the evidence kinds an apply may rest on; a non-empty subset, recorded in canonical order |
+| `apply_evidence` | `[asin_verbatim, exact_repeat]` | the evidence kinds an apply may rest on; a non-empty subset of `asin_verbatim`, `exact_repeat`, `book_lexicon`, recorded in canonical order. `book_lexicon` is a policy kind only (never a stored `evidence` value): it turns on the book-lexicon pass ("Book lexicon evidence" below) |
 | `reject_requires_lowercase` | false | a reject also needs a replacement with no uppercase letter, or `p < reject_floor`; otherwise `hold` (`capitalised_replacement`) |
 | `reject_floor` | 0 | with `reject_requires_lowercase`, `p` below it rejects whatever the case |
+| `lexicon_apply_p` | 0.20 | with `book_lexicon` in `apply_evidence`, a hold the book's lexicon supports applies at `p` at or above it (`lexicon_supported`) |
 
 Validation (fail closed, `decide.ShouldApplyParams.Validate`):
 `0 ≤ reject_p < apply_p ≤ 1`; `apply_evidence` non-empty, known kinds, no
 repeats; `0 ≤ reject_floor ≤ reject_p`, and `reject_floor` is 0 unless
-`reject_requires_lowercase`. Key types and ranges are also checked when a
+`reject_requires_lowercase`; `0 ≤ lexicon_apply_p ≤ 1`. Key types and ranges are also checked when a
 setting is stored or `MODELS_FILE` is loaded (§2.18, §2.20).
 
 The effective policy (`decide.ResolvePolicy`) is resolved **per key**, each
@@ -6492,7 +6496,7 @@ both models, 446 of them labelled from context):
 | Preset | Policy | Evidence |
 |---|---|---|
 | `jev` | the default: `apply_p` 0.85 with either evidence kind, `reject_p` 0.20 | at `p ≥ 0.85` with evidence Jev made 27 applies over the 2,000, 100% precision (the old 0.95 threshold left them held). Jev never rejects usefully below its minimum `p` of 0.20, so `reject_p` stays 0.20 |
-| `clef` | `apply_p` 0.85 with `asin_verbatim` only; `reject_p` 0.20 with `reject_requires_lowercase` and `reject_floor` 0.10 | on `asin_verbatim` alone 26/26 applies at `p ≥ 0.85` were good; Clef over-scores `exact_repeat` (intentional repetition), so that kind is excluded. Its rejects are safe only for an all-lowercase replacement or `p < 0.10` (55 such rejects, 96% junk); a capitalised low-`p` replacement — usually a name Clef does not know — holds |
+| `clef` | `apply_p` 0.85 with `asin_verbatim`, or `book_lexicon` at `lexicon_apply_p` 0.20; `reject_p` 0.20 with `reject_requires_lowercase` and `reject_floor` 0.10 | on `asin_verbatim` alone 26/26 applies at `p ≥ 0.85` were good; Clef over-scores `exact_repeat` (intentional repetition), so that kind is excluded. Its rejects are safe only for an all-lowercase replacement or `p < 0.10` (55 such rejects, 96% junk); a capitalised low-`p` replacement — usually a name Clef does not know — holds. With a book lexicon, 500 of 503 labelled findings the lexicon rule supports are right, and Clef's `p` does not separate right from wrong among them (86 of 87 v1 lifts below `p` 0.40 were right), so `lexicon_apply_p` sits at `reject_p` ("Book lexicon evidence" below) |
 
 The policy is part of the decide recipe's params, so a policy change is a new
 recipe, and `current_recipes` follows the resolved policy (`decide.CurrentRecipe`).
@@ -6510,7 +6514,8 @@ effective policy and its source (e.g. `db (reject_floor) over preset clef`).
 `rung0_version`, the context sizes (`context_words` 25, `neighbour_words` 20,
 `fallback_words` 25) and the relevance caps (`max_relevant_sentences` 4,
 `max_relevant_runes` 600, `max_sentence_runes` 200, `clip_words` 12) and the
-spelling pass (`spelling_rule` `one_spelling@v1`, `spelling_min_pilot` 3) are all
+spelling pass (`spelling_rule` `one_spelling@v1`, `spelling_min_pilot` 3) and
+the lexicon pass (`lexicon_rule` `lexicon_words@v2`, `lexicon_apply_p`) are all
 params of the decide recipe (§1.9), so changing any of them yields a new
 recipe. Params must satisfy the policy rules above and
 `0 < phonetic_min_sim ≤ 1`. *History:* `apply_p` was 0.95 until the
@@ -6602,7 +6607,9 @@ GPU phase gate (System One is hosted).
   rates × that issue type's count in the whole scope (`db.DecideBacklog`, an
   aggregate), plus projected calls and cost at the sample's cost per uncached
   answered call. Issue types absent from the sample are reported as
-  unprojected.
+  unprojected. When the lexicon pass ran, a `lexicon pass` line (JSON
+  `lexicon`: books, with_lexicon, checked, supported, lifted by prior reason,
+  below_p, rejected_supported, verdicts; "Book lexicon evidence" below).
 - **`--calibrate`** samples findings a person already decided — `decided_by
   LIKE '<actor>:%'` for each `--human` prefix (default `mcp`, the review
   surface; `--human mcp,cli` adds CLI decisions; `jev`/`revert` are refused),
@@ -6632,8 +6639,10 @@ GPU phase gate (System One is hosted).
   `model`), `confidence`, `patch_state`, `original`, `replacement`, `rung0`
   (`pass`, `reason`, `evidence`), `class`, and for a rung-0 pass `evidence`
   plus, when the model was asked, `outcome`, `reason` and `p`; `duplicate_of`
-  for a duplicate, `overlap_winner` for an `overlap_dup` loser, and
-  `conflicts` (the overlapping candidates ranked by `p`). Unlike the
+  for a duplicate, `overlap_winner` for an `overlap_dup` loser,
+  `conflicts` (the overlapping candidates ranked by `p`), and `detail` (what
+  `finding_events.detail` would record — the spelling or lexicon pass's
+  object). Unlike the
   report it holds finding ids and text; it is a local measurement file. It
   works with or without `--rung0-only`, is removed if the run fails, and like
   `--rung0-only` is dry-run only.
@@ -6960,6 +6969,149 @@ extraction, no word-type classification, no ebook, no web search.
   its first use in a run: decisions written by earlier pages of the same run
   are not seen.
 - **No migration.** Reasons are text; `detail` exists since migration 19.
+
+#### Book lexicon evidence
+
+The decide model holds most corrections of invented names: it has never seen
+"Glaedr" or "orogenes", so its `p` sits in the uncertain band, and the
+catalogue record rarely names them (`asin_verbatim`). The book's lexicon
+(§2.21) does: a correction that turns a misheard span into a word the lexicon
+spells is a correction toward the book's own spelling. The **lexicon pass**
+(`decide/lexicon.go` over the pure `internal/lexmatch`; rule
+`lexicon_words@v2`, decide `step_version` 5) runs after the spelling pass and
+**before** conflicts are ranked, in the dry run and `--yes` alike, only when
+the policy's `apply_evidence` includes `book_lexicon` (the `clef` preset does;
+`jev` and the default do not). The lexicon is evidence, not a model input:
+the `should_apply` state is unchanged.
+
+- **Lexicon.** Per book dir, the book's current lexicon (§2.21,
+  `db.CurrentBookLexicon`), read once per run at first use (a snapshot); a
+  book with none is skipped, a read error fails the run. Its words are every
+  term's and alias's written form split into word tokens (as the spelling
+  pass's core: lower-cased, `’`→`'`, possessive `'s` dropped), keeping words
+  of ≥ 3 letters that are not function words; `sounds_like` is never read.
+- **Rule** (`lexmatch.Vocab.Check`, verdicts in order):
+  1. `no_hunk` — the differing words (common leading and trailing words
+     dropped) are not 1–2 words on each side, or the sides are equal. Long
+     rewrites are left to the model: a 6-word span that fixes one name can
+     leave another wrong one in place;
+  2. `added_not_lexicon` — a word the correction adds is not a lexicon word;
+  3. `removed_lexicon` — a word it removes is a lexicon word (the book
+     already spells it that way: "sanze" → "sanzed");
+  4. `removed_function_word` — a word it removes is a closed-class function
+     word ("and her" → "Ender": a real phrase, not a mishearing);
+  5. `removed_derived` — a word it removes is an added word (≥ 4 letters)
+     plus a derivational suffix (`ian`, `ean`, `an`, `ese`, `ish`, `ic`,
+     `ite`, their plurals, or `n`/`ns` after a vowel): "trantorian trader" →
+     "Trantor trader" and "zimiamvian caravel" → "Zimiamvia caravel" undo a
+     right adjective;
+  6. `added_common_only` — every added word is common English ("hold" →
+     "old" on the strength of an alias "Old Sanze"; "kink" → "king" from
+     "Lord … King");
+  7. `kept_unknown_word` — a word the correction keeps (every replacement
+     word outside the added ones, ≥ 3 letters, no digit, not a function word)
+     is neither a lexicon word nor English, accents folded on both sides
+     (NFD, combining marks dropped: "hurin" matches "Húrin"): "aragon
+     protested but bromm was firm" → "eragon … bromm" fixes one name and
+     leaves another misspelt;
+  8. `supported`.
+
+  Two embedded, fixed lists, both from SCOWL 2020.12.07 (english, american
+  and british word lists, lower-cased, possessive `'s` dropped; SCOWL's
+  notice is in `NOTICE`); nothing is fetched at run time. **Common** English
+  (`internal/lexmatch/commonwords.txt`, 11,112 words) is sizes 10 and 20,
+  apostrophe entries dropped. **English** (`englishwords.txt`, 68,783 more
+  words) adds sizes 35 to 60 and the English contractions — 60 is SCOWL's
+  recommended spell-checking size. A change to either list, the suffixes,
+  the function words or the tokens bumps `lexicon_rule`. Removed
+  words that are common content words are allowed on purpose: the ASR maps
+  an invented name onto the nearest real word ("origins" → orogenes, "hell
+  grind" → Helgrind), and those are most of what the lexicon fixes.
+- **Transform.** Only a rung-0 pass of issue type `misheard_proper_noun`,
+  `misheard_word` or `homophone` with `p` recorded is looked at. A hold with
+  reason `uncertain`, `no_evidence`, `evidence_excluded`,
+  `capitalised_replacement`, `spelling_conflict` or `spelling_off_established`
+  (`decide.LexiconLiftReasons`) that the lexicon supports, at
+  `p ≥ lexicon_apply_p`, becomes **apply** `lexicon_supported`, not
+  retryable. Everything else is untouched: rejects (a supported `jev_reject`
+  is only counted), applies, duplicates, rung-0 failures, `jev_unavailable`
+  (no `p`), `issue_type_capped`, `overlap_pending`. The spelling holds are
+  liftable because the spelling pass guards against two spellings of one
+  name, and a target the lexicon prints is the book's spelling.
+- **Recorded.** Evidence stays `none` (the column's CHECK allows only the
+  text kinds; `book_lexicon` is never stored), reason `lexicon_supported`,
+  and `finding_events.detail`: `{"rung":"lexicon","rule":"lexicon_words@v2",
+  "lexicon_id":n,"added":[…],"removed":[…],"terms":[…],"prior_reason":"…",
+  "spelling":{…}}` — `terms` the lexicon terms the added words come from,
+  `spelling` the spelling pass's detail when it had held the finding. The
+  lexicon id is in the detail, not the recipe: a regenerated lexicon does
+  not mint a recipe.
+- **`lexicon_apply_p`** (default 0.20). Clef's `p` does not separate right
+  from wrong lexicon-supported fixes (pilot lifts by `p` bucket: 0.1–0.2 6,
+  0.2–0.3 22, 0.3–0.4 61, 0.4–0.5 271, 0.5–0.6 1,335, 0.6–0.7 624, 0.7–0.8
+  385, 0.8–0.9 344, ≥ 0.9 19; 86 of the 87 below 0.40 hand-checked right),
+  so the bar is where the model stops leaning reject: `reject_p`. A
+  capitalised hold (`p ≤ 0.20`, kept from a reject only by its case) lifts
+  only at exactly the bar; lower `lexicon_apply_p` to lift those.
+- **Conflicts run after.** A lifted finding is ranked like any apply: an
+  overlapping fix with a lower `p` loses `overlap_dup` when the winner applies,
+  and a lifted finding can itself lose to a higher-`p` fix (or be held
+  `overlap_pending`).
+- **Report** (`lexicon`, when the pass ran): books with an eligible finding,
+  those with a lexicon, findings checked, supported, lifted by prior reason,
+  `below_p`, `rejected_supported`, and the verdict counts.
+- **Measured** (prod, dry runs 2026-12-19, `clef:27b`, the `clef` preset,
+  rule v2).
+
+  | Scope | Findings | Before apply / hold / reject | After | Lifted |
+  |---|---|---|---|---|
+  | 10 pilot books, every proposed finding | 6,102 | 0 / 6,101 / 1 | 2,895 / 3,051 / 156 | 3,022 |
+  | library `--sample 2000` (142 of 142 books with a lexicon) | 2,000 | 0 / 2,000 / 0 | 670 / 1,295 / 35 | 702 |
+
+  The new rejects are `overlap_dup` losers to a lifted fix. Precision, rule
+  by rule against labelled findings and the books' stored lexicons:
+
+  | Label set | Supported: right / wrong / unsure | Held: right / wrong / unsure |
+  |---|---|---|
+  | blind gold set: 300 library-random findings a v1-style rule supported, 72 books (291 with a stored lexicon) | 272 / 0 / 1 | 9 / 8 / 1 |
+  | hand-checked v1 lifts (100 random pilot, all 87 below `p` 0.40, 40 library, 25 from newly stored lexicons; 242 with a stored lexicon) | 228 / 2 / 0 | 11 / 1 / 0 |
+
+  Together 500 of 503 supported are right (99.4%, an unsure counted wrong).
+  Still supported and wrong: "coroned" → Corinius where *The Worm Ouroboros*
+  means Corund, and "silmarilli" → silmarils where the book prints
+  Silmarilli; unsure: "palace" → Pallas (the word occurs literally in that
+  book). Held and wrong under v1: partial fixes leaving another misspelt
+  name (`kept_unknown_word`: "bromm" twice, "wenus", and "doris" / "chiang"
+  where the book's names are Dors and Shi Qiang), derived forms
+  (`removed_derived`: Trantorian, Zimiamvian), "cap'n" → captain
+  (`added_common_only`), and "annie" → anna (held only because the span also
+  keeps "claire", which no list knows — incidental). v1 → v2 held 40 pilot
+  and 6 library lifts; of the 44 v1 lifts the rule now holds, about 30 keep
+  a misspelt name (Fadawa, Odre, O'Dreide, Sapphira, Vardon) and about 14 are
+  right fixes whose span keeps a correct word no list knows (Rivendell,
+  Orodreth, cookfire, facto, Mikhail Vadimov).
+
+  **Residual risk** the rule cannot see: the lexicon's own spelling may be
+  wrong (the generated term was "Shi Chiang" for a book that prints Shi
+  Qiang), a nickname or dialect form may be the printed one ("Annie",
+  "Cap'n"), and a name may be swapped for a different lexicon name that
+  sounds alike.
+- **Not shipped** (measured on the same books): a "closer lexicon name"
+  guard — hold when the removed words sound more like another lexicon name
+  than the target — caught ~10 wrong names (Corund/Corinius, Orik/Eragon) but
+  blocked ~60 right ones (19 "glayda" → Glaedr lost to the place Gil'ead); a
+  common-English guard on the removed side cost ~90 mostly right fixes; any
+  removed word that merely starts with the added one (not a derivational
+  suffix) would have held 64 lifts, nearly all right ("aliah" → Alia,
+  "bromm" → Brom); adding SCOWL's capitalised-word lists to the English list
+  changed no outcome. Findings longer than 2 words each side are left out
+  rather than gated.
+- **Known limitation.** As with the spelling pass, `db.DecideWork` treats a
+  recipe's holds as final: a book whose lexicon is stored after a `--yes` run
+  decided it is not seen until the next decide recipe. Run `--yes` once the
+  books' lexicons are stored.
+- **No migration.** Reasons are text; `detail` exists since migration 19;
+  `book_lexicons` since migration 25.
 
 #### Audio-vote rung (`earmark decide --audio-vote`)
 
@@ -7579,7 +7731,9 @@ CREATE INDEX book_lexicons_asin_idx ON book_lexicons (asin, id DESC) WHERE asin 
 A book's **current** lexicon is its newest row (highest `id`) under its
 `book_dir`. Reads are one indexed row, always by directory
 (`db.CurrentBookLexicon`); the terms are bounded by the CHECKs, never scanned
-across rows. An ASIN — on the `POST`, the `GET` and `generate --book` — is
+across rows. Besides the runner, the decide step reads it: its lexicon pass
+applies held corrections toward the book's lexicon spellings (§2.19 "Book
+lexicon evidence"). An ASIN — on the `POST`, the `GET` and `generate --book` — is
 resolved to its directory through `book_metadata` (`lexicon.ResolveASIN`: at
 most 10 directories read; none is a `404`, more than one is ambiguous — `409`
 / an error naming them), so two directories sharing an ASIN never get each
