@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/pashagolub/pgxmock/v5"
+	"github.com/pashagolub/pgxmock/v6"
 	"github.com/pgvector/pgvector-go"
 
 	"github.com/jedwards1230/earmark/internal/log"
