@@ -5,7 +5,8 @@
         --backend nemo --model nvidia/parakeet-tdt-0.6b-v2 --tag parakeet-tdt-0.6b-v2 \
         [--window 300] [--batch 4] [--bias none|names] [--bias-top 60]
 
-Writes ``<out>/<tag>/<clip>.json`` ({text, audio_sec, wall_sec, windows}) and
+Writes ``<out>/<tag>/<clip>.json`` ({text, audio_sec, wall_sec, windows}; nemotron adds
+``words`` and ``window_meta``, one {finish_reason, usage} per window) and
 ``<out>/<tag>/run.json`` (model, revision, params, torch/CUDA, peak VRAM). A clip
 whose result already exists is skipped, so an interrupted run resumes.
 
@@ -191,6 +192,23 @@ def write_wav(path: Path, audio: Any) -> None:
         w.setsampwidth(2)
         w.setframerate(SAMPLE_RATE)
         w.writeframes(pcm)
+
+
+def parse_reply(reply: dict, counter: Any = None) -> tuple[str, list[list[Any]], dict[str, Any]]:
+    """A nemo-speech chat.completion -> (text, window-relative words, window meta).
+
+    The meta is what tells a clean stop from a cut-off or looping decode:
+    ``finish_reason`` and ``usage`` (prompt, audio and completion tokens), as the
+    server sent them. ``usage`` is absent when no decode ran (near-silent audio).
+    """
+    choice = reply["choices"][0]
+    words = [[w["word"], w["start"], w["end"]]
+             for w in reply.get("transcription", {}).get("words") or []
+             if "start" in w and "end" in w]
+    if words and counter is not None:
+        counter.word_times += 1  # native CTC word timestamps came back
+    meta = {"finish_reason": choice.get("finish_reason"), "usage": reply.get("usage")}
+    return choice["message"]["content"].strip(), words, meta
 
 
 class Backend:
@@ -414,7 +432,7 @@ class NemotronBackend(Backend):
 
         threading.Thread(target=sample, daemon=True).start()
 
-    def _one(self, audio: Any, terms: list[str]) -> str:
+    def _one(self, audio: Any, terms: list[str]) -> tuple[str, list[list[Any]], dict[str, Any]]:
         import base64
         import io
         import urllib.error
@@ -429,12 +447,18 @@ class NemotronBackend(Backend):
             w.setsampwidth(2)
             w.setframerate(SAMPLE_RATE)
             w.writeframes((np.clip(audio, -1.0, 1.0) * 32767.0).astype("<i2").tobytes())
-        text = self.instruction + (f" Context terms: {', '.join(terms)}." if terms else "")
-        body = {"model": self.model_id, "language": "en", "timestamp_granularities": ["word"],
-                "messages": [{"role": "user", "content": [
-            {"type": "text", "text": text},
-            {"type": "input_audio", "input_audio": {
-                "data": base64.b64encode(buf.getvalue()).decode("ascii"), "format": "wav"}}]}]}
+        instruction = self.args.instruction or self.instruction
+        text = instruction + (f" Context terms: {', '.join(terms)}." if terms else "")
+        body: dict[str, Any] = {
+            "model": self.model_id, "language": "en", "timestamp_granularities": ["word"],
+            "messages": [{"role": "user", "content": [
+                {"type": "text", "text": text},
+                {"type": "input_audio", "input_audio": {
+                    "data": base64.b64encode(buf.getvalue()).decode("ascii"), "format": "wav"}}]}]}
+        if self.args.temperature is not None:
+            body["temperature"] = self.args.temperature
+        if self.args.seed is not None:
+            body["seed"] = self.args.seed
         req = urllib.request.Request(self.args.server.rstrip("/") + "/v1/chat/completions",
                                      data=json.dumps(body).encode(), method="POST",
                                      headers={"Content-Type": "application/json"})
@@ -443,20 +467,16 @@ class NemotronBackend(Backend):
                 reply = json.loads(r.read())
         except urllib.error.HTTPError as e:
             raise RuntimeError(f"nemo-speech {e.code}: {e.read()[:500]!r}") from e
-        words = [[w["word"], w["start"], w["end"]]
-                 for w in reply.get("transcription", {}).get("words") or []
-                 if "start" in w and "end" in w]
-        if words:
-            self.word_times += 1  # native CTC word timestamps came back
-        return reply["choices"][0]["message"]["content"].strip(), words
+        return parse_reply(reply, self)
 
     def transcribe(self, audios: list[Any], terms: list[str]) -> list[str]:
         from concurrent.futures import ThreadPoolExecutor
 
         with ThreadPoolExecutor(max_workers=len(audios)) as pool:
             got = list(pool.map(lambda a: self._one(a, terms), audios))
-        self.last_words = [w for _, w in got]  # window-relative [word, start, end]
-        return [t for t, _ in got]
+        self.last_words = [w for _, w, _ in got]  # window-relative [word, start, end]
+        self.last_meta = [m for _, _, m in got]
+        return [t for t, _, _ in got]
 
     def sync(self) -> None:
         pass
@@ -503,6 +523,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--bf16", action=argparse.BooleanOptionalAction, default=True, help="nemo dtype")
     ap.add_argument("--clips", help="comma list of clip ids (default: all)")
     ap.add_argument("--server", default="http://127.0.0.1:8080", help="nemotron: nemo-speech serve URL")
+    ap.add_argument("--instruction", help=f"nemotron: instruction text (default {NemotronBackend.instruction!r})")
+    ap.add_argument("--temperature", type=float, help="nemotron: sampling temperature (default: greedy)")
+    ap.add_argument("--seed", type=int, help="nemotron: sampling seed")
     args = ap.parse_args(argv)
 
     man = json.loads(args.manifest.read_text(encoding="utf-8"))
@@ -540,16 +563,19 @@ def main(argv: list[str] | None = None) -> int:
         t = time.perf_counter()
         texts: list[str] = []
         words: list[list[Any]] = []  # [word, start, end] in clip time, when the backend has them
+        meta: list[dict[str, Any]] = []  # per window, when the backend reports it (nemotron)
         for i in range(0, len(chunks), args.batch):
             texts.extend(backend.transcribe(chunks[i:i + args.batch], terms))
             for (a, _), ws in zip(wins[i:i + args.batch], getattr(backend, "last_words", [])):
                 words.extend([w, round(a + s, 3), round(a + e, 3)] for w, s, e in ws)
+            meta.extend(getattr(backend, "last_meta", []))
         backend.sync()
         wall = time.perf_counter() - t
         dst.write_text(json.dumps({
             "clip": clip["id"], "text": " ".join(texts), "audio_sec": round(dur, 3),
             "wall_sec": round(wall, 3), "windows": [[a, b, tx] for (a, b), tx in zip(wins, texts)],
             **({"words": words} if words else {}),
+            **({"window_meta": meta} if meta else {}),
         }), encoding="utf-8")
         print(f"{clip['id']}: {dur / 60:.1f} min in {wall:.1f} s ({dur / wall:.0f}x), "
               f"{len(wins)} windows", flush=True)
@@ -562,7 +588,9 @@ def main(argv: list[str] | None = None) -> int:
                    "lexicon_dir": str(args.lexicon_dir) if args.bias == "lexicon" else None,
                    "lexicon_words": args.lexicon_words if args.bias == "lexicon" else None,
                    "lexicon_aliases": args.lexicon_aliases if args.bias == "lexicon" else None,
-                   "bias_alpha": args.bias_alpha if args.backend == "nemo" and args.bias != "none" else None},
+                   "bias_alpha": args.bias_alpha if args.backend == "nemo" and args.bias != "none" else None,
+                   **({"instruction": args.instruction, "temperature": args.temperature, "seed": args.seed}
+                      if args.backend == "nemotron" else {})},
         "load_sec": round(load_sec, 1), **backend.device_info(),
         "python": sys.version.split()[0], "os": platform.platform(),
     }, indent=1), encoding="utf-8")

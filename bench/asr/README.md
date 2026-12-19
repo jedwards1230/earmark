@@ -160,7 +160,10 @@ run.
     GGUFs in `C:\ProgramData\earmark-bench\models\nemotron-3.5-transcribe`.
 
   For `nemotron`, start `nemo-speech serve --asr-model <NVFP4.gguf> --host 127.0.0.1 --port 8080`
-  first. `run.py` talks to it over HTTP, so any venv with numpy can drive it.
+  first. `run.py` talks to it over HTTP, so any venv with numpy can drive it. Each result
+  keeps the server's `finish_reason` and token `usage` per window in `window_meta`.
+  `--instruction`, `--temperature` and `--seed` change the request for retry and prompt
+  experiments; the defaults are the instruction above and greedy decoding.
 - **Audio.** The work dir (`core` is ~520 MB of 16 kHz WAV) is copied over with
   `win_copy`. `run.py` reads WAV with the stdlib, so no backend venv needs an audio
   library.

@@ -17,7 +17,7 @@ import gate0
 import score
 from align import DEL, INS, OK, SUB, align, char_distance, levenshtein_ops
 from gate0 import judge_lexicon, judge_term
-from run import asr_terms, clean_entry, plan_windows
+from run import asr_terms, clean_entry, parse_reply, plan_windows
 from textnorm import (
     extract_names,
     name_forms,
@@ -190,6 +190,24 @@ class Gate0Tests(unittest.TestCase):
             self.assertEqual(err.getvalue(), "")
             gate0.warn_cap(100, 100, "x")
         self.assertIn("LIMIT 100", err.getvalue())
+
+
+class NemotronReplyTests(unittest.TestCase):
+    def test_parse_reply_keeps_finish_reason_and_usage(self):
+        reply = {"choices": [{"message": {"content": " Hello there. "}, "finish_reason": "length"}],
+                 "usage": {"prompt_tokens": 120, "completion_tokens": 1024, "audio_tokens": 100},
+                 "transcription": {"words": [{"word": "Hello", "start": 0.1, "end": 0.4},
+                                             {"word": "there"}]}}
+        counter = argparse.Namespace(word_times=0)
+        text, words, meta = parse_reply(reply, counter)
+        self.assertEqual(text, "Hello there.")
+        self.assertEqual(words, [["Hello", 0.1, 0.4]])
+        self.assertEqual(meta, {"finish_reason": "length", "usage": reply["usage"]})
+        self.assertEqual(counter.word_times, 1)
+
+    def test_parse_reply_without_usage(self):
+        reply = {"choices": [{"message": {"content": ""}, "finish_reason": "stop"}]}
+        self.assertEqual(parse_reply(reply), ("", [], {"finish_reason": "stop", "usage": None}))
 
 
 class WindowTests(unittest.TestCase):
