@@ -2602,6 +2602,11 @@ class ResegmentBackfillTests(unittest.TestCase):
         segs = [{"text": " one two "}, {"text": "three"}]
         self.assertEqual(resegment.raw_text_of(segs), "one two three")
 
+    def test_raw_text_of_tolerates_missing_or_null_text(self):
+        # Must not raise mid-apply on a segment without a text key or with null.
+        segs = [{"text": "one"}, {"words": []}, {"text": None}, {"text": "two"}]
+        self.assertEqual(resegment.raw_text_of(segs), "one   two")
+
 
 class RunnerTmpDirTests(unittest.TestCase):
     """RUNNER_TMP_DIR resolution and its use by every temp-file call site.

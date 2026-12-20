@@ -124,7 +124,7 @@ def count_exact_duplicates(segments: list[dict[str, Any]]) -> int:
 
 def raw_text_of(segments: list[dict[str, Any]]) -> str:
     """raw_text as the runner builds it from segments (runner.transcribe)."""
-    return " ".join(seg["text"].strip() for seg in segments)
+    return " ".join((seg.get("text") or "").strip() for seg in segments)
 
 
 def raw_text_plan(
@@ -257,12 +257,6 @@ def main() -> int:
         help="also rewrite rows with accepted/applied findings (their corrections "
         "go stale on the re-embed; default: hold those rows)",
     )
-    ap.add_argument(
-        "--commit-every",
-        type=int,
-        default=100,
-        help="commit after this many writes (only with --apply)",
-    )
     args = ap.parse_args()
 
     dsn = os.environ.get("DATABASE_URL")
@@ -272,18 +266,18 @@ def main() -> int:
     if args.apply and not args.backup_dir:
         print("--apply requires --backup-dir", file=sys.stderr)
         return 2
-    if args.commit_every < 1:
-        ap.error("--commit-every must be at least 1")
     if args.backup_dir:
         os.makedirs(args.backup_dir, exist_ok=True)
 
     import psycopg2  # type: ignore[import]  # only this tool needs it
 
-    # Every statement is bounded. The dry run is a read-only session that
-    # cannot write even by mistake, and autocommits so no snapshot is held
-    # open across the whole scan.
+    # Every statement is bounded and autocommits: no transaction stays open
+    # across the scan, and each row's UPDATE is committed on its own, right
+    # after its backup is written, so a backup file always means a committed
+    # write (or none, when the UPDATE fails and the file is removed). The dry
+    # run is a read-only session that cannot write even by mistake.
     conn = psycopg2.connect(dsn, options="-c statement_timeout=60000")
-    conn.set_session(readonly=not args.apply, autocommit=not args.apply)
+    conn.set_session(readonly=not args.apply, autocommit=True)
 
     # IDs are tiny; fetch them up front so writes don't disturb a server-side
     # read cursor. The (large) segments JSONB is fetched one row at a time.
@@ -422,9 +416,8 @@ def main() -> int:
             report.flush()
 
         if args.apply and status == "changed":
-            with open(
-                os.path.join(args.backup_dir, f"{tid}.json"), "w", encoding="utf-8"
-            ) as f:
+            backup = os.path.join(args.backup_dir, f"{tid}.json")
+            with open(backup, "w", encoding="utf-8") as f:
                 rcur.execute("SELECT raw_text FROM transcripts WHERE id = %s", (tid,))
                 json.dump({"id": tid, "segments": segments, "raw_text": rcur.fetchone()[0]}, f)
             # Re-check at write time: a decision committed since the count
@@ -436,28 +429,32 @@ def main() -> int:
                 "WHERE f.transcript_id = transcripts.id "
                 "AND f.patch_state IN ('accepted', 'applied'))"
             )
-            if new_raw_text is not None:
-                wcur.execute(
-                    "UPDATE transcripts SET segments = %s, raw_text = %s WHERE id = %s"
-                    + guard,
-                    (json.dumps(new_segments), new_raw_text, tid),
-                )
-            else:
-                wcur.execute(
-                    "UPDATE transcripts SET segments = %s WHERE id = %s" + guard,
-                    (json.dumps(new_segments), tid),
-                )
+            try:
+                if new_raw_text is not None:
+                    wcur.execute(
+                        "UPDATE transcripts SET segments = %s, raw_text = %s WHERE id = %s"
+                        + guard,
+                        (json.dumps(new_segments), new_raw_text, tid),
+                    )
+                else:
+                    wcur.execute(
+                        "UPDATE transcripts SET segments = %s WHERE id = %s" + guard,
+                        (json.dumps(new_segments), tid),
+                    )
+            except Exception:
+                os.remove(backup)  # nothing was written for this row
+                print(f"ERROR {tid}: UPDATE failed; {written} row(s) written before it",
+                      file=sys.stderr)
+                conn.close()
+                stack.close()
+                raise
             if wcur.rowcount == 0:
                 held["held_decided_at_write"] = held.get("held_decided_at_write", 0) + 1
-                os.remove(os.path.join(args.backup_dir, f"{tid}.json"))
+                os.remove(backup)
                 print(f"WARNING {tid}: decided since the dry check; not written", file=sys.stderr)
                 continue
             written += 1
-            if written % args.commit_every == 0:
-                conn.commit()
 
-    if args.apply:
-        conn.commit()
     conn.close()
     stack.close()
 
