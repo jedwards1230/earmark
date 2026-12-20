@@ -2507,9 +2507,8 @@ class ResegmentBackfillTests(unittest.TestCase):
         repeat = [dict(w) for w in stored[1]["words"][2:]]
         stored[1]["words"] = stored[1]["words"] + repeat
 
-        planned = resegment.resegment_row(stored)
-        self.assertIsNotNone(planned, "seam duplicate must be detected as changed")
-        new_segments, stats = planned
+        status, new_segments, stats = resegment.resegment_row(stored)
+        self.assertEqual(status, "changed", "seam duplicate must be detected as changed")
         self.assertEqual(len(new_segments), len(stored))  # count unchanged
         self.assertEqual(
             resegment.segment_content(new_segments), resegment.segment_content(clean)
@@ -2523,7 +2522,7 @@ class ResegmentBackfillTests(unittest.TestCase):
         self.assertEqual(stats["segments_before"], stats["segments_after"])
 
     def test_clean_row_is_a_no_op(self):
-        self.assertIsNone(resegment.resegment_row(self._clean_segments()))
+        self.assertEqual(resegment.resegment_row(self._clean_segments())[0], "unchanged")
 
     def test_representation_only_differences_are_a_no_op(self):
         # Integer seconds and a missing score are what resegment_existing
@@ -2537,7 +2536,7 @@ class ResegmentBackfillTests(unittest.TestCase):
                 ],
             }
         ]
-        self.assertIsNone(resegment.resegment_row(stored))
+        self.assertEqual(resegment.resegment_row(stored)[0], "unchanged")
 
     def test_coarse_window_segment_is_regrouped(self):
         # The original backfill case: one ~600 s window segment, no duplicates.
@@ -2547,20 +2546,46 @@ class ResegmentBackfillTests(unittest.TestCase):
             "id": 0, "start": 590.0, "end": 602.95, "speaker": None,
             "text": " ".join(w["word"] for w in words), "words": words,
         }]
-        new_segments, stats = resegment.resegment_row(stored)
+        status, new_segments, stats = resegment.resegment_row(stored)
+        self.assertEqual(status, "changed")
         self.assertEqual(len(new_segments), 2)
         self.assertEqual(stats["kind"], "boundaries")
         self.assertEqual(stats["words_removed"], 0)
 
     def test_empty_result_guard_holds_the_row(self):
-        stored = [{"id": 0, "start": 0.0, "end": 600.0, "text": "x", "words": []}]
-        self.assertIsNone(resegment.resegment_row(stored))
+        stored = [{"id": 0, "start": 0.0, "end": 600.0, "text": "", "words": []}]
+        self.assertEqual(resegment.resegment_row(stored)[0], "held_empty")
+
+    def test_text_without_words_holds_the_row(self):
+        # CONTRACT §1.2 allows words: []. Re-segmenting rebuilds text from words
+        # only, so a segment with text and no words would lose its text even
+        # when other segments carry words — the row must be left alone.
+        clean = self._clean_segments()
+        stored = clean + [{"id": 2, "start": 700.0, "end": 705.0,
+                           "text": "spoken but untimed", "speaker": None, "words": []}]
+        status, new_segments, stats = resegment.resegment_row(stored)
+        self.assertEqual(status, "held_textless")
+        self.assertIsNone(new_segments)
+        self.assertEqual(resegment.textless_segments(stored), 1)
 
     def test_count_backsteps(self):
         self.assertEqual(resegment.count_backsteps(self._clean_segments()), 0)
         segs = [{"words": [self._w("a", 5.0, 5.2), self._w("b", 4.0, 4.2),
                            self._w("c", 6.0, 6.2), self._w("d", 1.0, 1.2)]}]
         self.assertEqual(resegment.count_backsteps(segs), 2)
+
+    def test_raw_text_plan_rebuilds_only_the_runner_form(self):
+        old = [{"text": "one two two"}]
+        new = [{"text": "one two"}]
+        self.assertEqual(
+            resegment.raw_text_plan("one two two", old, new), ("rebuild", "one two")
+        )
+        # Any other stored form (legacy stitched text, word-join fallback) is
+        # kept: the segments cannot reproduce it.
+        self.assertEqual(
+            resegment.raw_text_plan("One two, two.", old, new),
+            ("kept_not_runner_form", None),
+        )
 
     def test_raw_text_of_matches_the_runner_form(self):
         segs = [{"text": " one two "}, {"text": "three"}]

@@ -308,9 +308,21 @@ segment count does (CONTRACT §1.2.1). The report has one JSON line per changed
 row: words and segments before → after, exact duplicate words and time
 backsteps before → after, `kind` (`words` when the word stream changes,
 `boundaries` when only the grouping does), the file's transcript count, the
-job's status, and its chunk and live-finding counts. A row that still has a
-backstep after re-segmenting is logged as a warning. Statements time out after
-60 s, and `--sleep` (default 0.05 s) paces the per-row reads.
+job's status, its chunk, live-finding and accepted/applied-finding counts,
+and `raw_text_action`. A row that still has a backstep after re-segmenting is
+logged as a warning. Statements time out after 60 s, and `--sleep` (default
+0.05 s) paces the per-row reads.
+
+`raw_text` is rebuilt (segment texts joined by single spaces, as the runner
+does) only for rows whose words change and whose stored `raw_text` is exactly
+that form of the old segments; otherwise it is kept (`kept_not_runner_form`).
+These rows are reported but never written:
+
+| `status` | Why |
+|---|---|
+| `held_textless` | a segment has `text` but no `words`; re-segmenting would drop its text |
+| `held_empty` | the result would be empty (stored `words` missing) |
+| `held_decided` | accepted/applied findings: the re-embed retires them as `stale` (`chunk_changed`) and reanchor does not restore them (CONTRACT §2.17). `--allow-decided` writes the row anyway |
 
 `--apply` saves each row's old `segments` and `raw_text` to
 `<backup-dir>/<id>.json` before updating it. Then, for each rewritten file:

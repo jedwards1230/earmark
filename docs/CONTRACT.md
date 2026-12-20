@@ -212,9 +212,18 @@ Rules:
   not when its segment count does, so a removed window-seam duplicate is written
   even when the segment count stays the same (jedwards1230/earmark#265). When a
   row's words change, its `raw_text` is rebuilt the way the runner builds it
-  (segment texts joined by single spaces). Afterwards each rewritten file needs
+  (segment texts joined by single spaces), but only when the stored `raw_text`
+  is exactly that form of the old segments; any other form is kept and
+  reported. It leaves a row alone, and reports it, when re-segmenting could
+  lose something: a segment with `text` but no `words` (its text would be
+  dropped), an empty result, or accepted/applied findings — the re-embed
+  changes the row's chunk text, so the overlay retires those corrections as
+  `stale` (`chunk_changed`, terminal) and re-anchoring does not restore
+  decided findings (§2.17); `--allow-decided` overrides that last hold.
+  Afterwards each rewritten file needs
   `earmark requeue --reembed "<file path>" --yes` to rebuild its chunks and
-  `earmark reanchor --book "<file path>" --yes` to move its findings onto them.
+  `earmark reanchor --book "<file path>" --yes` to move its proposed findings
+  onto them.
   Before segmenting, the runner normalizes the word stream (sorts by start
   time; drops a word that repeats the previous one at an overlapping timestamp,
   or exactly — same text, start and end, which covers zero-length repeats), so

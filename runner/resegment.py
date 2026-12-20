@@ -33,9 +33,20 @@ Usage (from runner/, in a venv with the runner's dependencies):
 
 The dry run is the default and runs in a read-only session. --apply needs
 --backup-dir: each row's stored segments and raw_text are written there as
-<id>.json before it is updated, so a write can be undone by hand. When a row's
-words change, its raw_text is rebuilt the way the runner builds it (the segment
-texts joined by single spaces), so full-text search loses the duplicate too.
+<id>.json before it is updated, so a write can be undone by hand.
+
+When a row's words change, its raw_text is rebuilt the way the runner builds it
+(the segment texts joined by single spaces), but only if the stored raw_text is
+exactly that form of the old segments; any other form is kept and reported
+(raw_text_action "kept_not_runner_form").
+
+Rows are left alone and reported when re-segmenting could lose something:
+  held_textless  a segment has text but no words[] (its text would be dropped)
+  held_empty     the result would be empty (stored words[] missing)
+  held_decided   the row has accepted/applied findings: the re-embed changes its
+                 chunk text, which retires those corrections as stale
+                 (chunk_changed, terminal) and reanchor does not restore them
+                 (CONTRACT §2.17). --allow-decided writes them anyway.
 
 After --apply, rebuild the embedding chunks of the rewritten transcripts (Go
 service, in-cluster), then re-anchor their findings to the new chunks:
@@ -112,6 +123,23 @@ def raw_text_of(segments: list[dict[str, Any]]) -> str:
     return " ".join(seg["text"].strip() for seg in segments)
 
 
+def raw_text_plan(
+    old_raw_text: str,
+    old: list[dict[str, Any]],
+    new: list[dict[str, Any]],
+) -> tuple[str, str | None]:
+    """(raw_text_action, new raw_text or None) for a row whose words change.
+
+    Rebuild only when the stored raw_text is exactly the runner's form of the
+    old segments; any other form (e.g. a legacy stitched text, or the word-join
+    fallback) is kept, so nothing is overwritten that the segments cannot
+    reproduce.
+    """
+    if old_raw_text == raw_text_of(old):
+        return "rebuild", raw_text_of(new)
+    return "kept_not_runner_form", None
+
+
 def diff_stats(old: list[dict[str, Any]], new: list[dict[str, Any]]) -> dict[str, Any]:
     """The per-row numbers the dry-run report carries."""
     wb, wa = flat_words(old), flat_words(new)
@@ -131,21 +159,38 @@ def diff_stats(old: list[dict[str, Any]], new: list[dict[str, Any]]) -> dict[str
     }
 
 
+def textless_segments(segments: list[dict[str, Any]]) -> int:
+    """Segments that carry text but no words[] (CONTRACT §1.2 allows words: []).
+
+    Re-segmenting rebuilds text from words only, so such a segment's text
+    would be dropped silently.
+    """
+    return sum(
+        1 for seg in segments if (seg.get("text") or "").strip() and not seg.get("words")
+    )
+
+
 def resegment_row(
     segments: list[dict[str, Any]],
-) -> tuple[list[dict[str, Any]], dict[str, Any]] | None:
-    """Re-segment one stored row: (new segments, stats) when it would change.
+) -> tuple[str, list[dict[str, Any]] | None, dict[str, Any] | None]:
+    """Re-segment one stored row: (status, new segments, stats).
 
-    None means leave the row alone: either its content is already what the
-    runner produces (an idempotent no-op), or the result would be empty — the
-    guard against overwriting a non-empty transcript whose words[] are missing.
+    status is one of:
+      "changed"        — its content changes; new segments and stats are set.
+      "unchanged"      — it already is what the runner produces (idempotent no-op).
+      "held_empty"     — the result would be empty: the guard against
+                         overwriting a non-empty transcript whose words[] are missing.
+      "held_textless"  — a segment has text but no words, which re-segmenting
+                         would drop; left for a human to look at.
     """
+    if textless_segments(segments):
+        return "held_textless", None, None
     new_segments = runner.resegment_existing(segments)
     if not new_segments and segments:
-        return None
+        return "held_empty", None, None
     if not content_changed(segments, new_segments):
-        return None
-    return new_segments, diff_stats(segments, new_segments)
+        return "unchanged", None, None
+    return "changed", new_segments, diff_stats(segments, new_segments)
 
 
 def main() -> int:
@@ -181,6 +226,12 @@ def main() -> int:
         type=float,
         default=0.05,
         help="seconds to pause between rows, to spare the database (default 0.05)",
+    )
+    ap.add_argument(
+        "--allow-decided",
+        action="store_true",
+        help="also rewrite rows with accepted/applied findings (their corrections "
+        "go stale on the re-embed; default: hold those rows)",
     )
     ap.add_argument(
         "--commit-every",
@@ -227,7 +278,8 @@ def main() -> int:
         else None
     )
 
-    total = changed = written = skipped_empty = 0
+    total = changed = written = raw_text_kept = 0
+    held: dict[str, int] = {}
     kinds = {"words": 0, "boundaries": 0}
     words_removed = backsteps_left = 0
     seg_before = seg_after = 0
@@ -251,13 +303,21 @@ def main() -> int:
 
         total += 1
         seg_before += len(segments)
-        planned = resegment_row(segments)
-        if planned is None:
+        status, new_segments, stats = resegment_row(segments)
+        if status != "changed":
             seg_after += len(segments)
-            if segments and not flat_words(segments):
-                skipped_empty += 1  # the empty-result guard held the row back
+            held[status] = held.get(status, 0) + 1
+            if status == "held_textless":
+                print(
+                    f"WARNING {tid}: {textless_segments(segments)} segment(s) have "
+                    "text but no words; row left alone",
+                    file=sys.stderr,
+                )
+                if report is not None:
+                    report.write(json.dumps({"id": tid, "file_path": file_path,
+                                             "status": status}) + "\n")
             continue
-        new_segments, stats = planned
+        assert new_segments is not None and stats is not None
         seg_after += len(new_segments)
         changed += 1
         kinds[stats["kind"]] += 1
@@ -270,14 +330,39 @@ def main() -> int:
                 file=sys.stderr,
             )
 
+        # Rewritten segments change the chunk text, so a re-embed retires the
+        # row's accepted/applied corrections as stale (chunk_changed), which is
+        # terminal, and reanchor does not bring decided findings back
+        # (CONTRACT §2.17). Such rows are held unless --allow-decided.
+        rcur.execute(
+            "SELECT count(*) FROM transcript_findings "
+            "WHERE transcript_id = %s::uuid AND patch_state IN ('accepted', 'applied')",
+            (tid,),
+        )
+        stats["decided_findings"] = rcur.fetchone()[0]
+
+        # raw_text is rebuilt only where the words change AND the stored value
+        # is exactly the runner's form of the old segments; any other form
+        # (e.g. the legacy stitched text) is kept and flagged for review.
         new_raw_text = None
         if stats["kind"] == "words":
             rcur.execute("SELECT raw_text FROM transcripts WHERE id = %s", (tid,))
             old_raw_text = rcur.fetchone()[0]
-            new_raw_text = raw_text_of(new_segments)
             stats["raw_text_chars_before"] = len(old_raw_text)
-            stats["raw_text_chars_after"] = len(new_raw_text)
-            stats["raw_text_was_runner_form"] = old_raw_text == raw_text_of(segments)
+            action, new_raw_text = raw_text_plan(old_raw_text, segments, new_segments)
+            stats["raw_text_action"] = action
+            if new_raw_text is not None:
+                stats["raw_text_chars_after"] = len(new_raw_text)
+            else:
+                raw_text_kept += 1
+        else:
+            stats["raw_text_action"] = "unchanged"
+
+        status = "changed"
+        if stats["decided_findings"] and not args.allow_decided:
+            status = "held_decided"
+            held[status] = held.get(status, 0) + 1
+        stats["status"] = status
 
         if report is not None:
             # Context for the operator: is this the file's only transcript, and
@@ -307,8 +392,9 @@ def main() -> int:
                 )
                 + "\n"
             )
+            report.flush()
 
-        if args.apply:
+        if args.apply and status == "changed":
             with open(
                 os.path.join(args.backup_dir, f"{tid}.json"), "w", encoding="utf-8"
             ) as f:
@@ -340,7 +426,8 @@ def main() -> int:
         f"[{mode}] transcripts={total} changed={changed} "
         f"(words={kinds['words']} boundaries_only={kinds['boundaries']}) "
         f"words_removed={words_removed} backsteps_left={backsteps_left} "
-        f"written={written} skipped_empty_guard={skipped_empty} "
+        f"raw_text_kept={raw_text_kept} written={written} "
+        f"not_written={json.dumps(held, sort_keys=True)} "
         f"avg_segments {avg_before:.1f} -> {avg_after:.1f}"
     )
     if not args.apply and changed:
