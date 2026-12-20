@@ -4207,15 +4207,18 @@ def resegment_existing(
     words: list[dict[str, Any]] = []
     for seg in segments:
         for w in seg.get("words") or []:
-            words.append(
-                {
-                    "word": w.get("word", ""),
-                    "start": float(w.get("start", 0.0)),
-                    "end": float(w.get("end", 0.0)),
-                    "score": w.get("score"),
-                    "speaker": w.get("speaker"),
-                }
-            )
+            word = {
+                "word": w.get("word", ""),
+                "start": float(w.get("start", 0.0)),
+                "end": float(w.get("end", 0.0)),
+                "score": w.get("score"),
+                "speaker": w.get("speaker"),
+            }
+            # The Nemotron guard marks words filled from the parakeet
+            # reference (src="ref"); keep that marker, only when present.
+            if "src" in w:
+                word["src"] = w["src"]
+            words.append(word)
     word_speakers: list[str | None] = [w["speaker"] for w in words]
     return _words_to_segments(words, word_speakers)
 

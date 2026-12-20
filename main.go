@@ -8,6 +8,7 @@ import (
 	"github.com/jedwards1230/earmark/cmd/audit"
 	"github.com/jedwards1230/earmark/cmd/backfill"
 	"github.com/jedwards1230/earmark/cmd/batch"
+	"github.com/jedwards1230/earmark/cmd/chunkcount"
 	"github.com/jedwards1230/earmark/cmd/decide"
 	"github.com/jedwards1230/earmark/cmd/eval"
 	"github.com/jedwards1230/earmark/cmd/labels"
@@ -44,6 +45,7 @@ func main() {
 	rootCmd.AddCommand(labels.LabelsCmd)
 	rootCmd.AddCommand(lexicon.LexiconCmd)
 	rootCmd.AddCommand(prunechunks.PruneChunksCmd)
+	rootCmd.AddCommand(chunkcount.ChunkCountCmd)
 	rootCmd.AddCommand(prunefncalls.PruneFnCallsCmd)
 	rootCmd.AddCommand(batch.BatchCmd)
 	rootCmd.AddCommand(backfill.BackfillCmd)

@@ -49,11 +49,27 @@ Rows are left alone and reported when re-segmenting could lose something:
                  chunk text, which retires those corrections as stale
                  (chunk_changed, terminal) and reanchor does not restore them
                  (CONTRACT §2.17). --allow-decided writes them anyway.
-                 The UPDATE re-checks this, so a decision made mid-run holds
-                 the row too (held_decided_at_write).
+  held_tail_findings  the re-embed would produce fewer chunks and a PROPOSED
+                 finding sits in the dropped tail: the prune retires it as
+                 stale (terminal), and reanchor only reads proposed and
+                 unanchorable findings, so it would be lost.
+The UPDATE re-checks both, so a finding decided or proposed mid-run holds the
+row too (held_at_write).
+
+The chunk count a rewrite re-embeds into comes from the Go chunker (real
+tokenizer), so the precise procedure is two dry runs:
+
+    python3 resegment.py --emit-segments /tmp/reseg-new.jsonl
+    earmark chunk-count < /tmp/reseg-new.jsonl > /tmp/reseg-counts.jsonl
+    python3 resegment.py --chunk-counts /tmp/reseg-counts.jsonl --report /tmp/reseg.jsonl
+    python3 resegment.py --chunk-counts /tmp/reseg-counts.jsonl --apply --backup-dir DIR
+
+Without --chunk-counts the hold uses a lower bound on the new count (the chunk
+holding the first changed segment survives), which holds more rows than needed
+but never fewer.
 
 After --apply, rebuild the embedding chunks of the rewritten transcripts (Go
-service, in-cluster), then re-anchor their findings to the new chunks:
+service, in-cluster), then re-anchor their proposed findings:
 
     earmark requeue --reembed "<file path>" --yes     # per rewritten file
     earmark reanchor --book "<file path>" --yes
@@ -76,18 +92,21 @@ from typing import Any
 import runner  # reuse resegment_existing / _words_to_segments
 
 
-def _word_key(w: dict[str, Any]) -> tuple[str, float, float]:
+def _word_key(w: dict[str, Any]) -> tuple[Any, ...]:
+    # src: the Nemotron guard's marker on words filled from the parakeet
+    # reference ("ref"); part of the content so losing it counts as a change.
     return (
         w.get("word", ""),
         float(w.get("start", 0.0)),
         float(w.get("end", 0.0)),
+        w.get("src"),
     )
 
 
 def segment_content(
     segments: list[dict[str, Any]],
-) -> list[tuple[tuple[str, float, float], ...]]:
-    """Each segment's words as (word, start, end) tuples: what a row says.
+) -> list[tuple[tuple[Any, ...], ...]]:
+    """Each segment's words as (word, start, end, src) tuples: what a row says.
 
     Ignores representation details that resegment_existing normalizes (int vs
     float seconds, key order, a missing score), so a row that only differs in
@@ -96,7 +115,7 @@ def segment_content(
     return [tuple(_word_key(w) for w in seg.get("words") or []) for seg in segments]
 
 
-def flat_words(segments: list[dict[str, Any]]) -> list[tuple[str, float, float]]:
+def flat_words(segments: list[dict[str, Any]]) -> list[tuple[Any, ...]]:
     """Every word of every segment, in storage order."""
     return [k for seg in segment_content(segments) for k in seg]
 
@@ -161,6 +180,60 @@ def diff_stats(old: list[dict[str, Any]], new: list[dict[str, Any]]) -> dict[str
         # fixed); "boundaries": same words, regrouped into different segments.
         "kind": "words" if wb != wa else "boundaries",
     }
+
+
+# A finding addressed to a chunk at index >= keep, resolved the way the Go prune
+# resolves it (lockTailFindingsSQL / pruneChunksSQL, internal/db): by
+# chunk_index when it has one, by chunk_id otherwise. Two %s params, both keep.
+TAIL_MATCH = (
+    "(f.chunk_index >= %s OR (f.chunk_index IS NULL AND f.chunk_id IN ("
+    "SELECT c.id FROM transcript_chunks c "
+    "WHERE c.transcript_id = f.transcript_id AND c.chunk_index >= %s)))"
+)
+
+
+def first_changed_start(
+    old: list[dict[str, Any]], new: list[dict[str, Any]]
+) -> float | None:
+    """Start time of the first segment whose content differs, or None.
+
+    Every chunk that starts before this point is rebuilt byte-identical, and the
+    chunk holding it still exists after the rewrite, so a re-embed leaves at
+    least (index of that chunk + 1) chunks.
+    """
+    oc, nc = segment_content(old), segment_content(new)
+    for i in range(max(len(oc), len(nc))):
+        if i >= len(oc) or i >= len(nc) or oc[i] != nc[i]:
+            seg = old[i] if i < len(old) else new[i]
+            return float(seg.get("start", 0.0))
+    return None
+
+
+def load_chunk_counts(path: str) -> dict[str, int]:
+    """id -> chunk count, from `earmark chunk-count` output (JSON lines)."""
+    counts: dict[str, int] = {}
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            if line.strip():
+                r = json.loads(line)
+                counts[r["id"]] = int(r["chunks"])
+    return counts
+
+
+def write_landed(conn: Any, tid: str, new_segments: list[dict[str, Any]]) -> bool | None:
+    """After a failed UPDATE: True if the row holds the new segments anyway (the
+    server committed, then the connection failed), False if not, None if that
+    cannot be checked."""
+    try:
+        with conn.cursor() as c:
+            c.execute(
+                "SELECT segments = %s::jsonb FROM transcripts WHERE id = %s",
+                (json.dumps(new_segments), tid),
+            )
+            row = c.fetchone()
+        return bool(row[0]) if row else False
+    except Exception:  # the connection is gone too
+        return None
 
 
 def textless_segments(segments: list[dict[str, Any]]) -> int:
@@ -252,6 +325,16 @@ def main() -> int:
         help="seconds to pause between rows, to spare the database (default 0.05)",
     )
     ap.add_argument(
+        "--emit-segments",
+        help="write each content-changed row's new segments here as JSON lines "
+        "({id, segments}), the input of `earmark chunk-count`",
+    )
+    ap.add_argument(
+        "--chunk-counts",
+        help="`earmark chunk-count` output for those rows: the exact chunk count "
+        "each rewrite re-embeds into. Without it, a conservative lower bound is used",
+    )
+    ap.add_argument(
         "--allow-decided",
         action="store_true",
         help="also rewrite rows with accepted/applied findings (their corrections "
@@ -291,14 +374,21 @@ def main() -> int:
     if args.limit:
         ids = ids[: args.limit]
 
+    chunk_counts = load_chunk_counts(args.chunk_counts) if args.chunk_counts else {}
+
     stack = contextlib.ExitStack()
     report = (
         stack.enter_context(open(args.report, "w", encoding="utf-8"))
         if args.report
         else None
     )
+    emit = (
+        stack.enter_context(open(args.emit_segments, "w", encoding="utf-8"))
+        if args.emit_segments
+        else None
+    )
 
-    total = changed = written = raw_text_kept = 0
+    total = changed = writable = written = raw_text_kept = 0
     held: dict[str, int] = {}
     kinds = {"words": 0, "boundaries": 0}
     words_removed = backsteps_left = 0
@@ -341,6 +431,8 @@ def main() -> int:
         assert new_segments is not None and stats is not None
         seg_after += len(new_segments)
         changed += 1
+        if emit is not None:
+            emit.write(json.dumps({"id": tid, "segments": new_segments}) + "\n")
         kinds[stats["kind"]] += 1
         words_removed += stats["words_removed"]
         backsteps_left += stats["backsteps_after"]
@@ -362,6 +454,32 @@ def main() -> int:
         )
         stats["decided_findings"] = rcur.fetchone()[0]
 
+        # A re-embed into FEWER chunks retires every proposed finding addressed
+        # to the dropped tail as stale (InsertChunks' prune, CONTRACT §2.17) —
+        # terminal, and reanchor only reads proposed/unanchorable, so they are
+        # lost. keep = the chunk count the rewrite re-embeds into: exact from
+        # --chunk-counts, else a lower bound (every chunk before the first
+        # changed segment is rebuilt identically, and the chunk holding it
+        # survives). Findings at chunk_index >= keep hold the row.
+        if tid in chunk_counts:
+            keep = chunk_counts[tid]
+            stats["tail_bound"] = "exact"
+        else:
+            rcur.execute(
+                "SELECT coalesce(max(chunk_index) FILTER (WHERE start_sec <= %s), 0) "
+                "FROM transcript_chunks WHERE transcript_id = %s::uuid",
+                (first_changed_start(segments, new_segments) or 0.0, tid),
+            )
+            keep = rcur.fetchone()[0] + 1
+            stats["tail_bound"] = "lower_bound"
+        stats["chunks_kept_at_least"] = keep
+        rcur.execute(
+            "SELECT count(*) FROM transcript_findings f WHERE f.transcript_id = %s::uuid "
+            "AND f.patch_state = 'proposed' AND " + TAIL_MATCH,
+            (tid, keep, keep),
+        )
+        stats["tail_proposed_findings"] = rcur.fetchone()[0]
+
         # raw_text is rebuilt only where the words change AND the stored value
         # is exactly the runner's form of the old segments; any other form
         # (e.g. the legacy stitched text) is kept and flagged for review.
@@ -382,6 +500,11 @@ def main() -> int:
         status = "changed"
         if stats["decided_findings"] and not args.allow_decided:
             status = "held_decided"
+        elif stats["tail_proposed_findings"]:
+            status = "held_tail_findings"
+        if status == "changed":
+            writable += 1
+        else:
             held[status] = held.get(status, 0) + 1
         stats["status"] = status
 
@@ -420,42 +543,60 @@ def main() -> int:
             with open(backup, "w", encoding="utf-8") as f:
                 rcur.execute("SELECT raw_text FROM transcripts WHERE id = %s", (tid,))
                 json.dump({"id": tid, "segments": segments, "raw_text": rcur.fetchone()[0]}, f)
-            # Re-check at write time: a decision committed since the count
-            # above (e.g. a concurrent decide --yes) makes the UPDATE a no-op.
+            # Re-check at write time: a proposed finding added to the dropped
+            # tail since the count above, or a decision committed since (e.g. a
+            # concurrent decide --yes), makes the UPDATE a no-op.
             guard = (
-                ""
-                if args.allow_decided
-                else " AND NOT EXISTS (SELECT 1 FROM transcript_findings f "
-                "WHERE f.transcript_id = transcripts.id "
-                "AND f.patch_state IN ('accepted', 'applied'))"
+                " AND NOT EXISTS (SELECT 1 FROM transcript_findings f "
+                "WHERE f.transcript_id = transcripts.id AND f.patch_state = 'proposed' "
+                "AND " + TAIL_MATCH + ")"
             )
+            params: list[Any] = [keep, keep]
+            if not args.allow_decided:
+                guard += (
+                    " AND NOT EXISTS (SELECT 1 FROM transcript_findings f "
+                    "WHERE f.transcript_id = transcripts.id "
+                    "AND f.patch_state IN ('accepted', 'applied'))"
+                )
             try:
                 if new_raw_text is not None:
                     wcur.execute(
                         "UPDATE transcripts SET segments = %s, raw_text = %s WHERE id = %s"
                         + guard,
-                        (json.dumps(new_segments), new_raw_text, tid),
+                        (json.dumps(new_segments), new_raw_text, tid, *params),
                     )
                 else:
                     wcur.execute(
                         "UPDATE transcripts SET segments = %s WHERE id = %s" + guard,
-                        (json.dumps(new_segments), tid),
+                        (json.dumps(new_segments), tid, *params),
                     )
             except Exception:
-                os.remove(backup)  # nothing was written for this row
-                print(f"ERROR {tid}: UPDATE failed; {written} row(s) written before it",
-                      file=sys.stderr)
+                # Autocommit: the server may have committed before the
+                # connection failed. Drop the backup only when the row is
+                # known NOT to hold the new segments; otherwise it may be the
+                # only copy of what was there.
+                landed = write_landed(conn, tid, new_segments)
+                if landed is False:
+                    os.remove(backup)
+                    print(f"ERROR {tid}: UPDATE failed, row unchanged; "
+                          f"{written} row(s) written before it", file=sys.stderr)
+                else:
+                    state = "was written" if landed else "may have been written"
+                    print(f"ERROR {tid}: UPDATE raised but the row {state}; backup kept "
+                          f"at {backup}; {written} row(s) written before it", file=sys.stderr)
                 conn.close()
                 stack.close()
                 raise
             if wcur.rowcount == 0:
-                held["held_decided_at_write"] = held.get("held_decided_at_write", 0) + 1
+                held["held_at_write"] = held.get("held_at_write", 0) + 1
+                writable -= 1
                 os.remove(backup)
-                print(f"WARNING {tid}: decided since the dry check; not written", file=sys.stderr)
+                print(f"WARNING {tid}: a decided or tail finding appeared since the "
+                      "dry check; not written", file=sys.stderr)
                 if report is not None:
                     # Supersedes this row's "changed" line above.
                     report.write(json.dumps({"id": tid, "file_path": file_path,
-                                             "status": "held_decided_at_write"}) + "\n")
+                                             "status": "held_at_write"}) + "\n")
                     report.flush()
                 continue
             written += 1
@@ -466,9 +607,8 @@ def main() -> int:
     mode = "APPLY" if args.apply else "DRY-RUN"
     avg_before = seg_before / total if total else 0
     avg_after = seg_after / total if total else 0
-    # changed: rows whose content would change. writable: those not held for
-    # decided findings, either at the dry check or by the UPDATE's guard.
-    writable = changed - held.get("held_decided", 0) - held.get("held_decided_at_write", 0)
+    # changed: rows whose content would change. writable: those not held at
+    # the dry check or by the UPDATE's guard.
     print(
         f"[{mode}] transcripts={total} changed={changed} "
         f"(words={kinds['words']} boundaries_only={kinds['boundaries']}) "

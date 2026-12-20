@@ -2600,6 +2600,33 @@ class ResegmentBackfillTests(unittest.TestCase):
             ("kept_not_runner_form", None),
         )
 
+    def test_ref_marked_words_keep_their_src(self):
+        # The Nemotron guard marks words it filled from the parakeet reference
+        # with src="ref". Re-segmenting must keep that marker, only where set.
+        stored = json.loads(json.dumps(self._clean_segments()))
+        stored[1]["words"][3]["src"] = "ref"
+        new = runner.resegment_existing(stored)
+        flat = [w for seg in new for w in seg["words"]]
+        self.assertEqual([w.get("src") for w in flat].count("ref"), 1)
+        self.assertEqual(flat[3 + 3]["src"], "ref")
+        self.assertNotIn("src", flat[0])
+        # so a clean row carrying a marker is not rewritten
+        self.assertEqual(resegment.resegment_row(stored)[0], "unchanged")
+
+    def test_losing_src_counts_as_a_content_change(self):
+        old = json.loads(json.dumps(self._clean_segments()))
+        old[0]["words"][0]["src"] = "ref"
+        stripped = json.loads(json.dumps(old))
+        del stripped[0]["words"][0]["src"]
+        self.assertTrue(resegment.content_changed(old, stripped))
+
+    def test_first_changed_start(self):
+        old = self._clean_segments()
+        self.assertIsNone(resegment.first_changed_start(old, old))
+        new = json.loads(json.dumps(old))
+        new[1]["words"] = new[1]["words"][:-1]
+        self.assertEqual(resegment.first_changed_start(old, new), old[1]["start"])
+
     def test_raw_text_of_matches_the_runner_form(self):
         segs = [{"text": " one two "}, {"text": "three"}]
         self.assertEqual(resegment.raw_text_of(segs), "one two three")
@@ -2617,17 +2644,29 @@ class _FakeReseDB:
     statement, the session settings (and whether they came before any query),
     and for each UPDATE whether that row's backup was already on disk holding
     the row's old segments.
+
+    proposed: id -> chunk indexes of its proposed findings (the tail check
+    counts those >= keep). first_chunk: id -> the chunk_index the lower-bound
+    query returns. update_raises: ids whose UPDATE raises; landed: id -> what
+    the post-failure check returns (an Exception instance is raised instead).
     """
 
-    def __init__(self, rows, decided=None, update_rowcount=None, backup_dir=None):
+    def __init__(self, rows, decided=None, update_rowcount=None, backup_dir=None,
+                 proposed=None, first_chunk=None, update_raises=(), landed=None):
         self.rows = rows
         self.decided = decided or {}
         self.update_rowcount = update_rowcount or {}
         self.backup_dir = backup_dir
+        self.proposed = proposed or {}
+        self.first_chunk = first_chunk or {}
+        self.update_raises = set(update_raises)
+        self.landed = landed or {}
         self.log: list[str] = []
         self.session: dict[str, Any] | None = None
         self.session_before_query: bool | None = None
         self.updates: list[tuple[str, bool]] = []
+        self.update_params: dict[str, tuple] = {}
+        self.tail_keeps: dict[str, int] = {}
         self.connects = 0
 
     def module(self) -> types.ModuleType:
@@ -2682,14 +2721,26 @@ class _FakeReseCursor:
             r = db.rows[params[0]]
             segs = json.loads(json.dumps(r["segments"]))
             self._rows = [(segs, r["file_path"], None, "job-" + params[0])]
+        elif q.startswith("SELECT count(*) FROM transcript_findings f"):
+            tid, keep = params[0], params[1]
+            db.tail_keeps[tid] = keep
+            self._rows = [(sum(1 for i in db.proposed.get(tid, []) if i >= keep),)]
         elif q.startswith("SELECT count(*) FROM transcript_findings"):
             self._rows = [(db.decided.get(params[0], 0),)]
+        elif q.startswith("SELECT coalesce(max(chunk_index)"):
+            self._rows = [(db.first_chunk.get(params[1], 0),)]
+        elif q.startswith("SELECT segments = %s::jsonb"):
+            got = db.landed.get(params[1], False)
+            if isinstance(got, Exception):
+                raise got
+            self._rows = [(got,)]
         elif q.startswith("SELECT raw_text FROM transcripts"):
             self._rows = [(db.rows[params[0]]["raw_text"],)]
         elif q.startswith("SELECT (SELECT count(*) FROM transcripts"):
             self._rows = [(1, "done", 3, 0)]
         elif q.startswith("UPDATE transcripts"):
-            tid = params[-1]
+            tid = next(p for p in params if isinstance(p, str) and p in db.rows)
+            db.update_params[tid] = tuple(params)
             backed_up = False
             if db.backup_dir:
                 path = os.path.join(db.backup_dir, f"{tid}.json")
@@ -2697,6 +2748,8 @@ class _FakeReseCursor:
                     with open(path, encoding="utf-8") as f:
                         backed_up = json.load(f)["segments"] == db.rows[tid]["segments"]
             db.updates.append((tid, backed_up))
+            if tid in db.update_raises:
+                raise OSError("server closed the connection unexpectedly")
             self.rowcount = db.update_rowcount.get(tid, 1)
             self._rows = []
         else:
@@ -2808,11 +2861,103 @@ class ResegmentMainTests(unittest.TestCase):
         self.assertFalse(os.path.exists(self._backup("t-dup")))
         self.assertIn("written=0 ", out)
         self.assertIn("writable=0 ", out)
-        self.assertIn('"held_decided_at_write": 1', out)
-        self.assertIn("decided since the dry check", err)
+        self.assertIn('"held_at_write": 1', out)
+        self.assertIn("appeared since the dry check", err)
         with open(report, encoding="utf-8") as f:
             last = {r["id"]: r["status"] for r in map(json.loads, f)}
-        self.assertEqual(last["t-dup"], "held_decided_at_write")
+        self.assertEqual(last["t-dup"], "held_at_write")
+
+    # -- proposed findings in a chunk tail the re-embed drops (CONTRACT §2.17) --
+
+    def test_proposed_finding_in_dropped_tail_holds_the_row(self):
+        # The re-embed of t-dup builds 1 chunk; a proposed finding at chunk 1
+        # would be retired as stale by the prune and never re-anchored.
+        counts = os.path.join(self.tmp.name, "counts.jsonl")
+        with open(counts, "w", encoding="utf-8") as f:
+            f.write(json.dumps({"id": "t-dup", "chunks": 1}) + "\n")
+            f.write(json.dumps({"id": "t-dec", "chunks": 1}) + "\n")
+        db = self._db(proposed={"t-dup": [0, 1]})
+        report = os.path.join(self.tmp.name, "r.jsonl")
+        rc, out, _ = self._run(db, "--chunk-counts", counts, "--report", report)
+        self.assertEqual(rc, 0)
+        self.assertEqual(db.tail_keeps["t-dup"], 1)
+        self.assertIn("writable=0 ", out)
+        self.assertIn('"held_tail_findings": 1', out)
+        with open(report, encoding="utf-8") as f:
+            rec = {r["id"]: r for r in map(json.loads, f)}
+        self.assertEqual(rec["t-dup"]["status"], "held_tail_findings")
+        self.assertEqual(rec["t-dup"]["tail_proposed_findings"], 1)
+        self.assertEqual(rec["t-dup"]["tail_bound"], "exact")
+        # and --apply never writes it
+        db = self._db(proposed={"t-dup": [0, 1]})
+        self._run(db, "--chunk-counts", counts, "--apply", "--backup-dir", self.backup)
+        self.assertEqual(db.updates, [])
+        self.assertFalse(os.path.exists(self._backup("t-dup")))
+
+    def test_proposed_finding_inside_kept_chunks_does_not_hold(self):
+        counts = os.path.join(self.tmp.name, "counts.jsonl")
+        with open(counts, "w", encoding="utf-8") as f:
+            f.write(json.dumps({"id": "t-dup", "chunks": 2}) + "\n")
+        db = self._db(proposed={"t-dup": [0, 1]})
+        rc, out, _ = self._run(db, "--chunk-counts", counts, "--apply",
+                               "--backup-dir", self.backup)
+        self.assertEqual(rc, 0)
+        self.assertEqual(db.updates, [("t-dup", True)])
+        # The UPDATE re-checks the tail with the same keep.
+        self.assertEqual(db.update_params["t-dup"][-2:], (2, 2))
+        self.assertIn("NOT EXISTS", [q for q in db.log if q.startswith("UPDATE")][0])
+
+    def test_without_chunk_counts_the_lower_bound_is_used(self):
+        # No exact count: keep = (chunk holding the first changed segment) + 1.
+        db = self._db(proposed={"t-dup": [3]}, first_chunk={"t-dup": 2})
+        report = os.path.join(self.tmp.name, "r.jsonl")
+        self._run(db, "--report", report)
+        self.assertEqual(db.tail_keeps["t-dup"], 3)
+        with open(report, encoding="utf-8") as f:
+            rec = {r["id"]: r for r in map(json.loads, f)}
+        self.assertEqual(rec["t-dup"]["status"], "held_tail_findings")
+        self.assertEqual(rec["t-dup"]["tail_bound"], "lower_bound")
+        # The bound asks for the start of the first segment whose content changed.
+        bound_q = [q for q in db.log if q.startswith("SELECT coalesce(max(chunk_index)")]
+        self.assertTrue(bound_q)
+
+    def test_emit_segments_writes_each_changed_rows_new_segments(self):
+        emit = os.path.join(self.tmp.name, "new.jsonl")
+        self._run(self._db(), "--emit-segments", emit)
+        with open(emit, encoding="utf-8") as f:
+            recs = [json.loads(x) for x in f]
+        self.assertEqual(sorted(r["id"] for r in recs), ["t-dec", "t-dup"])
+        new = runner.resegment_existing(self.rows["t-dup"]["segments"])
+        got = next(r for r in recs if r["id"] == "t-dup")["segments"]
+        self.assertEqual(resegment.segment_content(got), resegment.segment_content(new))
+
+    # -- an UPDATE that raises (thread: the backup may be the only copy) --
+
+    def _apply_with_failed_update(self, landed):
+        db = self._db(update_raises={"t-dup"}, landed={"t-dup": landed})
+        with self.assertRaises(OSError):
+            self._run(db, "--apply", "--backup-dir", self.backup)
+        return db
+
+    def test_failed_update_that_did_not_land_removes_the_backup(self):
+        db = self._apply_with_failed_update(False)
+        self.assertFalse(os.path.exists(self._backup("t-dup")))
+        tid_params = db.update_params["t-dup"]
+        new = runner.resegment_existing(self.rows["t-dup"]["segments"])
+        # segments, the rebuilt runner-form raw_text, id, then the guard params
+        self.assertEqual(json.loads(tid_params[0]), new)
+        self.assertEqual(tid_params[1], resegment.raw_text_of(new))
+        self.assertEqual(tid_params[2], "t-dup")
+
+    def test_failed_update_that_landed_keeps_the_backup(self):
+        self._apply_with_failed_update(True)
+        self.assertTrue(os.path.exists(self._backup("t-dup")))
+        with open(self._backup("t-dup"), encoding="utf-8") as f:
+            self.assertEqual(json.load(f)["segments"], self.rows["t-dup"]["segments"])
+
+    def test_failed_update_with_unknown_outcome_keeps_the_backup(self):
+        self._apply_with_failed_update(OSError("connection already closed"))
+        self.assertTrue(os.path.exists(self._backup("t-dup")))
 
 
 class RunnerTmpDirTests(unittest.TestCase):

@@ -297,18 +297,30 @@ tested in `test_runner.py` without that driver, which it imports only in `main()
 
 ```bash
 cd runner
-python3 resegment.py --report /tmp/reseg.jsonl                 # dry run: read-only session, writes nothing
-python3 resegment.py --apply --backup-dir /tmp/reseg-backup \
+python3 resegment.py --emit-segments /tmp/reseg-new.jsonl      # dry run 1: new segments of every changed row
+earmark chunk-count < /tmp/reseg-new.jsonl > /tmp/reseg-counts.jsonl   # chunks each would re-embed into
+python3 resegment.py --chunk-counts /tmp/reseg-counts.jsonl --report /tmp/reseg.jsonl   # dry run 2
+python3 resegment.py --chunk-counts /tmp/reseg-counts.jsonl --apply --backup-dir /tmp/reseg-backup \
   --ids-file /tmp/reseg.ids --limit 5                           # smoke test on 5 of the reported rows
-python3 resegment.py --apply --backup-dir /tmp/reseg-backup --ids-file /tmp/reseg.ids
+python3 resegment.py --chunk-counts /tmp/reseg-counts.jsonl --apply --backup-dir /tmp/reseg-backup \
+  --ids-file /tmp/reseg.ids
 ```
+
+Dry runs use a read-only session and write nothing. `earmark chunk-count` is
+the Go chunker with no database: run it with the deployment's `CHUNK_SIZE`
+(e.g. `kubectl exec -i -n earmark deploy/earmark-ingest -- /earmark chunk-count`,
+or `go run . chunk-count --chunk-size 512` from the repo root).
 
 A row is rewritten when its words or their grouping change, not when its
 segment count does (CONTRACT §1.2.1). The report has one JSON line per changed
 row: words and segments before → after, exact duplicate words and time
-backsteps before → after, `kind` (`words` when the word stream changes,
+backsteps before → after, `kind` (`words` when the word stream changes —
+a word's `(word, start, end, src)`, `src` being the Nemotron guard's `"ref"`
+marker, which re-segmenting keeps —
 `boundaries` when only the grouping does), the file's transcript count, the
 job's status, its chunk, live-finding and accepted/applied-finding counts,
+`chunks_kept_at_least` (the chunk count the re-embed builds; `tail_bound`
+`exact` from `--chunk-counts`, else `lower_bound`), `tail_proposed_findings`,
 and `raw_text_action`. A row that still has a backstep after re-segmenting is
 logged as a warning. Statements time out after 60 s, and `--sleep` (default
 0.05 s) paces the per-row reads.
@@ -323,17 +335,21 @@ These rows are reported but never written:
 | `held_textless` | a segment has `text` but no `words`; re-segmenting would drop its text |
 | `held_text_mismatch` | a segment's `text` is not the join of its `words` (the runner never writes one); re-segmenting would replace that text |
 | `held_empty` | the result would be empty (stored `words` missing) |
-| `held_decided` | accepted/applied findings: the re-embed retires them as `stale` (`chunk_changed`) and reanchor does not restore them (CONTRACT §2.17). `--allow-decided` writes the row anyway. The `UPDATE` re-checks this, so a decision made mid-run also holds the row (`held_decided_at_write`) |
+| `held_decided` | accepted/applied findings: the re-embed retires them as `stale` (`chunk_changed`) and reanchor does not restore them (CONTRACT §2.17). `--allow-decided` writes the row anyway |
+| `held_tail_findings` | the re-embed builds fewer chunks and a `proposed` finding is addressed to the dropped tail: the prune retires it as `stale` (terminal) and reanchor reads only proposed/unanchorable findings, so it would be lost. Without `--chunk-counts` the count is a lower bound, so more rows are held than need to be |
 
+The `UPDATE` re-checks both holds, so a finding decided or proposed into the
+tail mid-run also holds the row (`held_at_write`, a second report line).
 The closing summary line counts `changed` (rows whose content would change),
-`writable` (those not held for decided findings, at the dry check or by the
-`UPDATE` guard), `written`, and `not_written` by reason. A row held by the
-`UPDATE` guard gets a second report line with status `held_decided_at_write`.
+`writable` (those not held at the dry check or by the `UPDATE` guard),
+`written`, and `not_written` by reason.
 
 `--apply` saves each row's old `segments` and `raw_text` to
-`<backup-dir>/<id>.json` before updating it. Then, for each rewritten file:
+`<backup-dir>/<id>.json` before updating it. If the `UPDATE` raises, the
+backup is deleted only when the row is confirmed not to hold the new segments;
+otherwise it is kept and its path printed. Then, for each rewritten file:
 
 ```bash
 earmark requeue --reembed "<file path>" --yes   # rebuild its chunks
-earmark reanchor --book "<file path>" --yes     # move its findings onto the new chunks
+earmark reanchor --book "<file path>" --yes     # re-anchor its proposed findings
 ```
