@@ -452,6 +452,11 @@ def main() -> int:
                 held["held_decided_at_write"] = held.get("held_decided_at_write", 0) + 1
                 os.remove(backup)
                 print(f"WARNING {tid}: decided since the dry check; not written", file=sys.stderr)
+                if report is not None:
+                    # Supersedes this row's "changed" line above.
+                    report.write(json.dumps({"id": tid, "file_path": file_path,
+                                             "status": "held_decided_at_write"}) + "\n")
+                    report.flush()
                 continue
             written += 1
 
@@ -461,9 +466,13 @@ def main() -> int:
     mode = "APPLY" if args.apply else "DRY-RUN"
     avg_before = seg_before / total if total else 0
     avg_after = seg_after / total if total else 0
+    # changed: rows whose content would change. writable: those not held for
+    # decided findings, either at the dry check or by the UPDATE's guard.
+    writable = changed - held.get("held_decided", 0) - held.get("held_decided_at_write", 0)
     print(
         f"[{mode}] transcripts={total} changed={changed} "
         f"(words={kinds['words']} boundaries_only={kinds['boundaries']}) "
+        f"writable={writable} "
         f"words_removed={words_removed} backsteps_left={backsteps_left} "
         f"raw_text_kept={raw_text_kept} written={written} "
         f"not_written={json.dumps(held, sort_keys=True)} "

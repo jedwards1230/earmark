@@ -11,8 +11,10 @@ against _FakeAPI, a real HTTP server on 127.0.0.1 that answers the
 
 from __future__ import annotations
 
+import contextlib
 import http.server
 import importlib.util
+import io
 import json
 import os
 import socket
@@ -2606,6 +2608,211 @@ class ResegmentBackfillTests(unittest.TestCase):
         # Must not raise mid-apply on a segment without a text key or with null.
         segs = [{"text": "one"}, {"words": []}, {"text": None}, {"text": "two"}]
         self.assertEqual(resegment.raw_text_of(segs), "one   two")
+
+
+class _FakeReseDB:
+    """A stand-in for the transcripts database behind a fake psycopg2 module.
+
+    rows: transcript id -> {"segments", "raw_text", "file_path"}. Records every
+    statement, the session settings (and whether they came before any query),
+    and for each UPDATE whether that row's backup was already on disk holding
+    the row's old segments.
+    """
+
+    def __init__(self, rows, decided=None, update_rowcount=None, backup_dir=None):
+        self.rows = rows
+        self.decided = decided or {}
+        self.update_rowcount = update_rowcount or {}
+        self.backup_dir = backup_dir
+        self.log: list[str] = []
+        self.session: dict[str, Any] | None = None
+        self.session_before_query: bool | None = None
+        self.updates: list[tuple[str, bool]] = []
+        self.connects = 0
+
+    def module(self) -> types.ModuleType:
+        mod = types.ModuleType("psycopg2")
+        mod.connect = self.connect  # type: ignore[attr-defined]
+        return mod
+
+    def connect(self, dsn, **kwargs):
+        self.connects += 1
+        return _FakeReseConn(self)
+
+
+class _FakeReseConn:
+    def __init__(self, db: _FakeReseDB) -> None:
+        self.db = db
+
+    def set_session(self, readonly=None, autocommit=None):
+        if self.db.session is None:
+            self.db.session_before_query = not self.db.log
+        self.db.session = {"readonly": readonly, "autocommit": autocommit}
+
+    def cursor(self):
+        return _FakeReseCursor(self.db)
+
+    def commit(self):
+        self.db.log.append("COMMIT")
+
+    def close(self):
+        pass
+
+
+class _FakeReseCursor:
+    def __init__(self, db: _FakeReseDB) -> None:
+        self.db = db
+        self._rows: list[tuple] = []
+        self.rowcount = -1
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def execute(self, sql, params=()):
+        db = self.db
+        q = " ".join(sql.split())
+        db.log.append(q)
+        self.rowcount = -1
+        if q.startswith("SELECT id::text FROM transcripts"):
+            self._rows = [(i,) for i in db.rows]
+        elif q.startswith("SELECT segments, file_path"):
+            r = db.rows[params[0]]
+            segs = json.loads(json.dumps(r["segments"]))
+            self._rows = [(segs, r["file_path"], None, "job-" + params[0])]
+        elif q.startswith("SELECT count(*) FROM transcript_findings"):
+            self._rows = [(db.decided.get(params[0], 0),)]
+        elif q.startswith("SELECT raw_text FROM transcripts"):
+            self._rows = [(db.rows[params[0]]["raw_text"],)]
+        elif q.startswith("SELECT (SELECT count(*) FROM transcripts"):
+            self._rows = [(1, "done", 3, 0)]
+        elif q.startswith("UPDATE transcripts"):
+            tid = params[-1]
+            backed_up = False
+            if db.backup_dir:
+                path = os.path.join(db.backup_dir, f"{tid}.json")
+                if os.path.exists(path):
+                    with open(path, encoding="utf-8") as f:
+                        backed_up = json.load(f)["segments"] == db.rows[tid]["segments"]
+            db.updates.append((tid, backed_up))
+            self.rowcount = db.update_rowcount.get(tid, 1)
+            self._rows = []
+        else:
+            raise AssertionError(f"unexpected SQL: {q}")
+
+    def fetchone(self):
+        return self._rows[0] if self._rows else None
+
+    def fetchall(self):
+        return list(self._rows)
+
+
+class ResegmentMainTests(unittest.TestCase):
+    """resegment.main() against a fake psycopg2: the backfill's safety claims."""
+
+    @staticmethod
+    def _seam_row(path: str) -> dict[str, Any]:
+        w = ResegmentBackfillTests._w
+        first = [w(f"a{i}", 590.0 + i * 0.3, 590.25 + i * 0.3) for i in range(3)]
+        second = [w(f"w{i}", 600.0 + i * 0.3, 600.25 + i * 0.3) for i in range(10)]
+        words = first + second
+        segs = json.loads(json.dumps(runner._words_to_segments(words, [None] * len(words))))
+        segs[1]["words"] += [dict(x) for x in segs[1]["words"][2:]]
+        segs[1]["text"] = " ".join(x["word"] for x in segs[1]["words"])
+        return {"segments": segs, "raw_text": resegment.raw_text_of(segs), "file_path": path}
+
+    @staticmethod
+    def _clean_row(path: str) -> dict[str, Any]:
+        w = ResegmentBackfillTests._w
+        words = [w(f"c{i}", 10.0 + i * 0.3, 10.25 + i * 0.3) for i in range(5)]
+        segs = runner._words_to_segments(words, [None] * len(words))
+        return {"segments": segs, "raw_text": resegment.raw_text_of(segs), "file_path": path}
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.backup = os.path.join(self.tmp.name, "backup")
+        self.rows = {
+            "t-dup": self._seam_row("/books/A/a.m4b"),
+            "t-dec": self._seam_row("/books/B/b.m4b"),
+            "t-clean": self._clean_row("/books/C/c.m4b"),
+        }
+
+    def _db(self, **kw) -> _FakeReseDB:
+        return _FakeReseDB(self.rows, decided={"t-dec": 2}, backup_dir=self.backup, **kw)
+
+    def _run(self, db: _FakeReseDB, *argv: str) -> tuple[int, str, str]:
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.dict(sys.modules, {"psycopg2": db.module()}), \
+                mock.patch.dict(os.environ, {"DATABASE_URL": "postgres://fake"}), \
+                mock.patch.object(sys, "argv", ["resegment.py", "--sleep", "0", *argv]), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = resegment.main()
+        return rc, out.getvalue(), err.getvalue()
+
+    def _backup(self, tid: str) -> str:
+        return os.path.join(self.backup, f"{tid}.json")
+
+    def test_apply_without_backup_dir_is_refused(self):
+        db = self._db()
+        rc, _, err = self._run(db, "--apply")
+        self.assertEqual(rc, 2)
+        self.assertIn("--backup-dir", err)
+        self.assertEqual(db.connects, 0)
+        self.assertEqual(db.updates, [])
+
+    def test_dry_run_is_read_only_autocommit_and_writes_nothing(self):
+        db = self._db()
+        report = os.path.join(self.tmp.name, "r.jsonl")
+        rc, out, _ = self._run(db, "--report", report)
+        self.assertEqual(rc, 0)
+        self.assertEqual(db.session, {"readonly": True, "autocommit": True})
+        self.assertTrue(db.session_before_query, "session must be set before any query")
+        self.assertFalse([q for q in db.log if q.startswith("UPDATE")])
+        self.assertFalse(os.path.exists(self.backup))
+        self.assertIn("changed=2 ", out)
+        self.assertIn("writable=1 ", out)
+        with open(report, encoding="utf-8") as f:
+            statuses = {r["id"]: r["status"] for r in map(json.loads, f)}
+        self.assertEqual(statuses, {"t-dup": "changed", "t-dec": "held_decided"})
+
+    def test_apply_backs_up_each_row_before_its_update(self):
+        db = self._db()
+        rc, out, _ = self._run(db, "--apply", "--backup-dir", self.backup)
+        self.assertEqual(rc, 0)
+        self.assertEqual(db.session, {"readonly": False, "autocommit": True})
+        self.assertEqual(db.updates, [("t-dup", True)])
+        self.assertTrue(os.path.exists(self._backup("t-dup")))
+        self.assertIn("written=1 ", out)
+
+    def test_held_decided_row_is_never_backed_up_or_updated(self):
+        db = self._db()
+        self._run(db, "--apply", "--backup-dir", self.backup)
+        self.assertNotIn("t-dec", [tid for tid, _ in db.updates])
+        self.assertFalse(os.path.exists(self._backup("t-dec")))
+        # --allow-decided is the only way through.
+        db = self._db()
+        self._run(db, "--apply", "--allow-decided", "--backup-dir", self.backup)
+        self.assertIn(("t-dec", True), db.updates)
+
+    def test_write_time_hold_removes_backup_and_is_reported(self):
+        # The UPDATE's NOT EXISTS guard matched nothing: a decision landed
+        # between the dry check and the write.
+        db = self._db(update_rowcount={"t-dup": 0})
+        report = os.path.join(self.tmp.name, "r.jsonl")
+        rc, out, err = self._run(db, "--apply", "--backup-dir", self.backup, "--report", report)
+        self.assertEqual(rc, 0)
+        self.assertEqual(db.updates, [("t-dup", True)])  # backed up, then guarded
+        self.assertFalse(os.path.exists(self._backup("t-dup")))
+        self.assertIn("written=0 ", out)
+        self.assertIn("writable=0 ", out)
+        self.assertIn('"held_decided_at_write": 1', out)
+        self.assertIn("decided since the dry check", err)
+        with open(report, encoding="utf-8") as f:
+            last = {r["id"]: r["status"] for r in map(json.loads, f)}
+        self.assertEqual(last["t-dup"], "held_decided_at_write")
 
 
 class RunnerTmpDirTests(unittest.TestCase):
@@ -6016,7 +6223,6 @@ class GpuProbeTests(_SelfReportCase):
 
 
 # ── Nemotron pass + drop guard (CONTRACT §2.22) ───────────────────────────────
-import io  # noqa: E402
 import urllib.error  # noqa: E402
 import wave  # noqa: E402
 
