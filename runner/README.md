@@ -289,4 +289,33 @@ fake HTTP server. It imports only the stdlib — **no torch/NeMo, no psycopg2** 
 so it runs on any machine with no GPU. earmark CI runs this suite on every push.
 
 The one-off `resegment.py` backfill is the exception: it connects to Postgres
-directly (`DATABASE_URL`) and needs `pip install -r runner/requirements-resegment.txt`.
+directly (`DATABASE_URL`) and needs `pip install -r runner/requirements-resegment.txt`
+to run. Its pure helpers (which rows change, backstep and duplicate counts) are
+tested in `test_runner.py` without that driver, which it imports only in `main()`.
+
+## Re-segmenting stored transcripts (`resegment.py`)
+
+```bash
+cd runner
+python3 resegment.py --report /tmp/reseg.jsonl                 # dry run: read-only session, writes nothing
+python3 resegment.py --apply --backup-dir /tmp/reseg-backup \
+  --ids-file /tmp/reseg.ids --limit 5                           # smoke test on 5 of the reported rows
+python3 resegment.py --apply --backup-dir /tmp/reseg-backup --ids-file /tmp/reseg.ids
+```
+
+A row is rewritten when its words or their grouping change, not when its
+segment count does (CONTRACT §1.2.1). The report has one JSON line per changed
+row: words and segments before → after, exact duplicate words and time
+backsteps before → after, `kind` (`words` when the word stream changes,
+`boundaries` when only the grouping does), the file's transcript count, the
+job's status, and its chunk and live-finding counts. A row that still has a
+backstep after re-segmenting is logged as a warning. Statements time out after
+60 s, and `--sleep` (default 0.05 s) paces the per-row reads.
+
+`--apply` saves each row's old `segments` and `raw_text` to
+`<backup-dir>/<id>.json` before updating it. Then, for each rewritten file:
+
+```bash
+earmark requeue --reembed "<file path>" --yes   # rebuild its chunks
+earmark reanchor --book "<file path>" --yes     # move its findings onto the new chunks
+```

@@ -205,10 +205,20 @@ Rules:
   `runner/resegment.py` — a workstation tool, not part of the runner service: it
   connects to Postgres itself via `DATABASE_URL` (its own `psycopg2` dependency,
   `runner/requirements-resegment.txt`) and re-derives segments from the already-stored words
-  with no re-transcription — followed by `earmark requeue --reembed "" --yes` to
-  rebuild chunks. Before segmenting, the runner normalizes the word stream
-  (sorts by start time, drops overlapping-window duplicate boundary words), so a
-  segment is always monotonic (`end >= start`) even though long-audio ASR
+  with no re-transcription. It is a dry run in a read-only session unless
+  `--apply`, which requires `--backup-dir` (each row's old `segments` and
+  `raw_text` are saved there before the update). A row is rewritten when its
+  content changes — the `(word, start, end)` of every word, segment by segment —
+  not when its segment count does, so a removed window-seam duplicate is written
+  even when the segment count stays the same (jedwards1230/earmark#265). When a
+  row's words change, its `raw_text` is rebuilt the way the runner builds it
+  (segment texts joined by single spaces). Afterwards each rewritten file needs
+  `earmark requeue --reembed "<file path>" --yes` to rebuild its chunks and
+  `earmark reanchor --book "<file path>" --yes` to move its findings onto them.
+  Before segmenting, the runner normalizes the word stream (sorts by start
+  time; drops a word that repeats the previous one at an overlapping timestamp,
+  or exactly — same text, start and end, which covers zero-length repeats), so
+  a segment is always monotonic (`end >= start`) even though long-audio ASR
   emits overlapping inference windows whose stored `words[]` are not globally
   ordered.
 

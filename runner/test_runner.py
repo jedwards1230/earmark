@@ -2437,6 +2437,135 @@ class ResegmentOrderingTests(unittest.TestCase):
         segs = runner._words_to_segments(words, [None] * len(words))
         self._all_monotonic(segs)
 
+    def test_drops_exact_zero_length_repeat(self):
+        # dracula-23 at 607.36 s: "be" stored twice with start == end. The
+        # overlap test (start < prev.end) is false for it, so only the exact
+        # repeat rule catches it.
+        words = [
+            self._w("to", 607.0, 607.3),
+            self._w("be", 607.36, 607.36),
+            self._w("be", 607.36, 607.36),
+            self._w("sure", 607.4, 607.7),
+        ]
+        segs = runner._words_to_segments(words, [None] * len(words))
+        flat = [w["word"] for s in segs for w in s["words"]]
+        self.assertEqual(flat, ["to", "be", "sure"])
+
+    def test_keeps_distinct_zero_length_words(self):
+        # Different words sharing a zero-length timestamp are not duplicates.
+        words = [
+            self._w("a", 5.0, 5.0),
+            self._w("b", 5.0, 5.0),
+        ]
+        segs = runner._words_to_segments(words, [None] * len(words))
+        flat = [w["word"] for s in segs for w in s["words"]]
+        self.assertEqual(flat, ["a", "b"])
+
+
+def _load_resegment():
+    # resegment.py does `import runner`; point that at the module under test
+    # so it is not imported twice. psycopg2 is imported only inside main().
+    sys.modules.setdefault("runner", runner)
+    spec = importlib.util.spec_from_file_location(
+        "resegment_under_test", Path(__file__).with_name("resegment.py")
+    )
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+resegment = _load_resegment()
+
+
+class ResegmentBackfillTests(unittest.TestCase):
+    """runner/resegment.py: which stored rows the backfill rewrites (#265)."""
+
+    @staticmethod
+    def _w(word: str, start: float, end: float):
+        return {"word": word, "start": start, "end": end, "score": None, "speaker": None}
+
+    def _clean_words(self):
+        # Two sentences separated by a > SEGMENT_GAP_SECONDS silence.
+        first = [self._w(f"a{i}", 590.0 + i * 0.3, 590.25 + i * 0.3) for i in range(3)]
+        second = [self._w(f"w{i}", 600.0 + i * 0.3, 600.25 + i * 0.3) for i in range(10)]
+        return first, second
+
+    def _clean_segments(self):
+        first, second = self._clean_words()
+        words = first + second
+        return runner._words_to_segments(words, [None] * len(words))
+
+    def test_seam_duplicate_with_same_segment_count_is_changed(self):
+        # The worm-ouroboros-24 shape: the last segment holds its real words,
+        # then a repeat of most of them carrying the first copy's timestamps.
+        # Re-segmenting drops the repeat but yields the same segment count, so
+        # the old len()-based check skipped the row.
+        clean = self._clean_segments()
+        self.assertEqual(len(clean), 2)
+        stored = json.loads(json.dumps(clean))
+        repeat = [dict(w) for w in stored[1]["words"][2:]]
+        stored[1]["words"] = stored[1]["words"] + repeat
+
+        planned = resegment.resegment_row(stored)
+        self.assertIsNotNone(planned, "seam duplicate must be detected as changed")
+        new_segments, stats = planned
+        self.assertEqual(len(new_segments), len(stored))  # count unchanged
+        self.assertEqual(
+            resegment.segment_content(new_segments), resegment.segment_content(clean)
+        )
+        self.assertEqual(stats["kind"], "words")
+        self.assertEqual(stats["words_removed"], len(repeat))
+        self.assertEqual(stats["dup_words_before"], len(repeat))
+        self.assertEqual(stats["dup_words_after"], 0)
+        self.assertEqual(stats["backsteps_before"], 1)
+        self.assertEqual(stats["backsteps_after"], 0)
+        self.assertEqual(stats["segments_before"], stats["segments_after"])
+
+    def test_clean_row_is_a_no_op(self):
+        self.assertIsNone(resegment.resegment_row(self._clean_segments()))
+
+    def test_representation_only_differences_are_a_no_op(self):
+        # Integer seconds and a missing score are what resegment_existing
+        # normalizes; they are not content, so the row is not rewritten.
+        stored = [
+            {
+                "id": 0, "start": 1, "end": 3, "text": "one two", "speaker": None,
+                "words": [
+                    {"word": "one", "start": 1, "end": 2},
+                    {"word": "two", "start": 2, "end": 3},
+                ],
+            }
+        ]
+        self.assertIsNone(resegment.resegment_row(stored))
+
+    def test_coarse_window_segment_is_regrouped(self):
+        # The original backfill case: one ~600 s window segment, no duplicates.
+        first, second = self._clean_words()
+        words = first + second
+        stored = [{
+            "id": 0, "start": 590.0, "end": 602.95, "speaker": None,
+            "text": " ".join(w["word"] for w in words), "words": words,
+        }]
+        new_segments, stats = resegment.resegment_row(stored)
+        self.assertEqual(len(new_segments), 2)
+        self.assertEqual(stats["kind"], "boundaries")
+        self.assertEqual(stats["words_removed"], 0)
+
+    def test_empty_result_guard_holds_the_row(self):
+        stored = [{"id": 0, "start": 0.0, "end": 600.0, "text": "x", "words": []}]
+        self.assertIsNone(resegment.resegment_row(stored))
+
+    def test_count_backsteps(self):
+        self.assertEqual(resegment.count_backsteps(self._clean_segments()), 0)
+        segs = [{"words": [self._w("a", 5.0, 5.2), self._w("b", 4.0, 4.2),
+                           self._w("c", 6.0, 6.2), self._w("d", 1.0, 1.2)]}]
+        self.assertEqual(resegment.count_backsteps(segs), 2)
+
+    def test_raw_text_of_matches_the_runner_form(self):
+        segs = [{"text": " one two "}, {"text": "three"}]
+        self.assertEqual(resegment.raw_text_of(segs), "one two three")
+
 
 class RunnerTmpDirTests(unittest.TestCase):
     """RUNNER_TMP_DIR resolution and its use by every temp-file call site.
