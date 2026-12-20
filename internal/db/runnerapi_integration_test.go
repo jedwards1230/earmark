@@ -656,6 +656,42 @@ func TestIntegrationRunnerCompleteNUL(t *testing.T) {
 	}
 }
 
+// TestIntegrationRunnerCompleteASRGuard: the drop guard's outcome (CONTRACT
+// §2.22) lands in run_metrics.asr_guard; a value that is not an object fails
+// only the metrics write (the column's CHECK), never the transcript.
+func TestIntegrationRunnerCompleteASRGuard(t *testing.T) {
+	d := integrationDB(t, newTestDatabase(t))
+	ctx := context.Background()
+	id, _ := seedJob(t, d, "claimed", 1, ptr("r1"), 0)
+	r := sampleResult("r1")
+	r.Metrics.ASRGuard = []byte(`{"outcome":"fallback","version":"drop_guard@v1","reason":"no_lexicon"}`)
+	if res, err := d.CompleteJob(ctx, id, r); err != nil || !res.MetricsWritten {
+		t.Fatalf("complete: %+v, %v", res, err)
+	}
+	var reason string
+	if err := d.pool.QueryRow(ctx, `SELECT asr_guard->>'reason' FROM run_metrics WHERE job_id = $1`, id).Scan(&reason); err != nil {
+		t.Fatal(err)
+	}
+	if reason != "no_lexicon" {
+		t.Errorf("asr_guard reason = %q", reason)
+	}
+
+	id2, _ := seedJob(t, d, "claimed", 1, ptr("r1"), 0)
+	r = sampleResult("r1")
+	r.Metrics.ASRGuard = []byte(`["not", "an", "object"]`)
+	if res, err := d.CompleteJob(ctx, id2, r); err != nil || res.MetricsWritten || countTranscripts(t, d, id2) != 1 {
+		t.Fatalf("array guard: %+v, %v (want done without metrics)", res, err)
+	}
+
+	id3, _ := seedJob(t, d, "claimed", 1, ptr("r1"), 0)
+	if res, err := d.CompleteJob(ctx, id3, sampleResult("r1")); err != nil || !res.MetricsWritten {
+		t.Fatalf("no guard: %+v, %v", res, err)
+	}
+	if n := countRowsPool(t, d, `SELECT count(*) FROM run_metrics WHERE job_id = $1 AND asr_guard IS NULL`, id3); n != 1 {
+		t.Fatal("a runner without the flag must store NULL")
+	}
+}
+
 // TestIntegrationRunnerCompleteMetricsFailure: a metrics write that fails
 // rolls back to its savepoint and never undoes the transcript.
 func TestIntegrationRunnerCompleteMetricsFailure(t *testing.T) {

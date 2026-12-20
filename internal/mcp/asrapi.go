@@ -286,6 +286,9 @@ type asrRunMetrics struct {
 	CapsRequested        rawJSON  `json:"capsRequested"`
 	CapsSkippedReason    rawJSON  `json:"capsSkippedReason"`
 	MeanWordConfidence   *float64 `json:"meanWordConfidence"`
+	// ASRGuard is the Nemotron drop guard's outcome (CONTRACT §2.22); only a
+	// runner with ASR_NEMOTRON_ENABLED sends it.
+	ASRGuard rawJSON `json:"asrGuard"`
 
 	// decodeErr is set when the object did not decode; the metrics are then
 	// skipped. Unexported: never marshalled, never documented.
@@ -315,6 +318,7 @@ func (m *asrRunMetrics) toDB() *db.RunnerMetrics {
 		SegmentCount: m.SegmentCount, ASRFamily: m.ASRFamily, ASRRuntime: m.ASRRuntime,
 		CapsApplied: m.CapsApplied.sqlValue(), CapsRequested: m.CapsRequested.sqlValue(),
 		CapsSkippedReason: m.CapsSkippedReason.sqlValue(), MeanWordConfidence: m.MeanWordConfidence,
+		ASRGuard: m.ASRGuard.sqlValue(),
 	}
 }
 
