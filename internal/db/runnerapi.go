@@ -136,6 +136,7 @@ func (r TranscriptResult) withoutNUL() TranscriptResult {
 		m.CapsApplied = dropJSONNUL(m.CapsApplied)
 		m.CapsRequested = dropJSONNUL(m.CapsRequested)
 		m.CapsSkippedReason = dropJSONNUL(m.CapsSkippedReason)
+		m.ASRGuard = dropJSONNUL(m.ASRGuard)
 		r.Metrics = &m
 	}
 	return r
@@ -578,6 +579,9 @@ type RunnerMetrics struct {
 	CapsRequested        []byte
 	CapsSkippedReason    []byte
 	MeanWordConfidence   *float64
+	// ASRGuard is the Nemotron drop guard's outcome (CONTRACT §2.22), a JSON
+	// object; nil (NULL) from a runner without ASR_NEMOTRON_ENABLED.
+	ASRGuard []byte
 }
 
 // CompleteResult is CompleteJob's outcome.
@@ -599,14 +603,14 @@ const runnerMetricsUpsertSQL = `
 	    compute_type, runner_host, chunked, n_windows, char_count, word_count,
 	    segment_count,
 	    asr_family, asr_runtime, caps_applied, caps_requested,
-	    caps_skipped_reason, mean_word_confidence
+	    caps_skipped_reason, mean_word_confidence, asr_guard
 	) VALUES (
 	    $1, $2, $3, $4, $5,
 	    $6, $7::text::timestamptz, $8::text::timestamptz, $9,
 	    $10, $11, $12, $13, $14, $15,
 	    $16,
 	    $17, $18, $19::jsonb, $20::jsonb,
-	    $21::jsonb, $22
+	    $21::jsonb, $22, $23::jsonb
 	)
 	ON CONFLICT (job_id) DO UPDATE SET
 	    audio_bytes            = EXCLUDED.audio_bytes,
@@ -630,6 +634,7 @@ const runnerMetricsUpsertSQL = `
 	    caps_requested         = EXCLUDED.caps_requested,
 	    caps_skipped_reason    = EXCLUDED.caps_skipped_reason,
 	    mean_word_confidence   = EXCLUDED.mean_word_confidence,
+	    asr_guard              = EXCLUDED.asr_guard,
 	    updated_at             = now()`
 
 func upsertRunnerMetrics(ctx context.Context, ex execer, jobID string, m *RunnerMetrics) error {
@@ -639,7 +644,7 @@ func upsertRunnerMetrics(ctx context.Context, ex execer, jobID string, m *Runner
 		m.ComputeType, m.RunnerHost, m.Chunked, m.NWindows, m.CharCount, m.WordCount,
 		m.SegmentCount,
 		m.ASRFamily, m.ASRRuntime, m.CapsApplied, m.CapsRequested,
-		m.CapsSkippedReason, m.MeanWordConfidence)
+		m.CapsSkippedReason, m.MeanWordConfidence, m.ASRGuard)
 	return err
 }
 

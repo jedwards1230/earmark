@@ -140,7 +140,7 @@ more columns on its `INSERT`:
 | `embedded_asin` | The ASIN tag in the audio's ffprobe format (then stream) tags — key `ASIN`, `AUDIBLE_ASIN`, or a freeform `----:<mean>:ASIN`, case-insensitive — upper-cased, kept only if it has a catalogue-id shape (`B0` + 8 alphanumerics, 9 digits + `X`, or 6+ digits). NULL otherwise. The third ASIN source (§1.6). |
 | `asr_model_sha256` | Lowercase hex sha256 of the `.nemo` file the model was loaded from (located in the local Hugging Face cache with `try_to_load_from_cache(<repo>, <name>.nemo)`, as NeMo's `from_pretrained` does; hashed once per process, streamed). NULL when it is not cached there (e.g. an NGC-hosted model). |
 | `asr_runner_version` | The runner's version tag (`RUNNER_VERSION`). Its presence is what marks a row as provenance-bearing. NULL when the runner cannot tell its version (`unknown`), so the row is not stamped: no recipe is invented. |
-| `asr_params` | A JSON object of the settings that shape output: `backend`, `compute_type`, `chunk_threshold_seconds`, `chunk_window_seconds`, `chunk_overlap_seconds`, `segment_gap_seconds`, `segment_max_seconds`, `segment_max_words`, `diarize`, `biasing_enabled`, `language`, and `biasing_alpha` when biasing is on. Configuration only — per-job inputs (a book's bias terms) are not recipe. |
+| `asr_params` | A JSON object of the settings that shape output: `backend`, `compute_type`, `chunk_threshold_seconds`, `chunk_window_seconds`, `chunk_overlap_seconds`, `segment_gap_seconds`, `segment_max_seconds`, `segment_max_words`, `diarize`, `biasing_enabled`, `language`, and `biasing_alpha` when biasing is on. Configuration only — per-job inputs (a book's bias terms) are not recipe. A Nemotron transcript (§2.22) carries a different object, `backend` `nemotron-guard`: the Nemotron request settings, the guard's version and thresholds, and the parakeet reference's own object under `reference`. |
 
 The runner probes `information_schema` for these columns and falls back to the
 original nine-column `INSERT` when they are absent, so a runner that updates
@@ -167,7 +167,9 @@ is required unless marked optional.
         "start":       12.34,         // float, seconds
         "end":         12.71,         // float, seconds
         "score":       0.983,         // float 0–1, confidence; null if unavailable
-        "speaker":     "SPEAKER_00"   // string | null — speaker at word level
+        "speaker":     "SPEAKER_00",  // string | null — speaker at word level
+        "src":         "ref"          // optional; present only on a word the drop guard
+                                      // filled from the reference transcript (§2.22)
       }
       // ... more words
     ]
@@ -183,6 +185,11 @@ Rules:
   model emits no word-level timestamps for a segment.
 - `score` in word objects is `null` when the alignment model does not produce a
   confidence value.
+- `src` (optional) marks a word that is not the transcript model's own. The only
+  value is `"ref"`: the Nemotron drop guard (§2.22) filled the word from the
+  parakeet reference transcript of the same audio, lowercase and spelt as
+  parakeet wrote it. Absent means the word is `model_name`'s. Readers that do not
+  know the key ignore it; a parakeet-only transcript never carries it.
 - All timestamps are float64 seconds, not milliseconds.
 - **Segment granularity is sentence-sized, derived from word timestamps.** NeMo
   Parakeet-TDT returns exactly one "segment" per `transcribe()` call (one per
@@ -1068,6 +1075,8 @@ CREATE TABLE IF NOT EXISTS run_metrics (
   asr_family TEXT, asr_runtime TEXT,
   caps_applied JSONB, caps_requested JSONB, caps_skipped_reason JSONB,
   mean_word_confidence FLOAT8,
+  -- Nemotron drop guard outcome (§2.22, migration 29). Runner-owned, nullable.
+  asr_guard JSONB CHECK (asr_guard IS NULL OR jsonb_typeof(asr_guard) = 'object'),
   created_at TIMESTAMPTZ NOT NULL DEFAULT now(), updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 ```
@@ -1086,12 +1095,19 @@ renders them as "unknown", never an error. **This is the back-compat guarantee:
 no breaking change.** Their shapes and the capability vocabulary are defined in
 §2.13.
 
+`asr_guard` (migration 29) is the Nemotron drop guard's per-job outcome
+(§2.22 "Outcome record"): a JSON object, NULL for every job a runner without
+`ASR_NEMOTRON_ENABLED` completes. It rides in the complete's `metrics` as
+`asrGuard`, so it is best-effort like the rest of the slice (a bad value drops
+the metrics, never the transcript) and a requeue archives it with the whole
+`run_metrics` row (§1.4).
+
 #### Column ownership (which writer writes which columns)
 
 | Writer | When | Columns it writes |
 |--------|------|-------------------|
 | **Go monitor** | at enqueue (file size from `os.Stat`) | `audio_bytes` |
-| **Python ASR runner** | after transcribing | `audio_channels`, `audio_sample_rate`, `audio_codec`, `audio_format`, `transcribe_started_at`, `transcribe_finished_at`, `asr_model`, `compute_type`, `runner_host`, `chunked`, `n_windows`, `char_count`, `word_count`, `segment_count`; **SHOULD also** `asr_family`, `asr_runtime`, `caps_applied`, `caps_requested`, `caps_skipped_reason`, `mean_word_confidence` (the §2.13 backend descriptor) |
+| **Python ASR runner** | after transcribing | `audio_channels`, `audio_sample_rate`, `audio_codec`, `audio_format`, `transcribe_started_at`, `transcribe_finished_at`, `asr_model`, `compute_type`, `runner_host`, `chunked`, `n_windows`, `char_count`, `word_count`, `segment_count`; **SHOULD also** `asr_family`, `asr_runtime`, `caps_applied`, `caps_requested`, `caps_skipped_reason`, `mean_word_confidence` (the §2.13 backend descriptor); `asr_guard` only with `ASR_NEMOTRON_ENABLED` (§2.22) |
 | **Go embed worker** | after `transcript_chunks` insert | `embed_started_at`, `embed_finished_at`, `embed_model`, `embed_chunk_count`, `embed_prompt_tokens`, `embed_total_tokens` |
 | **Go eval layer** | after the in-pipeline judge runs over a transcript's chunks (`EVAL_IN_PIPELINE`), or `earmark eval --backfill-*` judges one | success: `eval_started_at`, `eval_finished_at`, `eval_model`, `eval_resolved_model`, `eval_chunks`, `eval_skipped`, `eval_findings` (and clears the failure record); failure: `eval_failed_at`, `eval_failed_chunks`, `eval_error` only |
 
@@ -1532,6 +1548,7 @@ there is no other schema code. The version is recorded in `goose_db_version`.
 | 26 | `00026_lexicon_coverage.sql` | Lexicon coverage (§2.21 "Coverage"): `transcripts.lexicon_id` BIGINT → `book_lexicons (id)` ON DELETE SET NULL (NULL = transcribed without a lexicon; `book_lexicons` refuses DELETE, so no `lexicon_id`-first index is needed for the FK); `transcript_archive.lexicon_id` (no FK; a requeue archives it). Locks `book_lexicons` SHARE ROW EXCLUSIVE first (so waiting for it never blocks `transcripts`), then `transcripts`, `transcript_archive` ACCESS EXCLUSIVE (a requeue's order), `lock_timeout` 5s; held for milliseconds: both ADD COLUMNs are catalogue-only, and an inline REFERENCES on a column added without a default is created valid with no validation scan (measured on a 200,000-row, 156 MB `transcripts`: no seq scan, ~1 ms; a separately added FOREIGN KEY scans, ~40 ms). No index here. Down refuses while a transcript or archived transcript names a lexicon, unless `earmark.allow_data_loss = 'on'`, then drops both columns. |
 | 27 | `00027_transcripts_lexicon_coverage_idx.sql` | The coverage read's index: `transcripts_lexicon_coverage_idx (file_path COLLATE "C", lexicon_id)` — index-only for the library aggregate (`COLLATE "C"` sets the key column's collation, it is not an expression key, so the bare `file_path` is read from the index: Index Only Scan, 0 heap fetches, measured on 200,000 rows), and a byte-order range (`file_path >= '<dir>/' AND < '<dir>0'`) for one book, whatever the database collation. Its own migration so the build holds only SHARE on `transcripts` (reads continue; the runner's `complete` INSERT and requeues wait, ~0.1 s per 200,000 rows measured), not 26's ACCESS EXCLUSIVE. `lock_timeout` 5s. Down drops it. |
 | 28 | `00028_runner_reports_applies_lexicons.sql` | The lexicon gate (§1.12, §2.21 "Coverage"): `runner_reports.applies_lexicons BOOLEAN`, nullable, no default (NULL = an older runner that did not say; read as false). Catalogue-only ADD COLUMN under ACCESS EXCLUSIVE on a ≤ 20-row table written only by the best-effort heartbeat upsert, `lock_timeout` 5s. Down drops it without a guard (every row is re-sent by the next heartbeat, 22's reasoning). |
+| 29 | `00029_run_metrics_asr_guard.sql` | The Nemotron drop guard's outcome (§1.5, §2.22): `run_metrics.asr_guard JSONB`, nullable, no default, `CHECK (asr_guard IS NULL OR jsonb_typeof(asr_guard) = 'object')` added `NOT VALID` (every existing row is NULL; no validating scan under the lock). Catalogue-only, ACCESS EXCLUSIVE on `run_metrics` for a moment, `lock_timeout` 5s. Down refuses while any row has one unless `earmark.allow_data_loss = 'on'`. |
 
 **Rules.** Schema changes are new numbered files; a migration that has shipped
 is never edited. **Migrations are merged and deployed strictly in version
@@ -2388,8 +2405,9 @@ CREATE INDEX runner_reports_reported_at_idx ON runner_reports (reported_at DESC)
 - **`log_tail`** — `[{"at", "level", "logger", "message"}, …]`, oldest first:
   the runner's last ≤ 50 log records at WARNING and above.
 - **`applies_lexicons`** (migration 28) — the heartbeat's `appliesLexicons`:
-  `true` when the runner word-boosts with a book's lexicon terms (the Python
-  runner: `ASR_BIASING_ENABLED` on), `false` when it does not, NULL when an
+  `true` when the runner transcribes with a book's lexicon terms (the Python
+  runner: `ASR_BIASING_ENABLED` on — NeMo word-boosting — or
+  `ASR_NEMOTRON_ENABLED` on — Nemotron's prompt, §2.22), `false` when it does not, NULL when an
   older runner did not say (read as `false`). It is the gate of the lexicon
   coverage `redo` state (§2.21 "Coverage"). Served as `appliesLexicons` on
   `runnerReports[]` and `GET /api/v1/runner/report`.
@@ -2838,6 +2856,16 @@ vars are new and **optional** — see §2.13 for the vocabulary.
 | `RUNNER_TRANSIENT_BACKOFF_MAX_SECONDS` | no | `600` — cap on the main loop's wait before the next claim after consecutive transient releases |
 | `RUNNER_FFMPEG_TIMEOUT_FLOOR_SECONDS` / `RUNNER_FFMPEG_TIMEOUT_FACTOR` | no | `120` / `0.5` — each ffmpeg call times out after `max(FLOOR, FACTOR × seconds of audio it decodes)`; ffprobe after `FLOOR` |
 | `RUNNER_CHECKPOINT_DIR` | no | `C:\ProgramData\earmark-asr\checkpoints` on Windows, `<RUNNER_TMP_DIR>/earmark-asr-checkpoints` elsewhere; `off` disables. Per-job resume checkpoints (§1.3 "Resume checkpoints"); created at startup, older than 7 days pruned |
+| `ASR_NEMOTRON_ENABLED` | no | `false` (default; also `1`/`0`, `yes`/`no`, `on`/`off`, case-insensitive; anything else fails startup and `--self-check`). `true` adds the Nemotron 3.5 Transcribe pass with the drop guard after parakeet on every job whose claim carries a lexicon (§2.22). Off: no Nemotron code runs and the runner's requests are byte-identical to a runner without it. Refused at startup together with `ASR_DIARIZE=true`. |
+| `ASR_NEMOTRON_URL` | no | `http://127.0.0.1:8080` — base URL of `nemo-speech serve` (NeMo-Speech.cpp). `http`/`https` only, no credentials, query or fragment (startup error otherwise). The runner sends no auth to it and ignores environment proxies; keep it on loopback. |
+| `ASR_NEMOTRON_SERVER_CMD` | no | Unset (default): the server at `ASR_NEMOTRON_URL` is managed outside the runner and must already answer. Set: a JSON array of strings, the argv of `nemo-speech serve` (e.g. `["C:\\…\\nemo-speech.exe","serve","--asr-model","C:\\…\\NVIDIA-Nemotron-3.5-Transcribe-30B-A4B-NVFP4.gguf","--host","127.0.0.1","--port","8080"]`); the runner starts it for each Nemotron pass and stops it after (§2.22 "GPU sequencing"). Anything but a non-empty array of non-empty strings fails startup. Its output goes to `<RUNNER_TMP_DIR>/nemo-speech-serve.log`, replaced on every start. |
+| `ASR_NEMOTRON_SERVER_START_TIMEOUT_SECONDS` | no | `300` — how long a managed server may take to answer `GET /v1/models` before the pass gives up (the bench measured 19–33 s on desktop-2). |
+| `ASR_NEMOTRON_MODEL` | no | `NVIDIA-Nemotron-3.5-Transcribe-30B-A4B-NVFP4` — written to `transcripts.model_name` and `run_metrics.asr_model` for a Nemotron transcript (the server's own `/v1/models` id is a configurable alias, `salm` by default, so it is not used). |
+| `ASR_NEMOTRON_MODEL_FILE` | no | Unset. Path of the decoder GGUF the server loads; when set its sha256 (streamed, once per process, at startup) is the Nemotron transcript's `asr_model_sha256`, else NULL. |
+| `ASR_NEMOTRON_WINDOW_SECONDS` | no | `300` — longest Nemotron request, in seconds of audio; windows are cut in the reference's silences (§2.22). Gate 0 passed at 300 and 120. |
+| `ASR_NEMOTRON_CONCURRENCY` | no | `4` — windows sent at once (the bench's `--batch 4`). |
+| `ASR_NEMOTRON_REQUEST_TIMEOUT_SECONDS` | no | `0` = `30 + 0.1 × seconds of audio in the request` (about ten times the measured latency, plus slack). The per-request deadline: a request with no reply by then is abandoned and sent again. |
+| `ASR_NEMOTRON_REQUEST_ATTEMPTS` | no | `3` — tries per window before the pass gives up (the guard's retry clips use 2). |
 
 **Breaking changes: none** for the existing runner — every new var is optional
 and the defaults preserve current behavior, with one intended exception:
@@ -3605,7 +3633,9 @@ key optional/nullable: `audioBytes, audioChannels, audioSampleRate, audioCodec,
 audioFormat, transcribeStartedAt, transcribeFinishedAt` (RFC 3339), `asrModel,
 computeType, runnerHost, chunked, nWindows, charCount, wordCount, segmentCount,
 asrFamily, asrRuntime, capsApplied, capsRequested, capsSkippedReason` (any JSON →
-jsonb; null → NULL), `meanWordConfidence`. `file_path` and `checksum` come from
+jsonb; null → NULL), `meanWordConfidence`, `asrGuard` (a JSON object or null →
+`run_metrics.asr_guard`, §2.22; a runner without `ASR_NEMOTRON_ENABLED` omits
+it, and an absent key writes NULL). `file_path` and `checksum` come from
 the job row, never from the body. One server transaction:
 
 1. `SELECT file_path, checksum FROM transcription_jobs WHERE id=$1 AND status='claimed' AND claimed_by=$2 FOR UPDATE`;
@@ -3738,12 +3768,14 @@ on so the same backend reports the same id everywhere:
 | family | `nemo-canary` | NVIDIA NeMo Canary (AED — context biasing works) |
 | family | `granite-speech` | IBM Granite Speech |
 | family | `whisper` | OpenAI Whisper / faster-whisper / WhisperX |
+| family | `nemotron-transcribe` | NVIDIA Nemotron 3.5 Transcribe (speech LLM; §2.22) |
 | runtime | `nemo-cuda` | NeMo on CUDA (NVIDIA GPU) |
 | runtime | `parakeet-mlx` | Parakeet on Apple Silicon (MLX) |
 | runtime | `parakeet.cpp` | Parakeet C++ / sherpa-onnx (CPU) |
 | runtime | `whisper.cpp-sycl` | whisper.cpp SYCL (Intel iGPU) |
 | runtime | `whisper.cpp` | whisper.cpp (CPU) |
 | runtime | `openvino` | OpenVINO runtime |
+| runtime | `nemo-speech.cpp` | NeMo-Speech.cpp `nemo-speech serve` (CUDA) |
 
 These ids are **recommendations**; a runner may report any string and earmark
 stores/displays it as-is.
@@ -7687,6 +7719,14 @@ was used. The runner sends `lexiconId` on complete only when
 `context_biasing` was applied with the lexicon's terms; with biasing off
 nothing changes — no terms, `lexiconId` null, the same transcript as before.
 
+With `ASR_NEMOTRON_ENABLED` the runner reads the lexicon even when
+`ASR_BIASING_ENABLED` is off: Nemotron takes `asrTerms` as prompt context
+terms, **whole and in claim order** (`Context terms: a, b, c.`), not the
+NeMo split. A Nemotron transcript reports `capsApplied.context_biasing` true
+and the claim's `lexiconId`; when the job falls back to parakeet (no lexicon,
+or a failed pass) the parakeet result's own caps decide `lexiconId`, as above
+(§2.22).
+
 **Prompt `lexicon@v1`.** The system prompt asks for the proper nouns and
 invented or unusual words a listener hears in *this* book — characters,
 places, peoples and factions, ships, creatures, artefacts, titles, languages,
@@ -7857,6 +7897,184 @@ to an earmark callback route under the control token, which validates it with
 the same decoder (`lexicon.DecodeTerms`) and stores it as a `book_lexicons`
 row with its own `provider` and recipe. Until then generation is synchronous
 and LiteLLM-only.
+
+### 2.22 Nemotron transcription with a drop guard (runner, `ASR_NEMOTRON_ENABLED`)
+
+Off by default. With `ASR_NEMOTRON_ENABLED=true` the Python runner adds a
+second ASR pass to each job: NVIDIA Nemotron 3.5 Transcribe, a speech LLM
+served by NeMo-Speech.cpp (`nemo-speech serve`), prompted with the book's
+lexicon and checked word by word against the job's parakeet transcript (the
+**drop guard**). The ASR bench's Gate 0 (jedwards1230/earmark#240,
+2026-12-19) passed with exactly this setup — Nemotron + guard + each book's
+stored lexicon: 94.9–95.7 % strict name accuracy (production parakeet 0 %),
+93.3–94.7 % name consistency (38.8 %), longest dropped run 3 words. Unguarded,
+Nemotron now and then silently skips a passage (up to 428 words in a Gate 0
+replay): the decoder jumps ahead, loops, stops early or invents a window, and
+nothing in the reply says so (`finish_reason` is always `stop` in v0.3.0).
+Without a lexicon it fails Gate 0 (about 61 % strict).
+
+**Per job.**
+
+1. Parakeet transcribes the file exactly as without the flag (boosting,
+   chunking, checkpoints). Its transcript is the guard's **reference** and the
+   job's **fallback**.
+2. No lexicon on the claim (`job.lexicon` null or without a usable term) →
+   the parakeet transcript is completed as is ("No lexicon" below).
+3. Otherwise the Nemotron pass: the file is downmixed once to 16 kHz mono,
+   cut into windows, and each window is sent to the server ("Windows and
+   requests").
+4. The guard aligns the Nemotron text to the reference, retries each flagged
+   span on a short clip and fills from the reference what is still missing.
+5. The Nemotron transcript, with times from the reference, is completed with
+   the claim's `lexiconId` and the guard's outcome in `metrics.asrGuard`.
+
+The runner's checkpoint (§1.3) covers the parakeet pass only. A job released
+during the Nemotron pass (a shutdown, a mid-job GPU yield, which is checked
+between request batches) resumes parakeet from its checkpoint and runs the
+Nemotron pass again from the start.
+
+**No lexicon: parakeet only.** A book without a lexicon keeps its parakeet
+transcript (with `lexiconId` null). Only Nemotron *with* a lexicon passed Gate
+0; a lexicon-less Nemotron pass would cost the GPU time and still leave the
+book a lexicon `redo` (§2.21 "Coverage") once its lexicon exists. Coverage
+already lists such books (`no_lexicon`); generate the lexicon and requeue, and
+the redo transcribes with Nemotron. `book_metadata.bias_terms` are not a
+lexicon and do not start a Nemotron pass. The fallback is recorded
+(`asrGuard.outcome` `fallback`, `reason` `no_lexicon`).
+
+**GPU sequencing.** Nemotron NVFP4 takes the whole 32 GB card, so the two
+models never share it:
+
+- With `ASR_NEMOTRON_SERVER_CMD` set (the managed mode, needed on a 32 GB
+  card) the runner parks its parakeet model to host RAM (the §1.4 park:
+  seconds), starts the server as its own child process, waits for
+  `GET /v1/models` (`ASR_NEMOTRON_SERVER_START_TIMEOUT_SECONDS`), runs the
+  pass, then stops the server (terminate, then kill after 30 s) and restores
+  parakeet. Each Nemotron pass pays one model load (19–33 s measured on
+  desktop-2). If something already answers at `ASR_NEMOTRON_URL` before the
+  start, the runner does not start a second server: the pass fails and the
+  job falls back (an unknown process already holds the card). On Windows the
+  child is put in a job object that kills it when the runner process ends, so
+  a stopped or killed service never leaves the model on the GPU.
+- Unset, the runner assumes a server it does not manage is up at
+  `ASR_NEMOTRON_URL` and fits beside parakeet; it neither parks nor starts
+  anything.
+
+The GPU gate's park (§1.4) also stops a managed server that is somehow
+running; `gpuParked` keeps its meaning (the runner holds no GPU memory).
+
+**Windows and requests.** Windows are at most `ASR_NEMOTRON_WINDOW_SECONDS`
+(300) long, cut at the midpoint of the last pause of ≥ 0.3 s between two
+reference words past half the window, else hard at the limit (the bench cut at
+ffmpeg-detected silences; the reference's pauses need no extra pass and exist
+under a music bed too). Up to `ASR_NEMOTRON_CONCURRENCY` (4) windows are in
+flight at once. Each is one `POST {ASR_NEMOTRON_URL}/v1/chat/completions`:
+
+```jsonc
+{"model": "<the first id GET /v1/models lists>", "language": "en",
+ "timestamp_granularities": ["word"],
+ "messages": [{"role": "user", "content": [
+   {"type": "text", "text": "Transcribe with punctuation and capitalization. Context terms: <asrTerms joined by \", \">."},
+   {"type": "input_audio", "input_audio": {"data": "<base64 16 kHz mono 16-bit WAV>", "format": "wav"}}]}]}
+```
+
+Greedy (no `temperature`, no `seed`) — the request Gate 0 measured. The
+reply's `choices[0].message.content` is the window's text; `usage` feeds the
+guard's rate rule; the reply's word timestamps are not used (they drift on
+long windows). **Per-request deadline:** a request with no reply after
+`ASR_NEMOTRON_REQUEST_TIMEOUT_SECONDS` (default `30 + 0.1 ×` the request's
+seconds of audio) is abandoned and sent again, up to
+`ASR_NEMOTRON_REQUEST_ATTEMPTS` (3) tries in all (the bench saw one request
+hang until a one-hour timeout; resent, it took 14 s). An HTTP error status is
+not resent. A window that fails every try ends the pass (fallback).
+
+**The drop guard (`drop_guard@v1`).** A port of the bench's `guard.py`
+(`e4129d5`, `c1864cc`), stdlib only, inside `runner.py` (self-update swaps
+that one file). Alignment is on normalised keys — lowercase, accents folded,
+numbers and `mr`/`mrs`/`dr`/`st` spelt out, possessive `'s` dropped — so
+casing, punctuation and name spellings never count as differences.
+
+Before aligning, the guard drops every reference word that an earlier kept
+word with the same keys overlaps in time, or starts at the same instant. Two
+spoken words never share time, so such a word is the reference repeating
+itself (a window-seam duplicate in a stored parakeet transcript), not speech;
+kept, it would read as a Nemotron `drop`. The count is `counts.ref_duplicates`.
+
+| Flag | Rule (thresholds of `drop_guard@v1`) |
+|---|---|
+| `drop` | ≥ 5 consecutive reference words missing, the reference words before the first and after the last anchor included; a run that repeats the reference words just before it (a parakeet stutter) is ignored |
+| `diverge` | ≥ 40 consecutive reference words with no exact match (invented text aligned as substitutions) |
+| `insert` | ≥ 15 consecutive Nemotron words with no reference counterpart |
+| `ratio` | a window's letters (of normalised keys) outside 0.97–1.03 of the reference's in the same span, by ≥ 40 letters (windows with ≥ 40 reference words; words of a `drop` already flagged count as present) |
+| `unanchored` | under half of a window's reference words matched exactly |
+| `loop` | an 8-gram written ≥ 3 times, more often than the reference says it there |
+| `rate` | completion tokens per reference word under 0.75 × the job's median |
+| `echo` | ≥ half of a window's first 30 keys are context-term words the reference does not say in that span |
+
+Repair: each flagged span plus 10 s each side becomes clips of at most 90 s
+cut at reference pauses (within 20 s), disjoint. Each clip is transcribed
+again up to 3 times — greedy, then `temperature` 0.2 with `seed` 1, then 2 —
+with the same prompt, and the first try that aligns clean to the reference
+over the clip (no missed run of ≥ 8 words, nor a shorter one away from the
+clip's edges; length within 0.9–1.1; no loop, echo or insert) replaces the
+Nemotron words anchored in the clip. A clip that fails every try is filled
+from the reference when a window rule or `diverge` flagged it; then every
+missing run of ≥ 8 reference words still left is filled. A missing run of
+5–7 words is left as Nemotron wrote it (`unresolved`); an `insert` that
+survived its retries is kept (`unverified`: speech parakeet may have missed
+under music). A missing run whose fill span is empty — the reference word
+after it starts no later than its first, which only a reference out of time
+order produces — is not filled: it is logged at WARNING and recorded as
+`skipped_invalid_span`.
+
+**Output.** Every word's times come from the reference alignment: a matched or
+substituted word takes its reference word's start and end, an inserted word
+sits between its neighbours, a filled word keeps its reference times.
+Segments are cut from those words with the §1.2.1 rules
+(`ASR_SEGMENT_GAP_SECONDS` / `_MAX_SECONDS` / `_MAX_WORDS`), so chunk
+geometry matches a parakeet transcript; `raw_text` is the segments' text
+joined. Filled words carry `"src": "ref"` (§1.2.1); `score` and `speaker` are
+null (`ASR_DIARIZE` is refused with the flag).
+
+**Provenance of a Nemotron transcript.**
+
+| Field | Value |
+|---|---|
+| `modelName`, `metrics.asrModel` | `ASR_NEMOTRON_MODEL` |
+| `asrModelSha256` | sha256 of `ASR_NEMOTRON_MODEL_FILE`, else null |
+| `asrParams` | `{"backend": "nemotron-guard", "instruction", "context_terms": "lexicon", "window_seconds", "decode": "greedy", "guard": {"version", "thresholds"}, "segment_gap_seconds", "segment_max_seconds", "segment_max_words", "language", "reference_model": ASR_MODEL, "reference": <parakeet's asr_params>}` — configuration only, as §1.2 |
+| `lexiconId` | the claim's `lexicon.id` |
+| `metrics.asrFamily` / `asrRuntime` | `nemotron-transcribe` / `nemo-speech.cpp` (§2.13) |
+| `metrics.capsApplied` | `word_timestamps` true (from the reference), `context_biasing` true, the rest false; `capsRequested` `{word_timestamps, context_biasing}` |
+| `metrics.computeType` | null (the GGUF decides it) |
+| `metrics.transcribeStartedAt` / `FinishedAt` | the parakeet pass's start / the guard's end: both passes |
+| `metrics.chunked`, `nWindows` | Nemotron's windows |
+
+A job that falls back sends the parakeet result unchanged, except
+`metrics.asrGuard`.
+
+**Outcome record (`run_metrics.asr_guard`).** Every job a runner with the flag
+completes carries one object:
+
+- `outcome` `nemotron`: `version`, `windows`, `flags` (each `{kind, t0, t1,
+  words, window, detail}`), `clips` (each `{a, b, causes, tries[{attempt, ok,
+  why, wall}], result}`), `spans` (each `{t0, t1, kinds, action, ref_words}`
+  with `action` `retry_ok` / `filled` / `unresolved` / `unverified` /
+  `skipped_invalid_span`), `counts` (`flags`, `flags_by_kind`, `clips`,
+  `tries`, `retry_ok`, `retry_failed`, `first_try_ok`, `fills`, `unresolved`,
+  `unverified`, `skipped_invalid_span`, `ref_duplicates`), `filled_words`,
+  `words`, `ref_words` (after the duplicates are dropped), `residual` (`longest_run`, `runs_ge8`,
+  `insert_runs`, `longest_insert`), `retry_wall_sec`, `retried_audio_sec`,
+  `nemotron_wall_sec`, `server_start_sec` (null when unmanaged).
+- `outcome` `fallback`: `version`, `reason` (`no_lexicon` or `error`) and,
+  for `error`, `error` (the redacted message, ≤ 500 characters).
+
+**Failures.** Nothing in the Nemotron pass fails a job: a server that will
+not start, a window that fails every try, or an error in the guard is logged
+at WARNING (so it reaches the self-report's log tail, §1.12) and the job
+completes with its parakeet transcript (`outcome` `fallback`, `reason`
+`error`). A shutdown, a mid-job GPU yield and a lost claim are not errors:
+they stop the pass, stop a managed server, and act as without the flag.
 
 ---
 

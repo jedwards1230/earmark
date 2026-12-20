@@ -1153,3 +1153,32 @@ func TestRunnerReportsAppliesLexiconsMigration(t *testing.T) {
 		t.Errorf("Down = %q\nwant %q", down, want)
 	}
 }
+
+// TestRunMetricsASRGuardMigration pins 00029: one nullable JSONB column on
+// run_metrics with a NOT VALID object CHECK (no scan under the lock), and a
+// Down that refuses to drop stored outcomes without earmark.allow_data_loss.
+func TestRunMetricsASRGuardMigration(t *testing.T) {
+	b, err := migrationFiles.ReadFile("migrations/00029_run_metrics_asr_guard.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawUp, rawDown, ok := strings.Cut(string(b), "-- +goose Down")
+	if !ok {
+		t.Fatal("no Down section")
+	}
+	up, down := norm(stripSQLComments(rawUp)), norm(stripSQLComments(rawDown))
+	if want := "SET LOCAL lock_timeout = '5s'; ALTER TABLE run_metrics ADD COLUMN asr_guard JSONB; " +
+		"ALTER TABLE run_metrics ADD CONSTRAINT run_metrics_asr_guard_object " +
+		"CHECK (asr_guard IS NULL OR jsonb_typeof(asr_guard) = 'object') NOT VALID;"; up != want {
+		t.Errorf("Up = %q\nwant %q", up, want)
+	}
+	for _, want := range []string{
+		"LOCK TABLE run_metrics IN ACCESS EXCLUSIVE MODE;",
+		"current_setting('earmark.allow_data_loss', true)",
+		"ALTER TABLE run_metrics DROP COLUMN asr_guard;",
+	} {
+		if !strings.Contains(down, want) {
+			t.Errorf("Down is missing %q:\n%s", want, down)
+		}
+	}
+}

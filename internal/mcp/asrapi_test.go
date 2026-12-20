@@ -740,6 +740,23 @@ func TestASRCompleteMapping(t *testing.T) {
 		t.Errorf("metrics: %+v", m)
 	}
 
+	if m.ASRGuard != nil {
+		t.Errorf("no asrGuard (a runner without ASR_NEMOTRON_ENABLED) must pass nil, got %s", m.ASRGuard)
+	}
+
+	// The drop guard's outcome (CONTRACT §2.22) rides verbatim; null is NULL.
+	for _, tc := range []struct{ metrics, want string }{
+		{`{"asrGuard":{"outcome":"fallback","version":"drop_guard@v1","reason":"no_lexicon"}}`,
+			`{"outcome":"fallback","version":"drop_guard@v1","reason":"no_lexicon"}`},
+		{`{"asrGuard":null}`, ""},
+	} {
+		w = asrDo(t, h, "POST", path, testRunnerToken,
+			`{"runner":"r","language":"en","modelName":"m","durationSeconds":1,"segments":[],"metrics":`+tc.metrics+`}`)
+		if w.Code != 200 || f.completeIn.Metrics == nil || string(f.completeIn.Metrics.ASRGuard) != tc.want {
+			t.Errorf("asrGuard %s: %d %s %+v", tc.metrics, w.Code, w.Body, f.completeIn.Metrics)
+		}
+	}
+
 	// asrParams null → SQL NULL; metrics that do not decode are dropped, not a 400.
 	w = asrDo(t, h, "POST", path, testRunnerToken,
 		`{"runner":"r","language":"en","modelName":"m","durationSeconds":1,"segments":[],"asrParams":null,"metrics":{"audioBytes":"many"}}`)

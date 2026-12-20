@@ -1742,6 +1742,9 @@ components:
           type:
             - string
             - "null"
+        asrGuard:
+          description: |
+            The Nemotron drop guard's outcome object (CONTRACT §2.22), stored as `run_metrics.asr_guard`; sent only by a runner with `ASR_NEMOTRON_ENABLED`.
         asrModel:
           type:
             - string
