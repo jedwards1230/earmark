@@ -5843,3 +5843,695 @@ class GpuProbeTests(_SelfReportCase):
             self.assertIsNone(runner._gpu_stats(now=5000.0))
             self.assertIsNone(runner._gpu_stats(now=5001.0))
             self.assertEqual(probe.call_count, 1, "a failure is cached too")
+
+
+# ── Nemotron pass + drop guard (CONTRACT §2.22) ───────────────────────────────
+import io  # noqa: E402
+import urllib.error  # noqa: E402
+import wave  # noqa: E402
+
+
+def _synthetic_words(n: int = 400) -> list[list[Any]]:
+    """n distinct letter-only words, 0.3 s each, 0.1 s apart, with a 0.5 s pause
+    after every tenth word: [[word, start, end], ...]."""
+    cons, vows = "bdfgklmnprstvz", "aeiou"
+    vocab = [a + b + c + d + e for a in cons for b in vows for c in cons for d in vows for e in "nrs"]
+    rows: list[list[Any]] = []
+    t = 0.0
+    for i in range(n):
+        rows.append([vocab[i * 7], round(t, 3), round(t + 0.3, 3)])
+        t += 0.4 + (0.5 if i % 10 == 9 else 0.0)
+    return rows
+
+
+def _text(rows: list[list[Any]]) -> str:
+    return " ".join(r[0] for r in rows)
+
+
+def _between(rows: list[list[Any]], a: float, b: float) -> list[list[Any]]:
+    return [r for r in rows if a <= r[1] < b]
+
+
+class NemotronConfigTests(unittest.TestCase):
+    def test_off_by_default_and_unread(self) -> None:
+        self.assertFalse(runner.ASR_NEMOTRON_ENABLED, "the test env leaves it off")
+        cfg = runner._nemotron_config({"ASR_NEMOTRON_URL": "not a url",
+                                       "ASR_NEMOTRON_CONCURRENCY": "lots"}, diarize=True)
+        self.assertFalse(cfg["enabled"])
+        self.assertEqual(cfg["url"], "http://127.0.0.1:8080", "off: other vars are not read")
+        self.assertEqual(cfg["concurrency"], 4)
+
+    def test_flag_forms(self) -> None:
+        for raw, want in (("true", True), ("ON", True), ("1", True), ("yes", True),
+                          ("false", False), ("0", False), ("", False), (None, False)):
+            self.assertIs(runner._parse_flag("X", raw), want, raw)
+        with self.assertRaises(ValueError):
+            runner._parse_flag("ASR_NEMOTRON_ENABLED", "ture")
+
+    def test_enabled_reads_and_validates(self) -> None:
+        cfg = runner._nemotron_config({
+            "ASR_NEMOTRON_ENABLED": "true", "ASR_NEMOTRON_URL": "http://127.0.0.1:9000/",
+            "ASR_NEMOTRON_SERVER_CMD": '["nemo-speech", "serve", "--port", "9000"]',
+            "ASR_NEMOTRON_MODEL_FILE": "/m/model.gguf", "ASR_NEMOTRON_CONCURRENCY": "2",
+            "ASR_NEMOTRON_REQUEST_TIMEOUT_SECONDS": "45",
+        }, diarize=False)
+        self.assertEqual(cfg["url"], "http://127.0.0.1:9000")
+        self.assertEqual(cfg["server_cmd"], ["nemo-speech", "serve", "--port", "9000"])
+        self.assertEqual(cfg["model_file"], Path("/m/model.gguf"))
+        self.assertEqual((cfg["concurrency"], cfg["request_timeout"]), (2, 45.0))
+        self.assertEqual(cfg["window"], 300.0)
+        self.assertEqual(cfg["request_attempts"], 3)
+        for env in ({"ASR_NEMOTRON_URL": "ftp://x"}, {"ASR_NEMOTRON_URL": "http://u:p@h"},
+                    {"ASR_NEMOTRON_URL": "http://h/?q"},
+                    {"ASR_NEMOTRON_SERVER_CMD": "nemo-speech serve"},
+                    {"ASR_NEMOTRON_SERVER_CMD": "[]"}, {"ASR_NEMOTRON_SERVER_CMD": '["", "x"]'},
+                    {"ASR_NEMOTRON_CONCURRENCY": "0"}, {"ASR_NEMOTRON_REQUEST_ATTEMPTS": "1.5"},
+                    {"ASR_NEMOTRON_WINDOW_SECONDS": "nan"}):
+            with self.subTest(env=env), self.assertRaises(ValueError):
+                runner._nemotron_config({"ASR_NEMOTRON_ENABLED": "1", **env}, diarize=False)
+
+    def test_refused_with_diarization(self) -> None:
+        with self.assertRaises(ValueError):
+            runner._nemotron_config({"ASR_NEMOTRON_ENABLED": "true"}, diarize=True)
+
+
+class GuardTextAndAlignTests(unittest.TestCase):
+    def test_keys_ignore_case_punctuation_numbers_and_possessives(self) -> None:
+        self.assertEqual(runner._tn_keys("Mr. Harker's 1897 diary, to-day!"),
+                         ["mister", "harker", "eighteen", "ninety", "seven", "diary", "today"])
+        self.assertEqual(runner._tn_keys("Chapter IV — Tiān"), ["chapter", "four", "tian"])
+
+    def test_dropped_span_inside_the_anchored_range(self) -> None:
+        ref = [r[0] for r in _synthetic_words(120)]
+        hyp = ref[:50] + ref[62:]
+        al = runner._al_align(ref, hyp)
+        self.assertEqual(runner._al_dropped_spans(al, ref, hyp), [(50, 62)])
+
+    def test_unanchored_tail_counts_as_dropped(self) -> None:
+        ref = [r[0] for r in _synthetic_words(120)]
+        hyp = ref[:100]
+        al = runner._al_align(ref, hyp)
+        self.assertEqual(runner._al_dropped_spans(al, ref, hyp), [(100, 120)])
+
+
+class GuardTrackTests(unittest.TestCase):
+    """The guard on synthetic tracks: alignment, retries, fills."""
+
+    def setUp(self) -> None:
+        self.ref = _synthetic_words(400)
+        self.duration = self.ref[-1][2] + 1.0
+        self.pauses = runner._reference_pauses(self.ref)
+
+    def run_guard(self, text: str, transcribe: Any = None, meta: Any = None) -> tuple[Any, dict[str, Any]]:
+        raw = {"windows": [[0.0, self.duration, text]], "window_meta": meta or [None]}
+        return runner._guard_track(self.ref, raw, [], self.pauses, self.duration, transcribe)
+
+    def test_clean_track_passes_untouched(self) -> None:
+        final, rep = self.run_guard(_text(self.ref))
+        self.assertEqual(rep["counts"]["flags"], 0)
+        self.assertEqual(rep["filled_words"], 0)
+        self.assertEqual([w.raw for w in final], [r[0] for r in self.ref])
+        rows = runner._g_word_rows(final, runner._GRef.build(self.ref))
+        self.assertEqual(rows, [[w, s, e] for w, s, e in self.ref], "times from the reference")
+
+    def test_drop_is_filled_from_the_reference_and_marked(self) -> None:
+        text = _text(self.ref[:100] + self.ref[130:])
+        final, rep = self.run_guard(text)  # no retries
+        self.assertEqual(rep["counts"]["flags_by_kind"], {"drop": 1})
+        self.assertEqual(rep["flags"][0]["words"], 30)
+        self.assertEqual(rep["clips"][0]["result"], "not_tried")
+        self.assertEqual(rep["filled_words"], 30)
+        self.assertEqual([w.raw for w in final], [r[0] for r in self.ref])
+        rows = runner._g_word_rows(final, runner._GRef.build(self.ref))
+        self.assertEqual([r[0] for r in rows if len(r) == 4], [r[0] for r in self.ref[100:130]])
+        self.assertTrue(all(r[3] == "ref" for r in rows if len(r) == 4))
+        self.assertEqual(rep["residual"]["longest_run"], 0)
+
+    def test_short_miss_is_left_unresolved(self) -> None:
+        final, rep = self.run_guard(_text(self.ref[:100] + self.ref[106:]))
+        self.assertEqual(rep["counts"]["flags_by_kind"], {"drop": 1})
+        self.assertEqual(rep["counts"]["unresolved"], 1)
+        self.assertEqual(rep["filled_words"], 0)
+        self.assertEqual(len(final), 394)
+
+    def test_retry_on_a_short_clip_splices_the_clean_try(self) -> None:
+        calls: list[tuple[float, float, int]] = []
+
+        def transcribe(a: float, b: float, attempt: int) -> str:
+            calls.append((a, b, attempt))
+            return _text(_between(self.ref, a, b))
+
+        final, rep = self.run_guard(_text(self.ref[:100] + self.ref[130:]), transcribe)
+        self.assertEqual(len(calls), 1, "the first (greedy) try was clean")
+        a, b, attempt = calls[0]
+        self.assertEqual(attempt, 0)
+        self.assertLessEqual(b - a, runner._GUARD_TH["retry_max"])
+        self.assertLessEqual(a, self.ref[100][1])
+        self.assertGreaterEqual(b, self.ref[129][2])
+        self.assertIn(a, self.pauses + [0.0], "clips start at a reference pause")
+        self.assertEqual(rep["counts"]["retry_ok"], 1)
+        self.assertEqual(rep["filled_words"], 0, "nothing filled: Nemotron's own words")
+        self.assertEqual([w.raw for w in final], [r[0] for r in self.ref])
+        self.assertTrue(all(w.src == "n" for w in final))
+
+    def test_failed_retries_then_fill(self) -> None:
+        tries: list[int] = []
+
+        def transcribe(a: float, b: float, attempt: int) -> str:
+            tries.append(attempt)
+            if attempt == 1:
+                raise RuntimeError("nemo-speech: no reply in 2 attempt(s)")
+            return _text(_between(self.ref, a, b)[:5])  # cut short again
+
+        final, rep = self.run_guard(_text(self.ref[:100] + self.ref[130:]), transcribe)
+        self.assertEqual(tries, [0, 1, 2], "greedy, then two sampled tries")
+        clip = rep["clips"][0]
+        self.assertEqual(clip["result"], "failed")
+        self.assertIn("error RuntimeError", clip["tries"][1]["why"][0])
+        self.assertEqual(rep["filled_words"], 30)
+        self.assertEqual([w.raw for w in final], [r[0] for r in self.ref])
+
+    def test_lost_claim_stops_the_retries(self) -> None:
+        def transcribe(a: float, b: float, attempt: int) -> str:
+            raise runner._ClaimLost("taken")
+
+        with self.assertRaises(runner._ClaimLost):
+            self.run_guard(_text(self.ref[:100] + self.ref[130:]), transcribe)
+
+    def test_loop_and_invented_window_are_flagged_and_filled(self) -> None:
+        loop = " ".join([_text(self.ref[200:208])] * 6)
+        text = _text(self.ref[:200]) + " " + loop + " " + _text(self.ref[208:])
+        final, rep = self.run_guard(text)
+        self.assertIn("loop", rep["counts"]["flags_by_kind"])
+        # A window flag fills its clip whole from the reference.
+        self.assertEqual([w.raw for w in final], [r[0] for r in self.ref])
+
+    def test_insert_is_kept_unverified(self) -> None:
+        # 16 short words: an insert, but too few letters to fail the window's ratio.
+        extra = " ".join(f"q{chr(97 + i)}{chr(97 + i)}" for i in range(16))
+        text = _text(self.ref[:200]) + " " + extra + " " + _text(self.ref[200:])
+        final, rep = self.run_guard(text)
+        self.assertEqual(rep["counts"]["flags_by_kind"], {"insert": 1})
+        self.assertEqual(rep["counts"]["unverified"], 1)
+        self.assertEqual(len(final), 416, "kept: it may be speech parakeet missed")
+
+    def test_rate_rule_uses_the_median(self) -> None:
+        wins = [[0.0, 50.0], [50.0, 100.0], [100.0, 150.0], [150.0, self.duration]]
+        raw = {"windows": [[a, b, _text(_between(self.ref, a, b))] for a, b in wins],
+               "window_meta": [{"usage": {"completion_tokens": n}} for n in (120, 120, 40, 120)]}
+        _, rep = runner._guard_track(self.ref, raw, [], self.pauses, self.duration, None)
+        self.assertEqual([f["window"] for f in rep["flags"] if f["kind"] == "rate"], [2])
+
+
+class NemotronWindowTests(unittest.TestCase):
+    def test_pauses_are_reference_gap_midpoints(self) -> None:
+        rows = [["a", 0.0, 1.0], ["b", 1.1, 2.0], ["c", 2.5, 3.0]]
+        self.assertEqual(runner._reference_pauses(rows), [2.25])
+
+    def test_windows_cut_at_the_last_pause_past_half(self) -> None:
+        self.assertEqual(runner._plan_windows(700.0, [100.0, 200.0, 290.0, 310.0, 560.0], 300.0),
+                         [(0.0, 290.0), (290.0, 560.0), (560.0, 700.0)])
+        self.assertEqual(runner._plan_windows(650.0, [10.0], 300.0),
+                         [(0.0, 300.0), (300.0, 600.0), (600.0, 650.0)], "hard cut without a pause")
+
+    def test_wav_slice(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "a.wav"
+            _write_wav(path, 3.0)
+            data = runner._wav_slice(path, 1.0, 2.5)
+        with wave.open(io.BytesIO(data)) as w:
+            self.assertEqual((w.getframerate(), w.getnchannels(), w.getnframes()), (16000, 1, 24000))
+
+
+def _write_wav(path: Path, seconds: float) -> None:
+    with wave.open(str(path), "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(16000)
+        w.writeframes(b"\x00\x00" * int(seconds * 16000))
+
+
+class _NemotronStub:
+    """A tiny nemo-speech stand-in on 127.0.0.1: GET /v1/models and POST
+    /v1/chat/completions; `hang` makes the first N completions sleep."""
+
+    def __init__(self, hang: int = 0, hang_seconds: float = 1.0, status: int = 200) -> None:
+        stub = self
+        self.bodies: list[dict[str, Any]] = []
+        self.hang, self.hang_seconds, self.status = hang, hang_seconds, status
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *_a: Any) -> None:
+                pass
+
+            def _send(self, code: int, doc: Any) -> None:
+                data = json.dumps(doc).encode()
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def do_GET(self) -> None:  # noqa: N802
+                self._send(200, {"data": [{"id": "salm"}]})
+
+            def do_POST(self) -> None:  # noqa: N802
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                stub.bodies.append(body)
+                if stub.hang > 0:
+                    stub.hang -= 1
+                    import time as _t
+                    _t.sleep(stub.hang_seconds)
+                    return
+                if stub.status != 200:
+                    self._send(stub.status, {"error": "bad"})
+                    return
+                self._send(200, {"choices": [{"message": {"content": " Hello there. "},
+                                              "finish_reason": "stop"}],
+                                 "usage": {"completion_tokens": 3}})
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.server.daemon_threads = True
+        self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def close(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+
+
+class NemotronClientTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.stub = _NemotronStub()
+        self.addCleanup(self.stub.close)
+
+    def test_deadline(self) -> None:
+        self.assertEqual(runner._nemotron_deadline(300.0, 0), 60.0)
+        self.assertEqual(runner._nemotron_deadline(1200.0, 0), 150.0)
+        self.assertEqual(runner._nemotron_deadline(300.0, 45), 45.0)
+
+    def test_request_carries_the_lexicon_whole_and_greedy(self) -> None:
+        client = runner._NemotronClient(self.stub.url, "salm")
+        text, meta = client.transcribe(b"RIFF", 10.0, ["Kwisatz Haderach", "Muad'Dib"])
+        self.assertEqual(text, "Hello there.")
+        self.assertEqual(meta, {"finish_reason": "stop", "usage": {"completion_tokens": 3}})
+        body = self.stub.bodies[0]
+        self.assertEqual(body["model"], "salm")
+        self.assertEqual(body["language"], "en")
+        self.assertEqual(body["timestamp_granularities"], ["word"])
+        parts = body["messages"][0]["content"]
+        self.assertEqual(parts[0], {"type": "text", "text":
+                                    "Transcribe with punctuation and capitalization. "
+                                    "Context terms: Kwisatz Haderach, Muad'Dib."})
+        self.assertEqual(parts[1]["input_audio"]["format"], "wav")
+        self.assertNotIn("temperature", body)
+        self.assertNotIn("seed", body)
+        client.transcribe(b"RIFF", 10.0, ["X"], temperature=0.2, seed=2)
+        self.assertEqual((self.stub.bodies[1]["temperature"], self.stub.bodies[1]["seed"]), (0.2, 2))
+
+    def test_hung_request_is_abandoned_and_sent_again(self) -> None:
+        self.stub.hang = 1
+        client = runner._NemotronClient(self.stub.url, "salm")
+        with mock.patch.object(runner, "ASR_NEMOTRON_REQUEST_TIMEOUT", 0.3), \
+                self.assertLogs(runner.log, "WARNING"):
+            text, _ = client.transcribe(b"RIFF", 10.0, [])
+        self.assertEqual(text, "Hello there.")
+        self.assertEqual(len(self.stub.bodies), 2, "resent after the deadline")
+
+    def test_gives_up_after_the_attempts(self) -> None:
+        self.stub.hang = 5
+        client = runner._NemotronClient(self.stub.url, "salm")
+        with mock.patch.object(runner, "ASR_NEMOTRON_REQUEST_TIMEOUT", 0.2), \
+                self.assertLogs(runner.log, "WARNING"), \
+                self.assertRaisesRegex(RuntimeError, "no reply in 2 attempt"):
+            client.transcribe(b"RIFF", 10.0, [], attempts=2)
+        self.assertEqual(len(self.stub.bodies), 2)
+
+    def test_http_error_is_not_resent(self) -> None:
+        self.stub.status = 500
+        client = runner._NemotronClient(self.stub.url, "salm")
+        with self.assertRaisesRegex(RuntimeError, "HTTP 500"):
+            client.transcribe(b"RIFF", 10.0, [])
+        self.assertEqual(len(self.stub.bodies), 1)
+
+    def test_model_id_and_answers(self) -> None:
+        opener = runner._nemotron_opener()
+        self.assertEqual(runner._nemotron_model_id(self.stub.url, opener, 5), "salm")
+        self.assertTrue(runner._nemotron_answers(self.stub.url, opener))
+        self.assertFalse(runner._nemotron_answers("http://127.0.0.1:9", opener))
+
+
+class _FakeProc:
+    def __init__(self, exit_code: int | None = None) -> None:
+        self.exit_code = exit_code
+        self.terminated = self.killed = False
+
+    def poll(self) -> int | None:
+        return self.exit_code
+
+    def terminate(self) -> None:
+        self.terminated = True
+        self.exit_code = 0
+
+    def kill(self) -> None:
+        self.killed = True
+
+    def wait(self, timeout: float | None = None) -> int:
+        return 0
+
+
+class NemotronServerTests(unittest.TestCase):
+    def setUp(self) -> None:
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        self.log = Path(d.name) / "serve.log"
+        self.events: list[str] = []
+
+    def server(self, answers: list[bool], proc: _FakeProc) -> Any:
+        def popen(cmd: list[str], **kw: Any) -> _FakeProc:
+            self.events.append("start " + " ".join(cmd))
+            return proc
+
+        srv = runner._NemotronServer("http://127.0.0.1:1", ["nemo-speech", "serve"], 5.0,
+                                     popen=popen, log_path=self.log, poll_seconds=0)
+        seq = iter(answers)
+        patches = (
+            mock.patch.object(runner, "_nemotron_answers", side_effect=lambda *_: next(seq)),
+            mock.patch.object(runner, "_nemotron_model_id", side_effect=lambda *_: "salm"),
+        )
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+        return srv
+
+    def test_managed_session_parks_starts_stops_unparks(self) -> None:
+        proc = _FakeProc()
+        srv = self.server([False], proc)
+        with srv.session(lambda: self.events.append("park"),
+                         lambda: self.events.append("unpark")) as (model_id, start_sec):
+            self.events.append("pass")
+            self.assertEqual(model_id, "salm")
+            self.assertIsInstance(start_sec, float)
+            self.assertTrue(srv.running)
+        self.assertEqual(self.events, ["park", "start nemo-speech serve", "pass", "unpark"])
+        self.assertTrue(proc.terminated)
+        self.assertFalse(srv.running)
+
+    def test_refuses_when_something_already_answers(self) -> None:
+        srv = self.server([True], _FakeProc())
+        with self.assertRaisesRegex(RuntimeError, "already answers"):
+            with srv.session(lambda: self.events.append("park"), lambda: self.events.append("unpark")):
+                pass
+        self.assertEqual(self.events, [], "nothing parked, nothing started")
+
+    def test_server_exiting_while_loading_unparks(self) -> None:
+        srv = self.server([False], _FakeProc(exit_code=3))
+        with mock.patch.object(runner, "_nemotron_model_id", side_effect=OSError("refused")):
+            with self.assertRaisesRegex(RuntimeError, "exited with code 3"):
+                with srv.session(lambda: self.events.append("park"),
+                                 lambda: self.events.append("unpark")):
+                    self.fail("never reached")
+        self.assertEqual(self.events[-1], "unpark")
+
+    def test_unmanaged_only_asks_for_the_model(self) -> None:
+        srv = runner._NemotronServer("http://127.0.0.1:1", None, 5.0)
+        with mock.patch.object(runner, "_nemotron_model_id", return_value="salm"):
+            with srv.session(lambda: self.fail("no park"), lambda: self.fail("no unpark")) as got:
+                self.assertEqual(got, ("salm", None))
+
+
+class _RefProvider(runner.ASRProvider):
+    """The parakeet stand-in: returns a fixed result, records park/unpark."""
+
+    def __init__(self, result: dict[str, Any]) -> None:
+        self.result = result
+        self.calls: list[tuple[Any, ...]] = []
+        self.parks = self.unparks = 0
+
+    def load(self) -> None:
+        pass
+
+    def transcribe(self, audio_path: Path, bias_terms: Any = None, bias_source: Any = None) -> dict[str, Any]:
+        self.calls.append((audio_path, bias_terms, bias_source))
+        return dict(self.result)
+
+    def capabilities(self) -> set[str]:
+        return {"word_timestamps"}
+
+    def park(self) -> None:
+        self.parks += 1
+
+    def unpark(self) -> None:
+        self.unparks += 1
+
+
+class _FakeSession:
+    def __init__(self) -> None:
+        self.entered = 0
+        self.managed = True
+        self.stopped = 0
+
+    def session(self, before_start: Any = None, after_stop: Any = None) -> Any:
+        import contextlib as _cl
+
+        @_cl.contextmanager
+        def cm() -> Any:
+            self.entered += 1
+            before_start()
+            try:
+                yield "salm", 21.5
+            finally:
+                after_stop()
+        return cm()
+
+    def stop(self) -> None:
+        self.stopped += 1
+
+
+class _FakeClient:
+    """Answers each window with the reference words it covers, minus `drop`."""
+
+    def __init__(self, ref: list[list[Any]], drop: tuple[int, int] | None = None,
+                 fail: Exception | None = None) -> None:
+        self.ref, self.drop, self.fail = ref, drop, fail
+        self.calls: list[tuple[float, list[str], Any]] = []
+
+    def transcribe(self, wav: bytes, seconds: float, terms: list[str], **kw: Any) -> tuple[str, dict[str, Any]]:
+        if self.fail is not None:
+            raise self.fail
+        with wave.open(io.BytesIO(wav)) as w:
+            self.calls.append((w.getnframes() / 16000, terms, kw.get("temperature")))
+        a, b = self.window
+        rows = [r for i, r in enumerate(self.ref) if a <= r[1] < b
+                and not (self.drop and self.drop[0] <= i < self.drop[1] and kw.get("temperature") is None
+                         and not kw.get("attempts"))]
+        return _text(rows), {"finish_reason": "stop", "usage": None}
+
+
+class NemotronProviderTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.ref_rows = _synthetic_words(400)
+        words = [{"word": w, "start": s, "end": e, "score": None, "speaker": None}
+                 for w, s, e in self.ref_rows]
+        segments = runner._words_to_segments(words, [None] * len(words))
+        self.duration = self.ref_rows[-1][2] + 1.0
+        self.reference = ApiMarkDoneTests.result(self)  # type: ignore[arg-type]
+        self.reference.update(duration_seconds=self.duration, segments=segments,
+                              raw_text=" ".join(s["text"] for s in segments))
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        self.wav = Path(d.name) / "mono.wav"
+
+        def to_mono(_path: Path, seconds: float) -> Path:
+            _write_wav(self.wav, seconds)
+            return self.wav
+
+        p = mock.patch.object(runner, "_to_mono_wav", side_effect=to_mono)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def provider(self, client: _FakeClient) -> tuple[Any, _RefProvider, _FakeSession]:
+        ref = _RefProvider(self.reference)
+        session = _FakeSession()
+
+        real_slice = runner._wav_slice
+
+        def slicing(path: Path, a: float, b: float) -> bytes:
+            client.window = (a, b)
+            return real_slice(path, a, b)
+
+        p = mock.patch.object(runner, "_wav_slice", side_effect=slicing)
+        p.start()
+        self.addCleanup(p.stop)
+        p = mock.patch.object(runner, "ASR_NEMOTRON_CONCURRENCY", 1)  # the fake is not thread-safe
+        p.start()
+        self.addCleanup(p.stop)
+        return runner.NemotronGuardProvider(ref, session, lambda model_id: client), ref, session
+
+    def test_no_lexicon_keeps_parakeet_and_starts_nothing(self) -> None:
+        prov, ref, session = self.provider(_FakeClient(self.ref_rows))
+        for terms, source in ((None, None), (["Herbert"], runner.BIAS_SOURCE_BIAS_TERMS)):
+            out = prov.transcribe(Path("/b/x.m4b"), terms, source)
+            self.assertEqual({k: v for k, v in out.items() if k != "asr_guard"}, self.reference)
+            self.assertEqual(out["asr_guard"], {"outcome": "fallback", "version": "drop_guard@v1",
+                                                "reason": "no_lexicon"})
+        self.assertEqual(session.entered, 0, "no server, no park")
+        self.assertEqual(ref.parks, 0)
+        self.assertEqual(ref.calls[1][1:], (["Herbert"], runner.BIAS_SOURCE_BIAS_TERMS),
+                         "parakeet still gets its terms")
+
+    def test_lexicon_runs_nemotron_with_the_guard(self) -> None:
+        client = _FakeClient(self.ref_rows, drop=(100, 130))
+        prov, ref, session = self.provider(client)
+        terms = ["Kwisatz Haderach", "Muad'Dib"]
+        with mock.patch.object(runner, "ASR_NEMOTRON_WINDOW_SECONDS", 60.0), \
+                mock.patch.object(runner, "_NEMOTRON_MODEL_SHA256", "a" * 64):
+            out = prov.transcribe(Path("/b/x.m4b"), terms, runner.BIAS_SOURCE_LEXICON)
+        self.assertEqual((ref.parks, ref.unparks, session.entered), (1, 1, 1),
+                         "parakeet parked around the pass")
+        windows = [c for c in client.calls if c[2] is None and c[0] <= 60.0]
+        self.assertGreater(len(windows), 3)
+        self.assertTrue(all(c[1] == terms for c in client.calls), "lexicon terms on every request")
+        self.assertEqual([w["word"] for s in out["segments"] for w in s["words"]],
+                         [r[0] for r in self.ref_rows])
+        guard = out["asr_guard"]
+        self.assertEqual(guard["outcome"], "nemotron")
+        self.assertEqual(guard["counts"]["flags_by_kind"], {"drop": 1})
+        self.assertEqual(guard["counts"]["retry_ok"], 1, "the retry clip came back whole")
+        self.assertEqual(guard["server_start_sec"], 21.5)
+        self.assertEqual(out["model_name"], runner.ASR_NEMOTRON_MODEL)
+        self.assertEqual(out["asr_model_sha256"], "a" * 64)
+        self.assertEqual(out["asr_params"]["backend"], "nemotron-guard")
+        self.assertEqual(out["asr_params"]["reference"], runner._asr_params())
+        self.assertEqual(out["caps_applied"]["context_biasing"], True)
+        self.assertEqual((out["asr_family"], out["asr_runtime"]), ("nemotron-transcribe", "nemo-speech.cpp"))
+        self.assertIsNone(out["compute_type"])
+        self.assertEqual(out["n_windows"], guard["windows"])
+        self.assertEqual(out["transcribe_started_at"], self.reference["transcribe_started_at"])
+        self.assertEqual(runner._applied_lexicon_id(out, 12), 12)
+        self.assertFalse(self.wav.exists(), "the mono WAV is removed")
+
+    def test_unrepaired_drop_is_filled_and_marked(self) -> None:
+        client = _FakeClient(self.ref_rows, drop=(100, 130))
+        client.transcribe_orig = client.transcribe  # type: ignore[attr-defined]
+
+        def no_retry(wav: bytes, seconds: float, terms: list[str], **kw: Any) -> Any:
+            if kw.get("attempts"):
+                return "", {}
+            return client.transcribe_orig(wav, seconds, terms, **kw)  # type: ignore[attr-defined]
+
+        client.transcribe = no_retry  # type: ignore[method-assign]
+        prov, _, _ = self.provider(client)
+        out = prov.transcribe(Path("/b/x.m4b"), ["X"], runner.BIAS_SOURCE_LEXICON)
+        words = [w for s in out["segments"] for w in s["words"]]
+        self.assertEqual([w["word"] for w in words if w.get("src") == "ref"],
+                         [r[0] for r in self.ref_rows[100:130]])
+        self.assertEqual(out["asr_guard"]["filled_words"], 30)
+        self.assertNotIn("src", words[0], "Nemotron's words carry no src")
+
+    def test_errors_fall_back_to_parakeet(self) -> None:
+        prov, ref, _ = self.provider(_FakeClient(self.ref_rows, fail=RuntimeError("no reply")))
+        with self.assertLogs(runner.log, "WARNING") as logs:
+            out = prov.transcribe(Path("/b/x.m4b"), ["X"], runner.BIAS_SOURCE_LEXICON)
+        self.assertEqual({k: v for k, v in out.items() if k != "asr_guard"}, self.reference)
+        self.assertEqual(out["asr_guard"]["reason"], "error")
+        self.assertIn("no reply", out["asr_guard"]["error"])
+        self.assertIn("Nemotron pass failed", "\n".join(logs.output))
+        self.assertEqual(ref.unparks, 1, "parakeet restored after a failed pass")
+
+    def test_lost_claim_and_yield_are_not_fallbacks(self) -> None:
+        prov, _, _ = self.provider(_FakeClient(self.ref_rows, fail=runner._ClaimLost("gone")))
+        with self.assertRaises(runner._ClaimLost):
+            prov.transcribe(Path("/b/x.m4b"), ["X"], runner.BIAS_SOURCE_LEXICON)
+        prov, ref, _ = self.provider(_FakeClient(self.ref_rows))
+        with mock.patch.object(runner, "_maybe_yield_mid_job", side_effect=runner._YieldInterrupt("game")):
+            with self.assertRaises(runner._YieldInterrupt):
+                prov.transcribe(Path("/b/x.m4b"), ["X"], runner.BIAS_SOURCE_LEXICON)
+        self.assertEqual(ref.unparks, 1)
+
+    def test_park_stops_the_server_and_parks_parakeet(self) -> None:
+        prov, ref, session = self.provider(_FakeClient(self.ref_rows))
+        prov.park()
+        prov.unpark()
+        self.assertEqual((session.stopped, ref.parks, ref.unparks), (1, 1, 1))
+        self.assertIn("biasing", prov.capabilities())
+
+
+class NemotronFlagOffParityTests(ApiMarkDoneTests):
+    """ASR_NEMOTRON_ENABLED off: the runner behaves byte for byte as before."""
+
+    def test_make_provider_is_plain_parakeet(self) -> None:
+        self.assertIs(type(runner._make_provider("nemo-parakeet")), runner.NeMoParakeetProvider)
+        with mock.patch.object(runner, "ASR_NEMOTRON_ENABLED", True):
+            wrapped = runner._make_provider("nemo-parakeet")
+        self.assertIsInstance(wrapped, runner.NemotronGuardProvider)
+
+    def test_complete_body_is_byte_identical(self) -> None:
+        self.api.route("POST", self.path(), self.done())
+        result = self.result(lexicon_id=None)
+        with mock.patch.object(runner, "_ASR_MODEL_SHA256", "f" * 64), \
+                mock.patch.object(runner, "RUNNER_VERSION", "v1.2.3"):
+            runner._mark_done(self.conn, self.JOB, "/books/A/b.m4b", result)
+            # The body as the runner built it before the Nemotron pass existed.
+            expected = {
+                "runner": "runner-under-test", "language": "en", "durationSeconds": 12.5,
+                "speakerCount": None, "segments": result["segments"], "rawText": "héllo",
+                "modelName": runner.ASR_MODEL_ID, "embeddedAsin": "B000000001",
+                "asrModelSha256": "f" * 64, "asrRunnerVersion": "v1.2.3",
+                "asrParams": runner._asr_params(),
+                "metrics": {
+                    "audioBytes": 1234, "audioChannels": 2, "audioSampleRate": 44100,
+                    "audioCodec": "aac", "audioFormat": "mov,mp4",
+                    "transcribeStartedAt": "2026-12-01T10:00:00+00:00",
+                    "transcribeFinishedAt": "2026-12-01T10:05:00+00:00",
+                    "asrModel": runner.ASR_MODEL_ID, "computeType": runner.ASR_COMPUTE_TYPE,
+                    "runnerHost": runner._RUNNER_HOST, "chunked": False, "nWindows": 1,
+                    "charCount": 5, "wordCount": 0, "segmentCount": 1,
+                    "asrFamily": "nemo-parakeet", "asrRuntime": "nemo-cuda",
+                    "capsApplied": {"word_timestamps": True},
+                    "capsRequested": {"word_timestamps": True},
+                    "capsSkippedReason": None, "meanWordConfidence": None,
+                },
+                "lexiconId": None,
+            }
+        self.assertEqual(self.api.last()["raw"], json.dumps(
+            expected, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8"),
+            "same keys, same order, same values, same bytes")
+
+    def test_self_report_and_lexicon_gate_unchanged(self) -> None:
+        self.assertIs(runner._self_report()["appliesLexicons"], runner.ASR_BIASING_ENABLED)
+        with mock.patch.object(runner, "ASR_NEMOTRON_ENABLED", True):
+            self.assertIs(runner._self_report()["appliesLexicons"], True)
+
+    def test_nemotron_result_names_its_own_provenance(self) -> None:
+        self.api.route("POST", self.path(), self.done())
+        guard = {"outcome": "nemotron", "version": "drop_guard@v1"}
+        runner._mark_done(self.conn, self.JOB, "f", self.result(
+            model_name="NVIDIA-Nemotron", asr_model="NVIDIA-Nemotron", asr_model_sha256=None,
+            asr_params={"backend": "nemotron-guard"}, compute_type=None, asr_guard=guard))
+        body = self.api.last()["body"]
+        self.assertEqual((body["modelName"], body["asrModelSha256"], body["asrParams"]),
+                         ("NVIDIA-Nemotron", None, {"backend": "nemotron-guard"}))
+        m = body["metrics"]
+        self.assertEqual((m["asrModel"], m["computeType"], m["asrGuard"]),
+                         ("NVIDIA-Nemotron", None, guard))
+
+
+class NemotronMainLoopTests(LexiconMainLoopTests):
+    """With ASR_NEMOTRON_ENABLED (and boosting off) main() reads the claim's
+    lexicon and reports it when the Nemotron transcript used it."""
+
+    def _run(self, *, enabled: bool, applied: bool) -> tuple[Any, dict[str, Any]]:
+        with mock.patch.object(runner, "ASR_NEMOTRON_ENABLED", True):
+            return super()._run(enabled=False, applied=applied)
+
+    def test_boosts_with_the_lexicon_and_reports_it(self) -> None:
+        tr, body = self._run(enabled=False, applied=True)
+        self.assertEqual(tr.call_args.args[2], ["Kwisatz Haderach"])
+        self.assertEqual(tr.call_args.args[3], runner.BIAS_SOURCE_LEXICON)
+        self.assertEqual(body["lexiconId"], 12)
+
+    def test_biasing_off_changes_nothing(self) -> None:
+        tr, body = self._run(enabled=False, applied=False)
+        self.assertEqual(tr.call_args.args[2], ["Kwisatz Haderach"], "Nemotron reads the lexicon")
+        self.assertIsNone(body["lexiconId"], "a fallback transcript reports no lexicon")

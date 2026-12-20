@@ -96,6 +96,22 @@ Environment variables (systemd EnvironmentFile on Linux, the service XML on Wind
                                 book's lexicon asr_terms, else its bias_terms; and reports
                                 appliesLexicons, so the server counts lexicon redos)
     ASR_BIASING_ALPHA           default: 2.5 (boosting weight; 2–3 is typical, ≥6 injects terms)
+    ASR_NEMOTRON_ENABLED        default: false (also 1/0, yes/no, on/off; anything else fails startup).
+                                true adds the Nemotron 3.5 Transcribe pass + drop guard after
+                                parakeet for every job whose claim carries a lexicon
+                                (CONTRACT §2.22); refused with ASR_DIARIZE=true. The
+                                ASR_NEMOTRON_* below are read only when it is on:
+    ASR_NEMOTRON_URL            default: http://127.0.0.1:8080 (nemo-speech serve; no proxies, no auth)
+    ASR_NEMOTRON_SERVER_CMD     default: unset (server managed elsewhere). A JSON argv array: the
+                                runner parks parakeet, starts it per pass and stops it after
+                                (log: <RUNNER_TMP_DIR>/nemo-speech-serve.log)
+    ASR_NEMOTRON_SERVER_START_TIMEOUT_SECONDS  default: 300
+    ASR_NEMOTRON_MODEL          default: NVIDIA-Nemotron-3.5-Transcribe-30B-A4B-NVFP4 (model_name)
+    ASR_NEMOTRON_MODEL_FILE     default: unset (GGUF path; its sha256 is asr_model_sha256)
+    ASR_NEMOTRON_WINDOW_SECONDS default: 300 (longest request, cut at the reference's pauses)
+    ASR_NEMOTRON_CONCURRENCY    default: 4 (requests in flight)
+    ASR_NEMOTRON_REQUEST_TIMEOUT_SECONDS  default: 0 = 30 + 0.1 × seconds of audio (per-request deadline)
+    ASR_NEMOTRON_REQUEST_ATTEMPTS         default: 3 (tries per window; guard retry clips use 2)
     RUNNER_IDENTITY             default: earmark-runner-pid-<pid>
     RUNNER_POLL_INTERVAL_SECONDS  default: 30
     RUNNER_HEARTBEAT_SECONDS    default: 60
@@ -141,13 +157,19 @@ HF_TOKEN is NOT required — Parakeet-TDT and NeMo Sortformer are public models.
 from __future__ import annotations
 
 import abc
+import base64
+import bisect
 import collections
+import concurrent.futures
+import contextlib
 import ctypes
 import errno
 import gc
 import hashlib
 import http.client
 import importlib.util
+import io
+import itertools
 import json
 import logging
 import math
@@ -159,14 +181,17 @@ import shutil
 import signal
 import socket
 import ssl
+import statistics
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
+import wave
 from datetime import datetime, timezone
 from pathlib import Path, PurePath, PurePosixPath, PureWindowsPath
 from typing import Any, TypeVar
@@ -349,6 +374,124 @@ ASR_BIASING_ALPHA: float = float(os.environ.get("ASR_BIASING_ALPHA", "2.5"))
 # caps_skipped_reason; the lexicon's id is reported on complete.
 BIAS_SOURCE_LEXICON = "lexicon"
 BIAS_SOURCE_BIAS_TERMS = "bias_terms"
+
+# Nemotron 3.5 Transcribe with the drop guard (CONTRACT §2.22). Off by default:
+# with ASR_NEMOTRON_ENABLED unset or false none of the Nemotron code runs and
+# the other ASR_NEMOTRON_* variables are not read. On, every job whose claim
+# carries a lexicon gets a second pass after parakeet: Nemotron through a
+# NeMo-Speech.cpp server, checked word by word against parakeet's transcript.
+_FLAG_TRUE: frozenset[str] = frozenset({"true", "1", "yes", "on"})
+_FLAG_FALSE: frozenset[str] = frozenset({"false", "0", "no", "off", ""})
+
+NEMOTRON_DEFAULT_URL = "http://127.0.0.1:8080"
+NEMOTRON_DEFAULT_MODEL = "NVIDIA-Nemotron-3.5-Transcribe-30B-A4B-NVFP4"
+NEMOTRON_INSTRUCTION = "Transcribe with punctuation and capitalization."
+
+
+def _parse_flag(name: str, raw: str | None) -> bool:
+    """A boolean env var: true/false, 1/0, yes/no, on/off (case-insensitive);
+    unset or blank is false. Anything else raises ValueError, so a typo fails
+    startup (and --self-check) instead of silently leaving the feature off."""
+    value = (raw or "").strip().lower()
+    if value in _FLAG_TRUE:
+        return True
+    if value in _FLAG_FALSE:
+        return False
+    raise ValueError(f"{name}={raw!r} is invalid; expected true or false (or 1/0, yes/no, on/off)")
+
+
+def _parse_nemotron_url(raw: str | None) -> str:
+    """ASR_NEMOTRON_URL: an http(s) base URL with a host and no credentials,
+    query or fragment (the routes are appended to it). Returned without a
+    trailing '/'. The value is never echoed (it should not hold a secret, but
+    a malformed one might)."""
+    url = (raw or "").strip() or NEMOTRON_DEFAULT_URL
+    if "@" in url or "?" in url or "#" in url:
+        raise ValueError(
+            "ASR_NEMOTRON_URL must be a plain base URL without credentials, a query or a fragment"
+        )
+    parts = urllib.parse.urlsplit(url)
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        raise ValueError("ASR_NEMOTRON_URL is invalid; expected a base URL such as http://127.0.0.1:8080")
+    return url.rstrip("/")
+
+
+def _parse_server_cmd(raw: str | None) -> list[str] | None:
+    """ASR_NEMOTRON_SERVER_CMD: unset/blank → None (the server is managed
+    outside the runner); else a JSON array of non-empty strings, the argv the
+    runner starts `nemo-speech serve` with."""
+    if raw is None or not raw.strip():
+        return None
+    try:
+        argv = json.loads(raw)
+    except ValueError as exc:
+        raise ValueError(f"ASR_NEMOTRON_SERVER_CMD is not valid JSON: {exc}") from None
+    if (not isinstance(argv, list) or not argv
+            or not all(isinstance(a, str) and a.strip() for a in argv)):
+        raise ValueError("ASR_NEMOTRON_SERVER_CMD must be a non-empty JSON array of non-empty strings")
+    return argv
+
+
+def _parse_number(name: str, raw: str | None, default: float, *, minimum: float,
+                  integer: bool = False) -> Any:
+    """A numeric env var at or above *minimum* (ValueError otherwise)."""
+    text = (raw or "").strip()
+    if not text:
+        return int(default) if integer else float(default)
+    try:
+        value: Any = int(text) if integer else float(text)
+    except ValueError:
+        raise ValueError(f"{name}={raw!r} is not a{'n integer' if integer else ' number'}") from None
+    if not math.isfinite(value) or value < minimum:
+        raise ValueError(f"{name}={raw!r} must be at least {minimum:g}")
+    return value
+
+
+def _nemotron_config(env: Any, diarize: bool) -> dict[str, Any]:
+    """The ASR_NEMOTRON_* settings. Read (and validated: ValueError at import)
+    only when ASR_NEMOTRON_ENABLED is on; off, the defaults, untouched by env."""
+    enabled = _parse_flag("ASR_NEMOTRON_ENABLED", env.get("ASR_NEMOTRON_ENABLED"))
+    src = env if enabled else {}
+    if enabled and diarize:
+        raise ValueError(
+            "ASR_NEMOTRON_ENABLED and ASR_DIARIZE cannot both be on: the Nemotron "
+            "transcript has no speakers"
+        )
+    model_file = (src.get("ASR_NEMOTRON_MODEL_FILE") or "").strip()
+    return {
+        "enabled": enabled,
+        "url": _parse_nemotron_url(src.get("ASR_NEMOTRON_URL")),
+        "server_cmd": _parse_server_cmd(src.get("ASR_NEMOTRON_SERVER_CMD")),
+        "start_timeout": _parse_number(
+            "ASR_NEMOTRON_SERVER_START_TIMEOUT_SECONDS",
+            src.get("ASR_NEMOTRON_SERVER_START_TIMEOUT_SECONDS"), 300, minimum=1),
+        "model": (src.get("ASR_NEMOTRON_MODEL") or "").strip() or NEMOTRON_DEFAULT_MODEL,
+        "model_file": Path(model_file) if model_file else None,
+        "window": _parse_number(
+            "ASR_NEMOTRON_WINDOW_SECONDS", src.get("ASR_NEMOTRON_WINDOW_SECONDS"), 300, minimum=10),
+        "concurrency": _parse_number(
+            "ASR_NEMOTRON_CONCURRENCY", src.get("ASR_NEMOTRON_CONCURRENCY"), 4, minimum=1,
+            integer=True),
+        "request_timeout": _parse_number(
+            "ASR_NEMOTRON_REQUEST_TIMEOUT_SECONDS", src.get("ASR_NEMOTRON_REQUEST_TIMEOUT_SECONDS"),
+            0, minimum=0),
+        "request_attempts": _parse_number(
+            "ASR_NEMOTRON_REQUEST_ATTEMPTS", src.get("ASR_NEMOTRON_REQUEST_ATTEMPTS"), 3, minimum=1,
+            integer=True),
+    }
+
+
+_NEMOTRON_CONFIG: dict[str, Any] = _nemotron_config(os.environ, ASR_DIARIZE)
+ASR_NEMOTRON_ENABLED: bool = _NEMOTRON_CONFIG["enabled"]
+ASR_NEMOTRON_URL: str = _NEMOTRON_CONFIG["url"]
+ASR_NEMOTRON_SERVER_CMD: list[str] | None = _NEMOTRON_CONFIG["server_cmd"]
+ASR_NEMOTRON_SERVER_START_TIMEOUT: float = _NEMOTRON_CONFIG["start_timeout"]
+ASR_NEMOTRON_MODEL: str = _NEMOTRON_CONFIG["model"]
+ASR_NEMOTRON_MODEL_FILE: Path | None = _NEMOTRON_CONFIG["model_file"]
+ASR_NEMOTRON_WINDOW_SECONDS: float = _NEMOTRON_CONFIG["window"]
+ASR_NEMOTRON_CONCURRENCY: int = _NEMOTRON_CONFIG["concurrency"]
+ASR_NEMOTRON_REQUEST_TIMEOUT: float = _NEMOTRON_CONFIG["request_timeout"]
+ASR_NEMOTRON_REQUEST_ATTEMPTS: int = _NEMOTRON_CONFIG["request_attempts"]
 
 RUNNER_IDENTITY: str = os.environ.get(
     "RUNNER_IDENTITY", f"earmark-runner-pid-{os.getpid()}"
@@ -1045,8 +1188,10 @@ def _api_metrics(result: dict[str, Any]) -> dict[str, Any] | None:
         "audioFormat": result.get("audio_format"),
         "transcribeStartedAt": _rfc3339(result.get("transcribe_started_at")),
         "transcribeFinishedAt": _rfc3339(result.get("transcribe_finished_at")),
-        "asrModel": ASR_MODEL_ID,
-        "computeType": ASR_COMPUTE_TYPE,
+        # A Nemotron transcript (§2.22) names its own model; parakeet's never
+        # carries these keys, so its metrics are unchanged.
+        "asrModel": result.get("asr_model", ASR_MODEL_ID),
+        "computeType": result.get("compute_type", ASR_COMPUTE_TYPE),
         "runnerHost": _RUNNER_HOST,
         "chunked": result.get("chunked"),
         "nWindows": result.get("n_windows"),
@@ -1060,6 +1205,9 @@ def _api_metrics(result: dict[str, Any]) -> dict[str, Any] | None:
         "capsSkippedReason": result.get("caps_skipped_reason"),
         "meanWordConfidence": result.get("mean_word_confidence"),
     }
+    if "asr_guard" in result:
+        # The drop guard's outcome (§2.22) — only ASR_NEMOTRON_ENABLED sets it.
+        metrics["asrGuard"] = result["asr_guard"]
     metrics = _finite_json(metrics)
     try:
         json.dumps(metrics, allow_nan=False)
@@ -1830,8 +1978,9 @@ def _self_report() -> dict[str, Any]:
         "gpu": _gpu_stats(),
         "lastError": last_error,
         # The lexicon coverage's redo gate (CONTRACT §2.21 "Coverage"): this
-        # runner boosts with the claim's lexicon terms.
-        "appliesLexicons": ASR_BIASING_ENABLED,
+        # runner boosts with the claim's lexicon terms, or prompts Nemotron
+        # with them (§2.22).
+        "appliesLexicons": ASR_BIASING_ENABLED or ASR_NEMOTRON_ENABLED,
         "logTail": [],
     }
     budget = REPORT_MAX_BYTES - _report_size(report)
@@ -2302,11 +2451,13 @@ def _mark_done(
         "speakerCount": result.get("speaker_count"),
         "segments": result["segments"],
         "rawText": result["raw_text"],
-        "modelName": ASR_MODEL_ID,
+        # A Nemotron transcript (§2.22) carries its own provenance; parakeet's
+        # result has none of these keys.
+        "modelName": result.get("model_name", ASR_MODEL_ID),
         "embeddedAsin": result.get("embedded_asin"),
-        "asrModelSha256": _ASR_MODEL_SHA256,
+        "asrModelSha256": result.get("asr_model_sha256", _ASR_MODEL_SHA256),
         "asrRunnerVersion": _provenance_runner_version(),
-        "asrParams": _asr_params(),
+        "asrParams": result["asr_params"] if "asr_params" in result else _asr_params(),
         "metrics": _api_metrics(result),
         # The lexicon word-boosting ran with (main: _applied_lexicon_id), else
         # null; an older server ignores the key.
@@ -4734,6 +4885,1467 @@ class NeMoParakeetProvider(ASRProvider):
 
 
 # ---------------------------------------------------------------------------
+# Nemotron drop guard (CONTRACT §2.22): text keys and alignment.
+#
+# Ported from the ASR bench (bench/asr/textnorm.py, align.py, guard.py at
+# jedwards1230/earmark e4129d5 + c1864cc), stdlib only and inside this file
+# because self-update swaps runner.py alone. Keep the rules in step with the
+# bench: the Gate 0 numbers were measured with them.
+# ---------------------------------------------------------------------------
+
+_TN_ONES = ["zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine",
+            "ten", "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen",
+            "seventeen", "eighteen", "nineteen"]
+_TN_TENS = ["_", "_", "twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety"]
+_TN_ORD = {"one": "first", "two": "second", "three": "third", "five": "fifth",
+           "eight": "eighth", "nine": "ninth", "twelve": "twelfth"}
+_TN_TITLES = {"mr": "mister", "mrs": "missus", "dr": "doctor", "st": "saint"}
+# Archaic hyphenation that narrators and every ASR model write joined.
+_TN_JOINED = {"to-day": "today", "to-night": "tonight", "to-morrow": "tomorrow",
+              "to-morrow's": "tomorrow's", "to-day's": "today's"}
+_TN_ROMAN = {"i": 1, "v": 5, "x": 10, "l": 50, "c": 100}
+_TN_HEADING_WORDS = {"chapter", "letter", "book", "volume", "part"}
+_TN_QUOTES = str.maketrans({"‘": "'", "’": "'", "“": '"', "”": '"',
+                            "—": " - ", "–": " - ", "‒": " - ", "―": " - "})
+_TN_STRIP = re.compile(r"[^\w']+")
+
+
+def _tn_int_words(n: int) -> list[str]:
+    """Cardinal words for 0 <= n < 1_000_000."""
+    if n < 20:
+        return [_TN_ONES[n]]
+    if n < 100:
+        t, o = divmod(n, 10)
+        return [_TN_TENS[t]] + ([_TN_ONES[o]] if o else [])
+    if n < 1000:
+        h, r = divmod(n, 100)
+        return [_TN_ONES[h], "hundred"] + (_tn_int_words(r) if r else [])
+    th, r = divmod(n, 1000)
+    return _tn_int_words(th) + ["thousand"] + (_tn_int_words(r) if r else [])
+
+
+def _tn_year_words(n: int) -> list[str]:
+    """Years read in pairs: 1897 -> eighteen ninety seven, 1900 -> nineteen hundred."""
+    hi, lo = divmod(n, 100)
+    if lo == 0:
+        return _tn_int_words(hi) + ["hundred"]
+    if lo < 10:
+        return _tn_int_words(hi) + ["oh"] + _tn_int_words(lo)
+    return _tn_int_words(hi) + _tn_int_words(lo)
+
+
+def _tn_ordinal_words(n: int) -> list[str]:
+    words = _tn_int_words(n)
+    last = words[-1]
+    if last in _TN_ORD:
+        words[-1] = _TN_ORD[last]
+    elif last.endswith("y"):
+        words[-1] = last[:-1] + "ieth"
+    else:
+        words[-1] = last + "th"
+    return words
+
+
+def _tn_roman_value(s: str) -> int | None:
+    s = s.lower()
+    if not s or any(c not in _TN_ROMAN for c in s):
+        return None
+    total, prev = 0, 0
+    for c in reversed(s):
+        v = _TN_ROMAN[c]
+        total = total - v if v < prev else total + v
+        prev = max(prev, v)
+    return total if 0 < total < 400 else None
+
+
+def _tn_number_words(tok: str) -> list[str] | None:
+    """Spell out a numeric token, or None if it is not one."""
+    t = tok.replace(",", "")
+    m = re.fullmatch(r"(\d+)(st|nd|rd|th)", t)
+    if m:
+        return _tn_ordinal_words(int(m.group(1)))
+    if re.fullmatch(r"\d+\.\d+", t):
+        a, b = t.split(".")
+        return _tn_int_words(int(a)) + ["point"] + [_TN_ONES[int(d)] for d in b]
+    if re.fullmatch(r"\d+", t):
+        n = int(t)
+        if 1100 <= n <= 1999 or 2010 <= n <= 2099:
+            return _tn_year_words(n)
+        if n < 1_000_000:
+            return _tn_int_words(n)
+    return None
+
+
+def _tn_fold_accents(s: str) -> str:
+    return "".join(c for c in unicodedata.normalize("NFKD", s) if not unicodedata.combining(c))
+
+
+def _tn_name_key(norm: str) -> str:
+    """A name's base form: possessive dropped (``harker's`` -> ``harker``)."""
+    return norm.removesuffix("'s")
+
+
+def _tn_clean_raw(text: str) -> str:
+    text = unicodedata.normalize("NFKC", text).translate(_TN_QUOTES)
+    text = re.sub(r"\[(Illustration|Footnote|Transcriber)[^\]]*\]", " ", text, flags=re.IGNORECASE)
+    return text.replace("_", "")
+
+
+def _tn_tokenize(text: str) -> list[tuple[str, str]]:
+    """Split text into (raw, norm) tokens: lowercase, accents folded, dashes and
+    slashes split words, numbers/years/ordinals spelt out, mr/mrs/dr/st folded,
+    other punctuation dropped. A raw word that normalises to several words
+    (``1897`` becomes three) yields one token per normalised word; the extra
+    ones carry an empty raw."""
+    out: list[tuple[str, str]] = []
+    prev_heading = False
+    for raw in _tn_clean_raw(text).split():
+        low = raw.lower().strip("\"'()[]{}*.,;:!?")
+        parts = [_TN_JOINED[low]] if low in _TN_JOINED else [p for p in re.split(r"[-/]+", raw) if p]
+        first = True
+        for part in parts:
+            bare = part.strip("\"'()[]{}*,;:!?").rstrip(".")
+            if re.fullmatch(r"\d+\.\d+", bare):  # a decimal: keep its point
+                core = bare
+            else:
+                core = _TN_STRIP.sub(" ", _tn_fold_accents(part.lower())).strip()
+            norms: list[str] = []
+            for c in core.split():
+                c = c.strip("'")
+                if not c:
+                    continue
+                num = _tn_number_words(c)
+                rv = _tn_roman_value(c) if prev_heading and c != "i" else None
+                if num:
+                    norms.extend(num)
+                elif rv:
+                    norms.extend(_tn_int_words(rv))
+                else:
+                    norms.append(_TN_TITLES.get(c, c))
+            for n in norms:
+                out.append((raw if first else "", n))
+                first = False
+        prev_heading = low in _TN_HEADING_WORDS
+    return out
+
+
+def _tn_keys(text: str) -> list[str]:
+    """The comparison keys of *text*: normalised words, possessives dropped."""
+    return [_tn_name_key(norm) for _, norm in _tn_tokenize(text)]
+
+
+_AL_OK, _AL_SUB, _AL_DEL, _AL_INS = "ok", "sub", "del", "ins"
+_AL_MAX_GAP_CELLS = 4_000_000  # ~2000 x 2000 words; bigger gaps pair words by position
+
+
+class _AlOp(collections.namedtuple("_AlOp", "kind ref hyp")):
+    """One alignment step: kind ok|sub|del|ins, reference and hypothesis key
+    indices (ref None for ins, hyp None for del)."""
+
+    __slots__ = ()
+
+
+class _Alignment(collections.namedtuple(
+        "_Alignment", "ops ref_start ref_end hyp_head hyp_tail anchors coarse_gaps")):
+    """``ops`` over the anchored range [ref_start, ref_end); hyp_head/hyp_tail
+    unaligned hypothesis keys before the first / after the last anchor."""
+
+    __slots__ = ()
+
+
+def _al_ngrams(words: list[str], n: int) -> dict[tuple[str, ...], int]:
+    """n-gram -> position, only for n-grams that occur exactly once."""
+    seen: dict[tuple[str, ...], int] = {}
+    dup: set[tuple[str, ...]] = set()
+    for i in range(len(words) - n + 1):
+        g = tuple(words[i:i + n])
+        if g in seen:
+            dup.add(g)
+        else:
+            seen[g] = i
+    for g in dup:
+        del seen[g]
+    return seen
+
+
+def _al_lis(pairs: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    """Longest chain strictly increasing in both coordinates (pairs sorted by h)."""
+    tails: list[int] = []
+    tail_idx: list[int] = []
+    prev = [-1] * len(pairs)
+    for i, (_, r) in enumerate(pairs):
+        k = bisect.bisect_left(tails, r)
+        if k == len(tails):
+            tails.append(r)
+            tail_idx.append(i)
+        else:
+            tails[k] = r
+            tail_idx[k] = i
+        prev[i] = tail_idx[k - 1] if k else -1
+    out = []
+    i = tail_idx[-1] if tail_idx else -1
+    while i >= 0:
+        out.append(pairs[i])
+        i = prev[i]
+    return out[::-1]
+
+
+def _al_main_run(chain: list[tuple[int, int]], slack: int = 300,
+                 min_run: int = 8) -> list[tuple[int, int]]:
+    """Drop chance anchors far from the rest: split the chain where the
+    reference jumps much further than the hypothesis, keep the largest run plus
+    every run of at least ``min_run`` anchors (a second long run is the text
+    resuming after a skipped passage, whose words then align as deletions)."""
+    if not chain:
+        return chain
+    runs: list[list[tuple[int, int]]] = [[chain[0]]]
+    for prev, cur in itertools.pairwise(chain):
+        dh, dr = cur[0] - prev[0], cur[1] - prev[1]
+        if abs(dr - dh) > max(slack, dh):
+            runs.append([])
+        runs[-1].append(cur)
+    main = max(runs, key=len)
+    return [a for run in runs if run is main or len(run) >= min_run for a in run]
+
+
+def _al_levenshtein_ops(ref: list[str], hyp: list[str], r0: int = 0, h0: int = 0) -> list[_AlOp]:
+    """Exact word alignment (substitution preferred over del+ins on ties)."""
+    n, m = len(ref), len(hyp)
+    if n == 0:
+        return [_AlOp(_AL_INS, None, h0 + j) for j in range(m)]
+    if m == 0:
+        return [_AlOp(_AL_DEL, r0 + i, None) for i in range(n)]
+    if n * m > _AL_MAX_GAP_CELLS:
+        k = min(n, m)
+        ops = [_AlOp(_AL_OK if ref[i] == hyp[i] else _AL_SUB, r0 + i, h0 + i) for i in range(k)]
+        ops += [_AlOp(_AL_DEL, r0 + i, None) for i in range(k, n)]
+        ops += [_AlOp(_AL_INS, None, h0 + j) for j in range(k, m)]
+        return ops
+    prev_row = list(range(m + 1))
+    rows = [prev_row]
+    for i in range(1, n + 1):
+        row = [i] + [0] * m
+        ri = ref[i - 1]
+        for j in range(1, m + 1):
+            row[j] = min(prev_row[j - 1] + (ri != hyp[j - 1]), prev_row[j] + 1, row[j - 1] + 1)
+        rows.append(row)
+        prev_row = row
+    ops: list[_AlOp] = []
+    i, j = n, m
+    while i > 0 or j > 0:
+        if i > 0 and j > 0 and rows[i][j] == rows[i - 1][j - 1] + (ref[i - 1] != hyp[j - 1]):
+            ops.append(_AlOp(_AL_OK if ref[i - 1] == hyp[j - 1] else _AL_SUB, r0 + i - 1, h0 + j - 1))
+            i, j = i - 1, j - 1
+        elif i > 0 and rows[i][j] == rows[i - 1][j] + 1:
+            ops.append(_AlOp(_AL_DEL, r0 + i - 1, None))
+            i -= 1
+        else:
+            ops.append(_AlOp(_AL_INS, None, h0 + j - 1))
+            j -= 1
+    return ops[::-1]
+
+
+def _al_align(ref: list[str], hyp: list[str], n: int = 4) -> _Alignment:
+    """Locate ``hyp`` inside ``ref`` (anchors: n-grams unique in both, chained
+    by LIS) and align it word by word between the anchors."""
+    if not hyp:
+        return _Alignment([], 0, 0, 0, 0, 0, 0)
+    rg = _al_ngrams(ref, n)
+    hg = _al_ngrams(hyp, n)
+    pairs = sorted((h, rg[g]) for g, h in hg.items() if g in rg)
+    chain = _al_main_run(_al_lis(pairs))
+    if not chain:
+        return _Alignment([], 0, 0, len(hyp), 0, 0, 0)
+    matched: list[tuple[int, int]] = []
+    for h, r in chain:
+        for k in range(n):
+            if not matched or (h + k > matched[-1][0] and r + k > matched[-1][1]):
+                matched.append((h + k, r + k))
+    ops: list[_AlOp] = []
+    coarse = 0
+    for (h_a, r_a), (h_b, r_b) in itertools.pairwise(matched):
+        ops.append(_AlOp(_AL_OK, r_a, h_a))
+        gr, gh = ref[r_a + 1:r_b], hyp[h_a + 1:h_b]
+        if gr or gh:
+            if len(gr) * len(gh) > _AL_MAX_GAP_CELLS:
+                coarse += 1
+            ops.extend(_al_levenshtein_ops(gr, gh, r_a + 1, h_a + 1))
+    h_last, r_last = matched[-1]
+    ops.append(_AlOp(_AL_OK, r_last, h_last))
+    return _Alignment(ops, matched[0][1], r_last + 1, matched[0][0], len(hyp) - h_last - 1,
+                      len(chain), coarse)
+
+
+def _al_miss_runs(ops: list[_AlOp], count_sub: bool) -> list[tuple[int, int]]:
+    """``(start, end)`` of each run of consecutive reference words in ``ops``
+    that are deleted, or with ``count_sub`` deleted or substituted."""
+    out: list[tuple[int, int]] = []
+    start = end = -1
+    for op in ops:
+        if op.kind == _AL_INS:
+            continue
+        if op.kind == _AL_DEL or (count_sub and op.kind == _AL_SUB):
+            if start < 0:
+                start = op.ref
+            end = op.ref + 1
+        elif start >= 0:
+            out.append((start, end))
+            start = -1
+    if start >= 0:
+        out.append((start, end))
+    return out
+
+
+def _al_dropped_spans(al: _Alignment, ref: list[str], hyp: list[str]) -> list[tuple[int, int]]:
+    """Every run of reference words the hypothesis is missing, as ``(start, end)``.
+
+    Inside the anchored range a run is consecutive deletions. Before the first
+    anchor and after the last, both sides are aligned word by word and a run is
+    consecutive reference words with no exact match; an edge where under half
+    the reference words match exactly is one run as a whole (invented text
+    pairs up common words by chance)."""
+    def edge(r0: int, r1: int, h0: int, h1: int) -> list[tuple[int, int]]:
+        ops = _al_levenshtein_ops(ref[r0:r1], hyp[h0:h1], r0, h0)
+        if 2 * sum(op.kind == _AL_OK for op in ops) < r1 - r0:
+            return [(r0, r1)] if r1 > r0 else []
+        return _al_miss_runs(ops, count_sub=True)
+
+    if not al.ops:
+        return edge(0, len(ref), 0, len(hyp))
+    h_end = len(hyp) - al.hyp_tail
+    return (edge(0, al.ref_start, 0, al.hyp_head) + _al_miss_runs(al.ops, count_sub=False)
+            + edge(al.ref_end, len(ref), h_end, len(hyp)))
+
+
+# ---------------------------------------------------------------------------
+# Nemotron drop guard (CONTRACT §2.22): detection, retries and fills.
+# ---------------------------------------------------------------------------
+
+GUARD_VERSION = "drop_guard@v1"
+_GUARD_TH: dict[str, float] = {
+    "drop_min": 5, "fill_min": 8, "diverge_min": 40, "insert_min": 15,
+    "ratio_lo": 0.97, "ratio_hi": 1.03, "ratio_slack": 40, "min_ref_words": 40,
+    "anchor_min": 0.5, "loop_n": 8, "loop_repeats": 3,
+    "rate_rel": 0.75, "echo_words": 30, "echo_share": 0.5,
+    "retry_pad": 10.0, "retry_max": 90.0, "snap": 20.0, "attempts": 3,
+    "clip_ratio_lo": 0.9, "clip_ratio_hi": 1.1, "clip_ratio_slack": 25,
+}
+_GUARD_WINDOW_KINDS = frozenset({"ratio", "unanchored", "loop", "rate", "echo"})
+
+
+class _GWord:
+    """One written word: its raw form, its normalised keys (``1893`` has three),
+    its reference-anchored time, its source (``n`` Nemotron, ``ref`` filled
+    from the reference) and, when filled, its index in the reference words."""
+
+    __slots__ = ("raw", "keys", "t", "src", "ref_i")
+
+    def __init__(self, raw: str, keys: list[str], t: float = math.nan, src: str = "n",
+                 ref_i: int = -1) -> None:
+        self.raw = raw
+        self.keys = keys
+        self.t = t
+        self.src = src
+        self.ref_i = ref_i
+
+
+def _g_words_of(text: str) -> list[_GWord]:
+    out: list[_GWord] = []
+    for raw, norm in _tn_tokenize(text):
+        if raw or not out:
+            out.append(_GWord(raw or norm, []))
+        out[-1].keys.append(_tn_name_key(norm))
+    return out
+
+
+class _GRef:
+    """The reference words ([word, start, end]) flattened to keys, each key with
+    its word's times. Parakeet's words are time-ordered, so `between` bisects
+    (with a linear scan for a reference that is not)."""
+
+    def __init__(self, words: list[list[Any]], keys: list[str] | None = None,
+                 s: list[float] | None = None, e: list[float] | None = None,
+                 word_of: list[int] | None = None) -> None:
+        self.words = words
+        self.keys = keys if keys is not None else []
+        self.s = s if s is not None else []
+        self.e = e if e is not None else []
+        self.word_of = word_of if word_of is not None else []
+        self._sorted: tuple[int, bool] | None = None  # (len(s) when checked, sorted?)
+
+    @classmethod
+    def build(cls, words: list[list[Any]]) -> "_GRef":
+        r = cls(words)
+        for i, (w, s, e) in enumerate(words):
+            for k in _tn_keys(str(w)):
+                r.keys.append(k)
+                r.s.append(float(s))
+                r.e.append(float(e))
+                r.word_of.append(i)
+        return r
+
+    def between(self, a: float, b: float) -> list[int]:
+        """Key indices whose word starts in [a, b)."""
+        s = self.s
+        if self._sorted is None or self._sorted[0] != len(s):
+            self._sorted = (len(s), all(x <= y for x, y in itertools.pairwise(s)))
+        if self._sorted[1]:
+            return list(range(bisect.bisect_left(s, a), bisect.bisect_left(s, b)))
+        return [i for i, t in enumerate(s) if a <= t < b]
+
+    def fill_words(self, a: float, b: float) -> list[_GWord]:
+        seen: list[_GWord] = []
+        for i, (w, s, _) in enumerate(self.words):
+            if a <= float(s) < b:
+                seen.append(_GWord(str(w), _tn_keys(str(w)), float(s), "ref", i))
+        return [w for w in seen if w.keys]
+
+
+def _g_flat(words: list[_GWord]) -> tuple[list[str], list[int]]:
+    keys: list[str] = []
+    owner: list[int] = []
+    for i, w in enumerate(words):
+        keys.extend(w.keys)
+        owner.extend([i] * len(w.keys))
+    return keys, owner
+
+
+def _g_full_ops(ref: list[str], hyp: list[str]) -> list[_AlOp]:
+    """``_al_align`` plus word-by-word alignment of the unanchored head and tail."""
+    al = _al_align(ref, hyp)
+    if not al.ops:
+        return _al_levenshtein_ops(ref, hyp)
+    h_end = len(hyp) - al.hyp_tail
+    return (_al_levenshtein_ops(ref[:al.ref_start], hyp[:al.hyp_head]) + al.ops
+            + _al_levenshtein_ops(ref[al.ref_end:], hyp[h_end:], al.ref_end, h_end))
+
+
+def _g_anchor_times(ops: list[_AlOp], ref: _GRef, n_hyp: int) -> list[float]:
+    """A time per hypothesis key: its reference word's start for a match or a
+    substitution; an insertion takes the previous matched time (the next one
+    before any match)."""
+    t: list[float] = [math.nan] * n_hyp
+    last = math.nan
+    for op in ops:
+        if op.kind in (_AL_OK, _AL_SUB):
+            last = ref.s[op.ref]
+            t[op.hyp] = last
+        elif op.kind == _AL_INS:
+            t[op.hyp] = last
+    nxt = math.nan
+    for i in range(n_hyp - 1, -1, -1):
+        if math.isnan(t[i]):
+            t[i] = nxt
+        else:
+            nxt = t[i]
+    return t
+
+
+def _g_stamp(words: list[_GWord], ref: _GRef, fallback: float = 0.0) -> list[_AlOp]:
+    """Align ``words`` to ``ref`` and set each word's time from its first key."""
+    keys, owner = _g_flat(words)
+    ops = _g_full_ops(ref.keys, keys)
+    times = _g_anchor_times(ops, ref, len(keys))
+    for w in words:
+        w.t = math.nan
+    for k, i in enumerate(owner):
+        if math.isnan(words[i].t):
+            words[i].t = times[k]
+    for w in words:
+        if math.isnan(w.t):
+            w.t = fallback
+    return ops
+
+
+class _GFlag:
+    """One guard finding: kind drop|diverge|insert|ratio|unanchored|loop|rate|echo
+    over [t0, t1]; ``words`` = reference words (drop/diverge) or Nemotron words
+    (insert); r0/r1 = the reference key range of a drop/diverge."""
+
+    __slots__ = ("kind", "t0", "t1", "words", "window", "detail", "r0", "r1")
+
+    def __init__(self, kind: str, t0: float, t1: float, words: int = 0,
+                 window: int | None = None, detail: str = "", r0: int = -1, r1: int = -1) -> None:
+        self.kind = kind
+        self.t0 = t0
+        self.t1 = t1
+        self.words = words
+        self.window = window
+        self.detail = detail
+        self.r0 = r0
+        self.r1 = r1
+
+    def as_dict(self) -> dict[str, Any]:
+        return {"kind": self.kind, "t0": round(self.t0, 2), "t1": round(self.t1, 2),
+                "words": self.words, "window": self.window, "detail": self.detail}
+
+
+def _g_is_ref_repeat(keys: list[str], a: int, b: int) -> bool:
+    """A reference run that repeats the words just before it (parakeet stutter)."""
+    n = b - a
+    return a - n >= 0 and keys[a - n:a] == keys[a:b]
+
+
+def _g_miss_spans(ops: list[_AlOp], ref: _GRef, hyp: list[str], th: dict[str, float]) -> list[_GFlag]:
+    """Drop flags: deleted runs (and unmatched edges), and long runs of reference
+    words with no exact match (invented text aligned as substitutions)."""
+    flags: list[_GFlag] = []
+    al = _al_align(ref.keys, hyp)
+    for a, b in _al_dropped_spans(al, ref.keys, hyp):
+        if b - a >= th["drop_min"] and not _g_is_ref_repeat(ref.keys, a, b):
+            flags.append(_GFlag("drop", ref.s[a], ref.e[b - 1], b - a, r0=a, r1=b))
+    start = -1
+    run = 0
+    covered = [(f.t0, f.t1) for f in flags]
+
+    def close(end: int) -> None:
+        if run >= th["diverge_min"]:
+            t0, t1 = ref.s[start], ref.e[end - 1]
+            if not any(c0 <= t0 and t1 <= c1 for c0, c1 in covered):
+                flags.append(_GFlag("diverge", t0, t1, run, r0=start, r1=end))
+
+    for op in ops:
+        if op.kind == _AL_INS:
+            continue
+        if op.kind == _AL_OK:
+            if start >= 0:
+                close(op.ref)
+            start, run = -1, 0
+        else:
+            if start < 0:
+                start = op.ref
+            run += 1
+    if start >= 0:
+        close(len(ref.keys))
+    return flags
+
+
+def _g_insert_spans(ops: list[_AlOp], ref: _GRef, th: dict[str, float]) -> list[_GFlag]:
+    flags: list[_GFlag] = []
+    run, t0 = 0, math.nan
+    last = ref.s[0] if ref.s else 0.0
+    for op in ops:
+        if op.kind == _AL_INS:
+            if not run:
+                t0 = last
+            run += 1
+            continue
+        if run >= th["insert_min"]:
+            flags.append(_GFlag("insert", t0, ref.s[op.ref], run))
+        run = 0
+        last = ref.e[op.ref]
+    if run >= th["insert_min"]:
+        flags.append(_GFlag("insert", t0, ref.e[-1] if ref.e else t0, run))
+    return flags
+
+
+def _g_has_loop(keys: list[str], ref_keys: list[str], n: int, repeats: int) -> str:
+    """An ``n``-gram written at least ``repeats`` times, more often than the
+    reference says it in the same span (a refrain the book repeats is no loop)."""
+    grams = collections.Counter(tuple(keys[i:i + n]) for i in range(len(keys) - n + 1))
+    if not grams:
+        return ""
+    g, c = grams.most_common(1)[0]
+    if c < repeats:
+        return ""
+    in_ref = sum(tuple(ref_keys[i:i + n]) == g for i in range(len(ref_keys) - n + 1))
+    return " ".join(g) if c > in_ref + 1 else ""
+
+
+def _g_term_keys(terms: list[str]) -> set[str]:
+    return {k for term in terms for k in _tn_keys(term)}
+
+
+def _g_letters(keys: list[str]) -> int:
+    return sum(len(k) for k in keys)
+
+
+def _g_off_ratio(hyp: list[str], ref: list[str], lo: float, hi: float, slack: float) -> bool:
+    """Hypothesis length outside lo-hi of the reference's, by at least ``slack`` letters."""
+    h, r = _g_letters(hyp), _g_letters(ref)
+    return (h < lo * r or h > hi * r) and abs(h - r) >= slack
+
+
+def _g_is_echo(head: list[str], ref_keys: list[str], tk: set[str], share: float) -> bool:
+    """Most of ``head`` is context-term words the reference does not say here."""
+    if not tk or len(head) < 10:
+        return False
+    said = set(ref_keys)
+    return sum(k in tk and k not in said for k in head) >= share * len(head)
+
+
+def _g_completion_rate(meta: dict[str, Any] | None, ref_words: int) -> float | None:
+    """Completion tokens per reference word (about 1.2-1.3 for a clean window)."""
+    usage = (meta or {}).get("usage") or {}
+    n = usage.get("completion_tokens") if isinstance(usage, dict) else None
+    if isinstance(n, bool) or not isinstance(n, (int, float)) or ref_words <= 0:
+        return None
+    return n / ref_words
+
+
+def _g_window_flags(ref: _GRef, wins: list[list[Any]], win_words: list[list[_GWord]],
+                    ops: list[_AlOp], owner: list[int], word_win: list[int],
+                    meta: list[dict[str, Any] | None], terms: list[str], th: dict[str, float],
+                    drops: list[_GFlag]) -> list[_GFlag]:
+    """Window failures. The length ratio counts the reference words of ``drops``
+    as present: a skip flagged on its own is retried on its own span and need
+    not send the whole window back."""
+    flags: list[_GFlag] = []
+    dropped = {j for f in drops if f.r0 >= 0 for j in range(f.r0, f.r1)}
+    ok_per_win = collections.Counter(word_win[owner[op.hyp]] for op in ops if op.kind == _AL_OK)
+    tk = _g_term_keys(terms)
+    spans = [ref.between(a, b) for a, b, *_ in wins]
+    n_refs = [len(idx) for idx in spans]
+    rates = [_g_completion_rate(m, n) for n, m in zip(n_refs, meta)]
+    big = [n >= th["min_ref_words"] for n in n_refs]
+    usable = [r for r, ok in zip(rates, big) if ok and r is not None]
+    median = statistics.median(usable) if usable else None
+    for i, ((a, b, *_), ws) in enumerate(zip(wins, win_words)):
+        n_ref = n_refs[i]
+        rk = [ref.keys[j] for j in spans[i]]
+        hk = [k for w in ws for k in w.keys]
+        why: list[tuple[str, str]] = []
+        if big[i]:
+            known = [ref.keys[j] for j in spans[i] if j in dropped]
+            if _g_off_ratio(hk + known, rk, th["ratio_lo"], th["ratio_hi"], th["ratio_slack"]):
+                why.append(("ratio", f"{len(hk)}/{n_ref} words, {_g_letters(hk)}/{_g_letters(rk)} letters"))
+            if ok_per_win[i] < th["anchor_min"] * n_ref:
+                why.append(("unanchored", f"{ok_per_win[i]}/{n_ref} matched"))
+            r = rates[i]
+            if r is not None and median and r < th["rate_rel"] * median:
+                why.append(("rate", f"{r:.2f} tokens/word (median {median:.2f})"))
+        loop = _g_has_loop(hk, rk, int(th["loop_n"]), int(th["loop_repeats"]))
+        if loop:
+            why.append(("loop", loop))
+        head = hk[:int(th["echo_words"])]
+        if _g_is_echo(head, rk, tk, th["echo_share"]):
+            why.append(("echo", " ".join(head[:12])))
+        for kind, detail in why:
+            flags.append(_GFlag(kind, a, b, n_ref, i, detail))
+    return flags
+
+
+def _g_plan_clips(spans: list[tuple[float, float]], silences: list[float], duration: float,
+                  th: dict[str, float]) -> list[tuple[float, float]]:
+    """Silence-cut clips of at most ``retry_max`` s covering every span plus
+    ``retry_pad``: a clip starts at the last silence up to ``snap`` s before the
+    padded span and ends at the first silence up to ``snap`` s after it; a span
+    too long for one clip is cut at the last silence past half of each clip.
+    Clips never overlap."""
+    pad, maxlen, snap = th["retry_pad"], th["retry_max"], th["snap"]
+    iv = sorted((max(0.0, a - pad), min(duration, b + pad)) for a, b in spans)
+    merged: list[list[float]] = []
+    for a, b in iv:
+        if merged and a <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], b)
+        else:
+            merged.append([a, b])
+    sil = sorted(silences)
+    out: list[tuple[float, float]] = []
+    for lo, hi in merged:
+        before = [s for s in sil if lo - snap <= s <= lo]
+        a = before[-1] if before else lo
+        if out:
+            a = max(a, out[-1][1])
+        while a < hi:
+            limit = min(duration, a + maxlen)
+            if hi <= limit:
+                after = [s for s in sil if hi <= s <= min(limit, hi + snap)]
+                b = after[0] if after else hi
+            else:
+                cut = [s for s in sil if a + maxlen / 2 < s <= limit]
+                b = cut[-1] if cut else limit
+            if b - a < 0.05:
+                break
+            out.append((round(a, 3), round(b, 3)))
+            a = b
+    return out
+
+
+def _g_check_clip(ref: _GRef, a: float, b: float, text: str, terms: list[str],
+                  th: dict[str, float]) -> tuple[bool, list[_GWord], list[str]]:
+    """Whether a retry of [a, b) is clean against the reference over the same span."""
+    idx = ref.between(a, b)
+    sub = _GRef(ref.words, [ref.keys[i] for i in idx], [ref.s[i] for i in idx],
+                [ref.e[i] for i in idx], [ref.word_of[i] for i in idx])
+    words = _g_words_of(text)
+    keys, _ = _g_flat(words)
+    ops = _g_stamp(words, sub, a)
+    why: list[str] = []
+    n = len(sub.keys)
+    for f in _g_miss_spans(ops, sub, keys, th):
+        # The cut sits in a pause, but a reference word can straddle it: allow
+        # a short miss at the very edge of the clip.
+        at_edge = f.r0 <= 1 or f.r1 >= n - 1
+        if f.words >= th["fill_min"] or not at_edge:
+            why.append(f"{f.kind} {f.words}")
+    if n and _g_off_ratio(keys, sub.keys, th["clip_ratio_lo"], th["clip_ratio_hi"],
+                          th["clip_ratio_slack"]):
+        why.append(f"ratio {len(keys)}/{n}")
+    if not n and len(keys) >= th["insert_min"]:
+        why.append(f"insert {len(keys)}")
+    if _g_has_loop(keys, sub.keys, int(th["loop_n"]), int(th["loop_repeats"])):
+        why.append("loop")
+    if _g_is_echo(keys[:int(th["echo_words"])], sub.keys, _g_term_keys(terms), th["echo_share"]):
+        why.append("echo")
+    return not why, words, why
+
+
+def _g_replace(cur: list[_GWord], a: float, b: float, new: list[_GWord]) -> list[_GWord]:
+    """``cur`` with every word anchored in [a, b) swapped for ``new``. The sort
+    is stable, so words sharing a time keep their order."""
+    keep = [w for w in cur if not a <= w.t < b]
+    return sorted(keep + new, key=lambda w: w.t)
+
+
+def _g_restamp(final: list[_GWord], ref: _GRef) -> None:
+    """Re-anchor Nemotron words after splicing; filled words keep their times."""
+    keep = {id(w): w.t for w in final if w.src == "ref"}
+    _g_stamp(final, ref)
+    for w in final:
+        if id(w) in keep:
+            w.t = keep[id(w)]
+    final.sort(key=lambda w: w.t)
+
+
+def _guard_track(ref_words: list[list[Any]], raw: dict[str, Any], terms: list[str],
+                 silences: list[float], duration: float, transcribe: Any | None,
+                 th: dict[str, float] | None = None) -> tuple[list[_GWord], dict[str, Any]]:
+    """Run the whole guard on one track: (final words, report).
+
+    ``raw`` = {"windows": [[a, b, text], ...], "window_meta": [{"usage": ...}|None, ...]};
+    ``transcribe(a, b, attempt)`` returns the text of audio [a, b) for retry
+    ``attempt`` (0-based), or None for no retries. A failed retry request is a
+    failed try, never a failed track — except a lost claim, which stops it."""
+    th = {**_GUARD_TH, **(th or {})}
+    ref = _GRef.build(ref_words)
+    wins = raw.get("windows") or [[0.0, duration, raw.get("text", "")]]
+    meta = raw.get("window_meta") or [None] * len(wins)
+    win_words = [_g_words_of(w[2]) for w in wins]
+    words: list[_GWord] = []
+    word_win: list[int] = []
+    for i, ws in enumerate(win_words):
+        words.extend(ws)
+        word_win.extend([i] * len(ws))
+    keys, owner = _g_flat(words)
+    ops = _g_stamp(words, ref)
+    drops = _g_miss_spans(ops, ref, keys, th)
+    flags = (drops + _g_insert_spans(ops, ref, th)
+             + _g_window_flags(ref, wins, win_words, ops, owner, word_win, meta, terms, th, drops))
+    flags.sort(key=lambda f: (f.t0, f.kind))
+
+    # 1. retry every flagged span on short clips
+    clips = _g_plan_clips([(f.t0, f.t1) for f in flags], silences, duration, th)
+    clip_rows: list[dict[str, Any]] = []
+    accepted: list[tuple[float, float, list[_GWord]]] = []
+    retry_wall = 0.0
+    for a, b in clips:
+        causes = sorted({f.kind for f in flags if f.t0 < b and f.t1 >= a})
+        row: dict[str, Any] = {"a": a, "b": b, "causes": causes, "tries": [], "result": "not_tried"}
+        if transcribe is not None:
+            row["result"] = "failed"
+            for attempt in range(int(th["attempts"])):
+                t = time.perf_counter()
+                try:
+                    text = transcribe(a, b, attempt)
+                    ok, new, why = _g_check_clip(ref, a, b, text, terms, th)
+                except _ClaimLost:
+                    raise
+                except Exception as exc:  # noqa: BLE001 — a failed request is a failed try
+                    ok, new, why = False, [], [_report_text(f"error {type(exc).__name__}: {exc}", 200)]
+                wall = time.perf_counter() - t
+                retry_wall += wall
+                row["tries"].append({"attempt": attempt, "ok": ok, "why": why, "wall": round(wall, 2)})
+                if ok:
+                    row["result"] = "retry_ok"
+                    accepted.append((a, b, new))
+                    break
+        clip_rows.append(row)
+
+    final = list(words)
+    for a, b, new in accepted:
+        final = _g_replace(final, a, b, new)
+
+    # 2. fill: failed window clips whole, then every remaining long missing run
+    spans: list[dict[str, Any]] = []
+    for row in clip_rows:
+        if row["result"] == "retry_ok":
+            spans.append({"t0": row["a"], "t1": row["b"], "kinds": row["causes"], "action": "retry_ok"})
+        elif (_GUARD_WINDOW_KINDS | {"diverge"}) & set(row["causes"]):
+            fill = ref.fill_words(row["a"], row["b"])
+            final = _g_replace(final, row["a"], row["b"], fill)
+            spans.append({"t0": row["a"], "t1": row["b"], "kinds": row["causes"], "action": "filled",
+                          "ref_words": len(fill)})
+        elif "insert" in row["causes"]:
+            spans.append({"t0": row["a"], "t1": row["b"], "kinds": row["causes"], "action": "unverified"})
+    _g_restamp(final, ref)
+    fkeys, _ = _g_flat(final)
+    fops = _g_full_ops(ref.keys, fkeys)
+    for f in _g_miss_spans(fops, ref, fkeys, th):
+        if f.words >= th["fill_min"]:
+            a = ref.s[f.r0]
+            b = ref.s[f.r1] if f.r1 < len(ref.s) else math.inf
+            fill = ref.fill_words(a, b)
+            final = _g_replace(final, a, b, fill)
+            spans.append({"t0": round(a, 2), "t1": round(f.t1, 2), "kinds": [f.kind],
+                          "action": "filled", "ref_words": len(fill)})
+        else:
+            spans.append({"t0": round(f.t0, 2), "t1": round(f.t1, 2), "kinds": [f.kind],
+                          "action": "unresolved", "ref_words": f.words})
+
+    # 3. the residual check against the reference
+    fkeys, _ = _g_flat(final)
+    residual = [b - a for a, b in _al_dropped_spans(_al_align(ref.keys, fkeys), ref.keys, fkeys)]
+    inserts = _g_insert_spans(_g_full_ops(ref.keys, fkeys), ref, th)
+    tried = [r for r in clip_rows if r["tries"]]
+    report = {
+        "version": GUARD_VERSION,
+        "flags": [f.as_dict() for f in flags],
+        "clips": clip_rows,
+        "spans": spans,
+        "counts": {
+            "flags": len(flags),
+            "flags_by_kind": dict(collections.Counter(f.kind for f in flags)),
+            "clips": len(clip_rows), "tries": sum(len(r["tries"]) for r in clip_rows),
+            "retry_ok": sum(r["result"] == "retry_ok" for r in clip_rows),
+            "retry_failed": sum(r["result"] == "failed" for r in clip_rows),
+            "first_try_ok": sum(bool(r["tries"]) and r["tries"][0]["ok"] for r in clip_rows),
+            "fills": sum(s["action"] == "filled" for s in spans),
+            "unresolved": sum(s["action"] == "unresolved" for s in spans),
+            "unverified": sum(s["action"] == "unverified" for s in spans),
+        },
+        "filled_words": sum(1 for w in final if w.src == "ref"),
+        "words": len(final),
+        "ref_words": len(ref.words),
+        "retry_wall_sec": round(retry_wall, 2),
+        "retried_audio_sec": round(sum(r["b"] - r["a"] for r in tried), 1),
+        "residual": {"longest_run": max(residual, default=0),
+                     "runs_ge8": sum(n >= 8 for n in residual),
+                     "insert_runs": len(inserts),
+                     "longest_insert": max((f.words for f in inserts), default=0)},
+    }
+    return final, report
+
+
+def _g_word_rows(final: list[_GWord], ref: _GRef) -> list[list[Any]]:
+    """[word, start, end] (plus ``"ref"`` for filled words), times from the
+    reference: a matched or substituted word takes its reference word's start
+    and end, an inserted word sits between its neighbours, a filled word keeps
+    its reference word's times."""
+    keys, owner = _g_flat(final)
+    ops = _g_full_ops(ref.keys, keys)
+    se: list[list[float]] = [[math.nan, math.nan] for _ in final]
+    for op in ops:
+        if op.hyp is None or op.ref is None:
+            continue
+        w = se[owner[op.hyp]]
+        if math.isnan(w[0]):
+            w[0] = ref.s[op.ref]
+        w[1] = ref.e[op.ref]
+    for i, w in enumerate(final):
+        if w.src == "ref" and 0 <= w.ref_i < len(ref.words):
+            se[i] = [float(ref.words[w.ref_i][1]), float(ref.words[w.ref_i][2])]
+    prev_end = 0.0
+    nxt_start = [math.nan] * len(se)
+    upcoming = math.nan
+    for i in range(len(se) - 1, -1, -1):
+        nxt_start[i] = upcoming
+        if not math.isnan(se[i][0]):
+            upcoming = se[i][0]
+    for i in range(len(se)):
+        if math.isnan(se[i][0]):
+            nxt = nxt_start[i] if not math.isnan(nxt_start[i]) else prev_end
+            se[i] = [prev_end, max(prev_end, nxt)]
+        prev_end = se[i][1]
+    return [[w.raw, round(s, 3), round(e, 3), *(["ref"] if w.src == "ref" else [])]
+            for w, (s, e) in zip(final, se)]
+
+
+# ---------------------------------------------------------------------------
+# Nemotron pass (CONTRACT §2.22): server, requests, provider
+# ---------------------------------------------------------------------------
+
+_NEMOTRON_MODEL_SHA256: str | None = None  # sha256 of ASR_NEMOTRON_MODEL_FILE, set by load()
+_NEMOTRON_PAUSE_SECONDS = 0.3     # a gap between reference words this long is a pause
+_NEMOTRON_RETRY_ATTEMPTS = 2      # request tries per guard retry clip (the bench's)
+_NEMOTRON_STOP_TIMEOUT_SECONDS = 30.0
+_NEMOTRON_PROBE_TIMEOUT_SECONDS = 5.0
+_NEMOTRON_ERROR_MAX = 500
+
+
+def _nemotron_opener() -> urllib.request.OpenerDirector:
+    """urllib opener for the nemo-speech server: no environment proxies (the
+    server is local) and no redirects."""
+    return urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+
+
+def _nemotron_deadline(audio_seconds: float, timeout: float | None = None) -> float:
+    """Seconds one nemo-speech request may take before it is abandoned and sent
+    again: ASR_NEMOTRON_REQUEST_TIMEOUT_SECONDS when > 0, else 30 s + 0.1 × the
+    request's seconds of audio (about ten times the latency measured on
+    desktop-2 — 1.3 s for 120 s, 3.4 s for 300 s, 14 s for 1,200 s — plus slack
+    for a busy server)."""
+    if timeout is None:
+        timeout = ASR_NEMOTRON_REQUEST_TIMEOUT
+    if timeout and timeout > 0:
+        return float(timeout)
+    return 30.0 + 0.1 * audio_seconds
+
+
+def _nemotron_post(opener: Any, url: str, body: dict[str, Any], deadline: float,
+                   attempts: int) -> dict[str, Any]:
+    """POST *body* and return the JSON reply. A request with no reply after
+    *deadline* seconds (or a dropped connection) is abandoned and sent again,
+    *attempts* times in all; an HTTP error status is not resent."""
+    data = json.dumps(body).encode("utf-8")
+    attempts = max(1, int(attempts))
+    for attempt in range(1, attempts + 1):
+        req = urllib.request.Request(url, data=data, method="POST",
+                                     headers={"Content-Type": "application/json"})
+        try:
+            with opener.open(req, timeout=deadline) as resp:
+                raw = resp.read()
+        except urllib.error.HTTPError as exc:
+            detail = _api_error_text(exc.read() if exc.fp is not None else b"")
+            raise RuntimeError(f"nemo-speech HTTP {exc.code}: {detail}") from None
+        except (TimeoutError, urllib.error.URLError, ConnectionError, http.client.HTTPException) as exc:
+            log.warning("nemo-speech request failed (%s), deadline %.0f s, attempt %d/%d",
+                        exc, deadline, attempt, attempts)
+            if attempt == attempts:
+                raise RuntimeError(f"nemo-speech: no reply in {attempts} attempt(s): {exc}") from None
+            continue
+        try:
+            reply = json.loads(raw)
+        except ValueError:
+            raise RuntimeError("nemo-speech returned a reply that is not JSON") from None
+        if not isinstance(reply, dict):
+            raise RuntimeError("nemo-speech returned a reply that is not a JSON object")
+        return reply
+    raise AssertionError("unreachable")
+
+
+def _nemotron_parse_reply(reply: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+    """A chat.completion → (text, meta{finish_reason, usage}). The reply's word
+    timestamps are not used (they drift on long windows)."""
+    try:
+        choice = reply["choices"][0]
+        content = choice["message"]["content"]
+    except (KeyError, IndexError, TypeError):
+        raise RuntimeError("nemo-speech reply has no choices[0].message.content") from None
+    if not isinstance(content, str):
+        raise RuntimeError("nemo-speech reply content is not a string")
+    usage = reply.get("usage")
+    return content.strip(), {"finish_reason": choice.get("finish_reason"),
+                             "usage": usage if isinstance(usage, dict) else None}
+
+
+def _nemotron_prompt(terms: list[str]) -> str:
+    """The instruction plus the lexicon's terms, whole and in claim order."""
+    return NEMOTRON_INSTRUCTION + (f" Context terms: {', '.join(terms)}." if terms else "")
+
+
+class _NemotronClient:
+    """One nemo-speech server's /v1/chat/completions, for one model id."""
+
+    def __init__(self, base_url: str, model_id: str, opener: Any | None = None) -> None:
+        self.url = base_url.rstrip("/") + "/v1/chat/completions"
+        self.model_id = model_id
+        self.opener = opener or _nemotron_opener()
+
+    def request_body(self, wav: bytes, terms: list[str], temperature: float | None = None,
+                     seed: int | None = None) -> dict[str, Any]:
+        body: dict[str, Any] = {
+            "model": self.model_id, "language": TRANSCRIPT_LANGUAGE,
+            "timestamp_granularities": ["word"],
+            "messages": [{"role": "user", "content": [
+                {"type": "text", "text": _nemotron_prompt(terms)},
+                {"type": "input_audio", "input_audio": {
+                    "data": base64.b64encode(wav).decode("ascii"), "format": "wav"}}]}],
+        }
+        if temperature is not None:
+            body["temperature"] = temperature
+        if seed is not None:
+            body["seed"] = seed
+        return body
+
+    def transcribe(self, wav: bytes, audio_seconds: float, terms: list[str], *,
+                   temperature: float | None = None, seed: int | None = None,
+                   attempts: int | None = None) -> tuple[str, dict[str, Any]]:
+        body = self.request_body(wav, terms, temperature, seed)
+        reply = _nemotron_post(self.opener, self.url, body, _nemotron_deadline(audio_seconds),
+                               ASR_NEMOTRON_REQUEST_ATTEMPTS if attempts is None else attempts)
+        return _nemotron_parse_reply(reply)
+
+
+def _nemotron_model_id(base_url: str, opener: Any, timeout: float) -> str:
+    """The first model id GET /v1/models lists (a required request field)."""
+    with opener.open(base_url.rstrip("/") + "/v1/models", timeout=timeout) as resp:
+        doc = json.loads(resp.read())
+    try:
+        model_id = doc["data"][0]["id"]
+    except (KeyError, IndexError, TypeError):
+        raise RuntimeError("nemo-speech /v1/models lists no model") from None
+    if not isinstance(model_id, str) or not model_id:
+        raise RuntimeError("nemo-speech /v1/models lists no model id")
+    return model_id
+
+
+def _nemotron_answers(base_url: str, opener: Any) -> bool:
+    """Whether anything answers HTTP at *base_url* (any status counts)."""
+    try:
+        with opener.open(base_url.rstrip("/") + "/v1/models",
+                         timeout=_NEMOTRON_PROBE_TIMEOUT_SECONDS):
+            return True
+    except urllib.error.HTTPError:
+        return True
+    except (OSError, http.client.HTTPException, ValueError):
+        return False
+
+
+def _windows_kill_on_close_job(proc: Any) -> Any:
+    """Put *proc* in a Windows job object that kills it when the last handle to
+    the job closes — i.e. when the runner process ends, however it ends — so a
+    stopped or crashed service never leaves the model on the GPU. Returns the
+    job handle (keep it open while the child runs), or None off Windows or on
+    any failure (logged; the runner still stops the child itself)."""
+    if os.name != "nt":
+        return None
+    try:
+        from ctypes import wintypes
+
+        class _BasicLimit(ctypes.Structure):
+            _fields_ = [("PerProcessUserTimeLimit", ctypes.c_int64),
+                        ("PerJobUserTimeLimit", ctypes.c_int64),
+                        ("LimitFlags", wintypes.DWORD),
+                        ("MinimumWorkingSetSize", ctypes.c_size_t),
+                        ("MaximumWorkingSetSize", ctypes.c_size_t),
+                        ("ActiveProcessLimit", wintypes.DWORD),
+                        ("Affinity", ctypes.c_size_t),
+                        ("PriorityClass", wintypes.DWORD),
+                        ("SchedulingClass", wintypes.DWORD)]
+
+        class _IoCounters(ctypes.Structure):
+            _fields_ = [(name, ctypes.c_uint64) for name in (
+                "ReadOperationCount", "WriteOperationCount", "OtherOperationCount",
+                "ReadTransferCount", "WriteTransferCount", "OtherTransferCount")]
+
+        class _ExtendedLimit(ctypes.Structure):
+            _fields_ = [("BasicLimitInformation", _BasicLimit),
+                        ("IoInfo", _IoCounters),
+                        ("ProcessMemoryLimit", ctypes.c_size_t),
+                        ("JobMemoryLimit", ctypes.c_size_t),
+                        ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                        ("PeakJobMemoryUsed", ctypes.c_size_t)]
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)  # type: ignore[attr-defined]
+        kernel32.CreateJobObjectW.restype = wintypes.HANDLE
+        kernel32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+        kernel32.SetInformationJobObject.restype = wintypes.BOOL
+        kernel32.SetInformationJobObject.argtypes = [
+            wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+        kernel32.AssignProcessToJobObject.restype = wintypes.BOOL
+        kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+
+        job = kernel32.CreateJobObjectW(None, None)
+        if not job:
+            raise OSError(ctypes.get_last_error(), "CreateJobObjectW failed")  # type: ignore[attr-defined]
+        info = _ExtendedLimit()
+        info.BasicLimitInformation.LimitFlags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        ok = kernel32.SetInformationJobObject(job, 9, ctypes.byref(info), ctypes.sizeof(info))
+        if ok:  # 9 = JobObjectExtendedLimitInformation
+            ok = kernel32.AssignProcessToJobObject(job, int(proc._handle))
+        if not ok:
+            err = ctypes.get_last_error()  # type: ignore[attr-defined]
+            kernel32.CloseHandle(job)
+            raise OSError(err, "could not put the server in a kill-on-close job object")
+        return (kernel32, job)
+    except Exception as exc:  # noqa: BLE001 — best-effort; stop() still ends the child
+        log.warning("nemo-speech server not tied to the runner's lifetime: %s", exc)
+        return None
+
+
+class _NemotronServer:
+    """The nemo-speech server for one Nemotron pass.
+
+    Managed (ASR_NEMOTRON_SERVER_CMD set): `session()` refuses to start when
+    something already answers at the URL, runs *before_start* (park parakeet),
+    starts the server, waits for GET /v1/models, yields (model id, start
+    seconds), then stops the server and runs *after_stop* (unpark parakeet).
+    Unmanaged: `session()` only asks the running server for its model id.
+    """
+
+    def __init__(self, base_url: str, cmd: list[str] | None, start_timeout: float,
+                 opener: Any | None = None, popen: Any = subprocess.Popen,
+                 log_path: Path | None = None, poll_seconds: float = 1.0) -> None:
+        self.base_url = base_url
+        self.cmd = cmd
+        self.start_timeout = start_timeout
+        self.opener = opener or _nemotron_opener()
+        self._popen = popen
+        self.log_path = log_path or (RUNNER_TMP_DIR / "nemo-speech-serve.log")
+        self.poll_seconds = poll_seconds
+        self._proc: Any = None
+        self._log: Any = None
+        self._job: Any = None
+
+    @property
+    def managed(self) -> bool:
+        return self.cmd is not None
+
+    @property
+    def running(self) -> bool:
+        return self._proc is not None
+
+    @contextlib.contextmanager
+    def session(self, before_start: Any = None, after_stop: Any = None) -> Any:
+        if not self.managed:
+            yield _nemotron_model_id(self.base_url, self.opener, 30.0), None
+            return
+        if _nemotron_answers(self.base_url, self.opener):
+            raise RuntimeError(
+                "something already answers at ASR_NEMOTRON_URL; not starting a second "
+                "nemo-speech server (an unknown process may hold the GPU)"
+            )
+        try:
+            if before_start is not None:
+                before_start()
+            started = time.monotonic()
+            model_id = self._start()
+            yield model_id, round(time.monotonic() - started, 1)
+        finally:
+            try:
+                self.stop()
+            finally:
+                if after_stop is not None:
+                    after_stop()
+
+    def _start(self) -> str:
+        assert self.cmd is not None
+        log.info("Starting nemo-speech server: %s", self.cmd[0])
+        self._log = open(self.log_path, "wb")  # noqa: SIM115 — closed in stop()
+        kwargs: dict[str, Any] = {"stdin": subprocess.DEVNULL, "stdout": self._log,
+                                  "stderr": subprocess.STDOUT}
+        if os.name == "nt":
+            # Its own process group: the service's console stop events are the
+            # runner's to handle (it stops the server itself).
+            kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        try:
+            self._proc = self._popen(self.cmd, **kwargs)
+        except BaseException:
+            self._log.close()
+            self._log = None
+            raise
+        self._job = _windows_kill_on_close_job(self._proc)
+        deadline = time.monotonic() + self.start_timeout
+        while True:
+            code = self._proc.poll()
+            if code is not None:
+                raise RuntimeError(f"nemo-speech server exited with code {code} while loading "
+                                   f"(see {self.log_path})")
+            try:
+                model_id = _nemotron_model_id(self.base_url, self.opener,
+                                              _NEMOTRON_PROBE_TIMEOUT_SECONDS)
+            except (OSError, http.client.HTTPException, ValueError, RuntimeError):
+                model_id = None
+            if model_id:
+                log.info("nemo-speech server ready (model id %s)", model_id)
+                return model_id
+            if time.monotonic() >= deadline:
+                raise RuntimeError(
+                    f"nemo-speech server did not answer within {self.start_timeout:.0f} s "
+                    f"(see {self.log_path})"
+                )
+            time.sleep(self.poll_seconds)
+
+    def stop(self) -> None:
+        """Stop a managed server (terminate, then kill after 30 s). Idempotent."""
+        proc, self._proc = self._proc, None
+        try:
+            if proc is not None and proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=_NEMOTRON_STOP_TIMEOUT_SECONDS)
+                except subprocess.TimeoutExpired:
+                    log.warning("nemo-speech server ignored terminate; killing it")
+                    proc.kill()
+                    proc.wait(timeout=_NEMOTRON_STOP_TIMEOUT_SECONDS)
+            if proc is not None:
+                log.info("nemo-speech server stopped")
+        finally:
+            if self._job is not None:
+                kernel32, handle = self._job
+                self._job = None
+                kernel32.CloseHandle(handle)
+            if self._log is not None:
+                self._log.close()
+                self._log = None
+
+
+def _reference_words(segments: list[dict[str, Any]]) -> list[list[Any]]:
+    """The parakeet transcript's words as [word, start, end], in time order."""
+    rows = [[w.get("word", ""), float(w.get("start", 0.0)), float(w.get("end", 0.0))]
+            for seg in segments for w in seg.get("words", []) or []]
+    rows.sort(key=lambda r: (r[1], r[2]))
+    return rows
+
+
+def _reference_pauses(ref_words: list[list[Any]], min_gap: float = _NEMOTRON_PAUSE_SECONDS) -> list[float]:
+    """Midpoints of the gaps of at least *min_gap* seconds between consecutive
+    reference words: where windows and retry clips are cut."""
+    out: list[float] = []
+    for (_, _, end), (_, start, _) in itertools.pairwise(ref_words):
+        if start - end >= min_gap:
+            out.append(round((end + start) / 2, 3))
+    return out
+
+
+def _plan_windows(duration: float, pauses: list[float], window: float) -> list[tuple[float, float]]:
+    """Cut [0, duration] into windows of at most *window* s, each at the last
+    pause past half the window, else hard at the limit."""
+    cuts: list[tuple[float, float]] = []
+    start = 0.0
+    sil = sorted(pauses)
+    while duration - start > window:
+        limit = start + window
+        best = None
+        for s in sil:
+            if s <= start + window / 2:
+                continue
+            if s > limit:
+                break
+            best = s
+        end = best if best is not None else limit
+        cuts.append((start, end))
+        start = end
+    cuts.append((start, duration))
+    return [(round(a, 3), round(b, 3)) for a, b in cuts if b - a > 0.05]
+
+
+def _wav_slice(path: Path, a: float, b: float) -> bytes:
+    """[a, b) of a 16-bit WAV file as a standalone WAV (bytes). Opens its own
+    reader, so concurrent calls are safe."""
+    with wave.open(str(path), "rb") as src:
+        rate = src.getframerate()
+        first = max(0, int(a * rate))
+        count = max(0, min(src.getnframes(), int(b * rate)) - first)
+        src.setpos(min(first, src.getnframes()))
+        frames = src.readframes(count)
+        buf = io.BytesIO()
+        with wave.open(buf, "wb") as dst:
+            dst.setnchannels(src.getnchannels())
+            dst.setsampwidth(src.getsampwidth())
+            dst.setframerate(rate)
+            dst.writeframes(frames)
+    return buf.getvalue()
+
+
+def _check_job_interrupts() -> None:
+    """Between Nemotron request batches and retries: stop on a lost claim
+    (_ClaimLost) or a closed GPU park gate (_YieldInterrupt)."""
+    ctx = _active_job
+    if ctx is not None and ctx.claim_lost.is_set():
+        raise _ClaimLost(f"job {ctx.job_id} is no longer claimed by {RUNNER_IDENTITY}")
+    _maybe_yield_mid_job()
+
+
+def _nemotron_asr_params() -> dict[str, Any]:
+    """The Nemotron transcript's asr recipe params (CONTRACT §1.9, §2.22):
+    configuration only, with parakeet's params as the reference's."""
+    return {
+        "backend": "nemotron-guard",
+        "instruction": NEMOTRON_INSTRUCTION,
+        "context_terms": "lexicon",
+        "window_seconds": ASR_NEMOTRON_WINDOW_SECONDS,
+        "decode": "greedy",
+        "guard": {"version": GUARD_VERSION, "thresholds": dict(_GUARD_TH)},
+        "segment_gap_seconds": SEGMENT_GAP_SECONDS,
+        "segment_max_seconds": SEGMENT_MAX_SECONDS,
+        "segment_max_words": SEGMENT_MAX_WORDS,
+        "language": TRANSCRIPT_LANGUAGE,
+        "reference_model": ASR_MODEL_ID,
+        "reference": _asr_params(),
+    }
+
+
+def _guard_fallback(reason: str, error: str | None = None) -> dict[str, Any]:
+    out: dict[str, Any] = {"outcome": "fallback", "version": GUARD_VERSION, "reason": reason}
+    if error is not None:
+        out["error"] = _report_text(error, _NEMOTRON_ERROR_MAX)
+    return out
+
+
+class NemotronGuardProvider(ASRProvider):
+    """
+    ASR_NEMOTRON_ENABLED (CONTRACT §2.22): parakeet first — its transcript is
+    the reference and the fallback — then, for a job with a lexicon, Nemotron
+    3.5 Transcribe through nemo-speech, repaired by the drop guard. Any error in
+    the Nemotron pass falls back to the parakeet transcript; a shutdown, a GPU
+    yield or a lost claim stop it like any job.
+    """
+
+    def __init__(self, reference: ASRProvider, server: _NemotronServer | None = None,
+                 client_factory: Any = None) -> None:
+        self._ref = reference
+        self._server = server or _NemotronServer(
+            ASR_NEMOTRON_URL, ASR_NEMOTRON_SERVER_CMD, ASR_NEMOTRON_SERVER_START_TIMEOUT)
+        self._client_factory = client_factory or (
+            lambda model_id: _NemotronClient(ASR_NEMOTRON_URL, model_id))
+
+    def load(self) -> None:
+        self._ref.load()
+        global _NEMOTRON_MODEL_SHA256
+        if ASR_NEMOTRON_MODEL_FILE is not None:
+            try:
+                _NEMOTRON_MODEL_SHA256 = _file_sha256(ASR_NEMOTRON_MODEL_FILE)
+                log.info("Nemotron model %s sha256=%s", ASR_NEMOTRON_MODEL_FILE.name,
+                         _NEMOTRON_MODEL_SHA256)
+            except OSError as exc:
+                log.warning("cannot hash ASR_NEMOTRON_MODEL_FILE: %s", exc)
+        log.info("Nemotron pass on: url=%s managed=%s window=%.0f s concurrency=%d",
+                 ASR_NEMOTRON_URL, self._server.managed, ASR_NEMOTRON_WINDOW_SECONDS,
+                 ASR_NEMOTRON_CONCURRENCY)
+
+    def capabilities(self) -> set[str]:
+        # "biasing": main() reads the claim's lexicon for every job.
+        return self._ref.capabilities() | {"biasing"}
+
+    def park(self) -> None:
+        self._server.stop()
+        self._ref.park()
+
+    def unpark(self) -> None:
+        self._ref.unpark()
+
+    def transcribe(
+        self,
+        audio_path: Path,
+        bias_terms: list[str] | None = None,
+        bias_source: str | None = None,
+    ) -> dict[str, Any]:
+        reference = self._ref.transcribe(audio_path, bias_terms=bias_terms, bias_source=bias_source)
+        terms = list(bias_terms or []) if bias_source == BIAS_SOURCE_LEXICON else []
+        if not terms:
+            log.info("No lexicon for this job — keeping the parakeet transcript")
+            return {**reference, "asr_guard": _guard_fallback("no_lexicon")}
+        try:
+            return self._nemotron(audio_path, reference, terms)
+        except _ClaimLost:
+            raise
+        except Exception as exc:  # noqa: BLE001 — the Nemotron pass never fails a job
+            message = _redact(f"{type(exc).__name__}: {exc}")
+            log.warning("Nemotron pass failed, keeping the parakeet transcript: %s", message,
+                        exc_info=True)
+            return {**reference, "asr_guard": _guard_fallback("error", message)}
+
+    def _nemotron(self, audio_path: Path, reference: dict[str, Any],
+                  terms: list[str]) -> dict[str, Any]:
+        duration = float(reference["duration_seconds"])
+        ref_words = _reference_words(reference["segments"])
+        pauses = _reference_pauses(ref_words)
+        windows = _plan_windows(duration, pauses, ASR_NEMOTRON_WINDOW_SECONDS)
+        log.info("Nemotron pass: %d window(s), %d lexicon term(s)", len(windows), len(terms))
+        mono = _with_retries("nemotron downmix", _to_mono_wav, audio_path, duration)
+        try:
+            with self._server.session(self._ref.park, self._ref.unpark) as (model_id, start_sec):
+                client = self._client_factory(model_id)
+                started = time.monotonic()
+                texts, meta = self._transcribe_windows(client, mono, windows, terms)
+                nemotron_wall = time.monotonic() - started
+
+                def retry(a: float, b: float, attempt: int) -> str:
+                    _check_job_interrupts()
+                    text, _ = client.transcribe(
+                        _wav_slice(mono, a, b), b - a, terms,
+                        temperature=None if attempt == 0 else 0.2,
+                        seed=None if attempt == 0 else attempt,
+                        attempts=_NEMOTRON_RETRY_ATTEMPTS)
+                    return text
+
+                raw = {"windows": [[a, b, t] for (a, b), t in zip(windows, texts)],
+                       "window_meta": meta}
+                final, report = _guard_track(ref_words, raw, terms, pauses, duration, retry)
+        finally:
+            try:
+                os.unlink(mono)
+            except OSError:
+                pass
+        rows = _g_word_rows(final, _GRef.build(ref_words))
+        words: list[dict[str, Any]] = []
+        for row in rows:
+            word = {"word": row[0], "start": row[1], "end": row[2], "score": None, "speaker": None}
+            if len(row) > 3:
+                word["src"] = "ref"
+            words.append(word)
+        segments = _words_to_segments(words, [None] * len(words))
+        raw_text = " ".join(seg["text"].strip() for seg in segments)
+        report.update({"outcome": "nemotron", "windows": len(windows),
+                       "nemotron_wall_sec": round(nemotron_wall, 2),
+                       "server_start_sec": start_sec})
+        c = report["counts"]
+        log.info("Guard: %d flag(s), %d clip(s), %d retried ok, %d fill(s) (%d words), "
+                 "residual longest %d", c["flags"], c["clips"], c["retry_ok"], c["fills"],
+                 report["filled_words"], report["residual"]["longest_run"])
+        return {
+            **reference,
+            "speaker_count": None,
+            "segments": segments,
+            "raw_text": raw_text,
+            "transcribe_finished_at": datetime.now(timezone.utc),
+            "chunked": len(windows) > 1,
+            "n_windows": len(windows),
+            "char_count": len(raw_text),
+            "word_count": sum(len(seg["words"]) for seg in segments),
+            "segment_count": len(segments),
+            "asr_family": "nemotron-transcribe",
+            "asr_runtime": "nemo-speech.cpp",
+            "caps_applied": {
+                "word_timestamps": bool(words),
+                "context_biasing": True,
+                "diarization": False,
+                "confidence_scores": False,
+                "language_detection": False,
+            },
+            "caps_requested": {"word_timestamps": True, "context_biasing": True},
+            "caps_skipped_reason": None,
+            "mean_word_confidence": None,
+            "model_name": ASR_NEMOTRON_MODEL,
+            "asr_model": ASR_NEMOTRON_MODEL,
+            "asr_model_sha256": _NEMOTRON_MODEL_SHA256,
+            "asr_params": _nemotron_asr_params(),
+            "compute_type": None,
+            "asr_guard": report,
+        }
+
+    def _transcribe_windows(self, client: _NemotronClient, mono: Path,
+                            windows: list[tuple[float, float]],
+                            terms: list[str]) -> tuple[list[str], list[dict[str, Any]]]:
+        """Every window through the server, ASR_NEMOTRON_CONCURRENCY at a time;
+        the job's interrupts are checked between batches. A window that fails
+        every try raises (the pass falls back)."""
+        def one(span: tuple[float, float]) -> tuple[str, dict[str, Any]]:
+            a, b = span
+            return client.transcribe(_wav_slice(mono, a, b), b - a, terms)
+
+        texts: list[str] = []
+        meta: list[dict[str, Any]] = []
+        size = max(1, ASR_NEMOTRON_CONCURRENCY)
+        pool = concurrent.futures.ThreadPoolExecutor(max_workers=size,
+                                                     thread_name_prefix="nemotron")
+        try:
+            for i in range(0, len(windows), size):
+                _check_job_interrupts()
+                futures = [pool.submit(one, span) for span in windows[i:i + size]]
+                for fut in futures:
+                    text, m = fut.result()
+                    texts.append(text)
+                    meta.append(m)
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
+        return texts, meta
+
+
+# ---------------------------------------------------------------------------
 # Provider factory
 # ---------------------------------------------------------------------------
 
@@ -4745,11 +6357,17 @@ def _make_provider(backend: str) -> ASRProvider:
     Currently supported:
         "nemo-parakeet"  — NeMoParakeetProvider (default)
 
+    With ASR_NEMOTRON_ENABLED the provider is wrapped in NemotronGuardProvider
+    (CONTRACT §2.22); off, the plain provider is returned.
+
     Raises ValueError for unrecognised backend names so a misconfigured
     ASR_BACKEND env var fails loudly at startup rather than silently.
     """
     if backend == "nemo-parakeet":
-        return NeMoParakeetProvider()
+        provider: ASRProvider = NeMoParakeetProvider()
+        if ASR_NEMOTRON_ENABLED:
+            return NemotronGuardProvider(provider)
+        return provider
     raise ValueError(
         f"Unknown ASR_BACKEND {backend!r}. Supported: 'nemo-parakeet'"
     )
@@ -4942,11 +6560,12 @@ def main() -> None:
         # The book's lexicon and bias_terms rode with the claim response: the
         # lexicon's asr_terms when it has one, else the bias_terms. Best-effort:
         # missing or unusable terms mean the job proceeds without biasing.
-        # With ASR_BIASING_ENABLED off nothing is read and lexicon_id stays None.
+        # With ASR_BIASING_ENABLED and ASR_NEMOTRON_ENABLED off nothing is read
+        # and lexicon_id stays None.
         bias_terms: list[str] | None = None
         lexicon_id: int | None = None
         bias_source: str | None = None
-        if ASR_BIASING_ENABLED and "biasing" in provider.capabilities():
+        if (ASR_BIASING_ENABLED or ASR_NEMOTRON_ENABLED) and "biasing" in provider.capabilities():
             try:
                 bias_terms, lexicon_id, bias_source = _job_bias(conn, file_path)
             except Exception:  # the terms must never fail or stall the job

@@ -117,9 +117,58 @@ from the claim (CONTRACT §2.21 "How the runner uses it"):
   `transcripts.lexicon_id` when it is one of the book's lexicons (an older
   one, regenerated mid-job, is kept and counts as stale).
 - **The gate.** The self-report on every heartbeat carries `appliesLexicons`
-  (= `ASR_BIASING_ENABLED`). The server counts a book whose transcripts predate
+  (= `ASR_BIASING_ENABLED` or `ASR_NEMOTRON_ENABLED`). The server counts a book whose transcripts predate
   its lexicon as a `redo` only while a runner reporting `true` was seen in the
   last 7 days; otherwise it is `not_applied` (CONTRACT §2.21 "Coverage").
+
+## Nemotron with the drop guard (`ASR_NEMOTRON_ENABLED`)
+
+Off by default; off, no Nemotron code runs and the runner's requests are
+byte-identical to a runner without it (`test_runner.py`
+`NemotronFlagOffParityTests`). On (CONTRACT §2.22), every job runs parakeet
+first, exactly as today: its transcript is the reference and the fallback.
+Then, for a job whose claim carries a lexicon, a second pass:
+
+1. The file is downmixed once to 16 kHz mono and cut into windows of at most
+   `ASR_NEMOTRON_WINDOW_SECONDS` (300) at the reference's pauses.
+2. Each window goes to NeMo-Speech.cpp's `nemo-speech serve`
+   (`POST /v1/chat/completions`) with the prompt "Transcribe with punctuation
+   and capitalization. Context terms: <the lexicon's asrTerms, whole>." —
+   `ASR_NEMOTRON_CONCURRENCY` (4) at a time, each with a per-request deadline
+   (`30 + 0.1 ×` its seconds of audio) after which it is sent again.
+3. The **drop guard** (a port of the bench's `guard.py`) aligns Nemotron's
+   text to parakeet's, flags skipped passages, loops, invented or cut-short
+   windows and term-list echoes, retries each flagged span on a clip of at
+   most 90 s (greedy, then two sampled tries) and fills what is still missing
+   from parakeet's words, marked `"src": "ref"`. Every word's times come from
+   parakeet's.
+4. `complete` carries the Nemotron transcript, the lexicon's id and the
+   guard's report as `metrics.asrGuard` (`run_metrics.asr_guard`).
+
+A book without a lexicon keeps its parakeet transcript (`asrGuard.reason`
+`no_lexicon`): Nemotron passed Gate 0 only with one, and the book stays a
+lexicon `redo` until it has one. Any error in the pass (server will not start,
+a window fails every try) is logged and the job completes with parakeet's
+transcript (`reason` `error`); a shutdown, GPU yield or lost claim stop it like
+any job.
+
+**GPU.** Nemotron NVFP4 needs the whole 32 GB card. With
+`ASR_NEMOTRON_SERVER_CMD` (a JSON argv array) the runner parks parakeet to
+host RAM, starts the server for the pass, waits for `GET /v1/models`, and
+stops it after (on Windows inside a kill-on-close job object, so the service
+dying never strands it on the GPU); each pass pays one model load (19–33 s
+measured). Unset, the runner uses a server someone else keeps up at
+`ASR_NEMOTRON_URL` and parks nothing. It refuses to start a server when
+something already answers at the URL. Output: `<RUNNER_TMP_DIR>/nemo-speech-serve.log`.
+
+Deployment example (desktop-2):
+
+```text
+ASR_MODEL=nvidia/parakeet-tdt-1.1b
+ASR_NEMOTRON_ENABLED=true
+ASR_NEMOTRON_SERVER_CMD=["C:\\Program Files\\earmark-asr\\nemo-speech\\bin\\nemo-speech.exe","serve","--asr-model","C:\\ProgramData\\earmark-asr\\models\\NVIDIA-Nemotron-3.5-Transcribe-30B-A4B-NVFP4.gguf","--host","127.0.0.1","--port","8080"]
+ASR_NEMOTRON_MODEL_FILE=C:\ProgramData\earmark-asr\models\NVIDIA-Nemotron-3.5-Transcribe-30B-A4B-NVFP4.gguf
+```
 
 ## Failures, retries and resume
 
