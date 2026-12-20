@@ -205,10 +205,42 @@ Rules:
   `runner/resegment.py` — a workstation tool, not part of the runner service: it
   connects to Postgres itself via `DATABASE_URL` (its own `psycopg2` dependency,
   `runner/requirements-resegment.txt`) and re-derives segments from the already-stored words
-  with no re-transcription — followed by `earmark requeue --reembed "" --yes` to
-  rebuild chunks. Before segmenting, the runner normalizes the word stream
-  (sorts by start time, drops overlapping-window duplicate boundary words), so a
-  segment is always monotonic (`end >= start`) even though long-audio ASR
+  with no re-transcription. It is a dry run in a read-only session unless
+  `--apply`, which requires `--backup-dir` (each row's old `segments` and
+  `raw_text` are saved there before the update). A row is rewritten when its
+  content changes — the `(word, start, end, src)` of every word, segment by segment
+  (`src` is the Nemotron guard's `"ref"` marker, carried through when present) —
+  not when its segment count does, so a removed window-seam duplicate is written
+  even when the segment count stays the same (jedwards1230/earmark#265). When a
+  row's words change, its `raw_text` is rebuilt the way the runner builds it
+  (segment texts joined by single spaces), but only when the stored `raw_text`
+  is exactly that form of the old segments; any other form is kept and
+  reported. It leaves a row alone, and reports it, when re-segmenting could
+  lose something: a segment with `text` but no `words` (its text would be
+  dropped) or whose `text` is not the join of its `words`, an empty result,
+  or accepted/applied findings (re-checked in the `UPDATE` itself) — the re-embed
+  changes the row's chunk text, so the overlay retires those corrections as
+  `stale` (`chunk_changed`, terminal) and re-anchoring does not restore
+  decided findings (§2.17); `--allow-decided` overrides that hold. It also holds
+  a row when the re-embed would build fewer chunks and a `proposed` finding is
+  addressed to the dropped tail: the prune moves it to `stale` (terminal) and
+  `earmark reanchor` reads only proposed and unanchorable findings, so it would
+  be lost. The new chunk count comes from the Go chunker: `--emit-segments FILE`
+  writes each changed row's new segments, `earmark chunk-count` (stdin JSONL,
+  no database, `CHUNK_SIZE` else 512) counts their chunks, and `--chunk-counts
+  FILE` feeds those counts back; without them the hold uses a lower bound (the
+  chunk holding the first changed segment survives), which holds more rows but
+  never fewer. Both holds are re-checked in the `UPDATE` itself (`held_at_write`).
+  If the `UPDATE` raises, the backup is deleted only when the row is confirmed
+  not to hold the new segments; otherwise it is kept and its path printed.
+  Afterwards each rewritten file needs
+  `earmark requeue --reembed "<file path>" --yes` to rebuild its chunks and
+  `earmark reanchor --book "<file path>" --yes` to re-anchor its proposed
+  findings (decided ones are held above, tail ones never written).
+  Before segmenting, the runner normalizes the word stream (sorts by start
+  time; drops a word that repeats the previous one at an overlapping timestamp,
+  or exactly — same text, start and end, which covers zero-length repeats), so
+  a segment is always monotonic (`end >= start`) even though long-audio ASR
   emits overlapping inference windows whose stored `words[]` are not globally
   ordered.
 

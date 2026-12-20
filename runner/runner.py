@@ -4079,7 +4079,10 @@ def _normalize_words(
 
     We sort by (start, end), keeping word_speakers aligned, then drop a word when
     it repeats the previous token at an overlapping timestamp (same word text,
-    starting before the previous word ended). A legitimately repeated word
+    starting before the previous word ended), or when it is an exact repeat of
+    the previous word (same text, start and end). The second rule catches
+    zero-length duplicates (start == end), which the overlap test misses because
+    start < prev.end is false for them. A legitimately repeated word
     ("very very") starts after the previous one ends, so it is kept.
     """
     if not words:
@@ -4094,8 +4097,11 @@ def _normalize_words(
         w = words[i]
         if out_words:
             prev = out_words[-1]
-            if w["word"] == prev["word"] and w["start"] < prev["end"]:
-                continue  # overlapping-window duplicate
+            if w["word"] == prev["word"] and (
+                w["start"] < prev["end"]
+                or (w["start"] == prev["start"] and w["end"] == prev["end"])
+            ):
+                continue  # overlapping-window or exact (zero-length) duplicate
         out_words.append(w)
         out_speakers.append(word_speakers[i] if i < len(word_speakers) else None)
     return out_words, out_speakers
@@ -4201,15 +4207,18 @@ def resegment_existing(
     words: list[dict[str, Any]] = []
     for seg in segments:
         for w in seg.get("words") or []:
-            words.append(
-                {
-                    "word": w.get("word", ""),
-                    "start": float(w.get("start", 0.0)),
-                    "end": float(w.get("end", 0.0)),
-                    "score": w.get("score"),
-                    "speaker": w.get("speaker"),
-                }
-            )
+            word = {
+                "word": w.get("word", ""),
+                "start": float(w.get("start", 0.0)),
+                "end": float(w.get("end", 0.0)),
+                "score": w.get("score"),
+                "speaker": w.get("speaker"),
+            }
+            # The Nemotron guard marks words filled from the parakeet
+            # reference (src="ref"); keep that marker, only when present.
+            if "src" in w:
+                word["src"] = w["src"]
+            words.append(word)
     word_speakers: list[str | None] = [w["speaker"] for w in words]
     return _words_to_segments(words, word_speakers)
 
