@@ -6035,6 +6035,53 @@ class GuardTrackTests(unittest.TestCase):
         self.assertEqual(rep["counts"]["unverified"], 1)
         self.assertEqual(len(final), 416, "kept: it may be speech parakeet missed")
 
+    def seam_duplicate(self, shift: float) -> list[list[Any]]:
+        """The reference with words 100-133 said again right after themselves,
+        ``shift`` s earlier than the first time (worm-ouroboros-24 at 600 s:
+        parakeet repeated a 34-word passage with identical timestamps)."""
+        again = [[w, round(s - shift, 3), round(e - shift, 3)] for w, s, e in self.ref[100:134]]
+        return self.ref[:134] + again + self.ref[134:]
+
+    def test_reference_seam_duplicate_is_collapsed_not_a_drop(self) -> None:
+        for shift in (0.0, 0.05):  # identical, then overlapping, timestamps
+            with self.subTest(shift=shift):
+                ref = self.seam_duplicate(shift)
+                raw = {"windows": [[0.0, self.duration, _text(self.ref)]], "window_meta": [None]}
+                final, rep = runner._guard_track(ref, raw, [], self.pauses, self.duration, None)
+                self.assertEqual(rep["counts"]["flags"], 0, rep["flags"])
+                self.assertEqual(rep["counts"]["ref_duplicates"], 34)
+                self.assertEqual(rep["ref_words"], 400)
+                self.assertEqual([w.raw for w in final], [r[0] for r in self.ref])
+                rows = runner._g_word_rows(final, runner._GRef.build(ref))
+                self.assertEqual(rows, [[w, s, e] for w, s, e in self.ref])
+
+    def test_dedupe_keeps_words_the_book_repeats(self) -> None:
+        rows = [["the", 0.0, 0.2], ["end", 0.3, 0.6], ["the", 0.7, 0.9], ["end", 1.0, 1.3],
+                ["the", 1.3, 1.5]]
+        self.assertEqual(runner._g_dedupe_ref(rows), (rows, 0), "touching is not overlapping")
+        self.assertEqual(runner._g_dedupe_ref(rows + [["the", 0.7, 0.9], ["The", 1.2, 1.4]]),
+                         (rows, 2))
+        self.assertEqual(runner._g_dedupe_ref([["a", 1.0, 1.0], ["a", 1.0, 1.0]]),
+                         ([["a", 1.0, 1.0]], 1), "zero-length words at one instant")
+
+    def test_inverted_fill_span_is_skipped_and_counted(self) -> None:
+        # The repeat sits 0.35 s earlier: no overlap, so it survives the dedupe
+        # and the reference runs backwards. The missing run's next word starts
+        # before its first, so there is no span to fill from.
+        ref = self.seam_duplicate(0.35)
+        raw = {"windows": [[0.0, self.duration, _text(self.ref)]], "window_meta": [None]}
+        with self.assertLogs(runner.log, "WARNING") as logs:
+            final, rep = runner._guard_track(ref, raw, [], self.pauses, self.duration, None)
+        self.assertEqual(rep["counts"]["ref_duplicates"], 0)
+        self.assertEqual(rep["counts"]["flags_by_kind"], {"drop": 1})
+        self.assertEqual(rep["counts"]["skipped_invalid_span"], 1)
+        self.assertEqual(rep["counts"]["fills"], 0)
+        self.assertEqual([s["action"] for s in rep["spans"]], ["skipped_invalid_span"])
+        self.assertEqual(rep["spans"][0]["ref_words"], 34)
+        self.assertEqual(rep["filled_words"], 0)
+        self.assertEqual(len(final), 400, "Nemotron's words untouched")
+        self.assertIn("empty fill span", logs.output[0])
+
     def test_rate_rule_uses_the_median(self) -> None:
         wins = [[0.0, 50.0], [50.0, 100.0], [100.0, 150.0], [150.0, self.duration]]
         raw = {"windows": [[a, b, _text(_between(self.ref, a, b))] for a, b in wins],

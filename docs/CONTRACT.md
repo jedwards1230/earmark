@@ -7994,6 +7994,12 @@ that one file). Alignment is on normalised keys — lowercase, accents folded,
 numbers and `mr`/`mrs`/`dr`/`st` spelt out, possessive `'s` dropped — so
 casing, punctuation and name spellings never count as differences.
 
+Before aligning, the guard drops every reference word that an earlier kept
+word with the same keys overlaps in time, or starts at the same instant. Two
+spoken words never share time, so such a word is the reference repeating
+itself (a window-seam duplicate in a stored parakeet transcript), not speech;
+kept, it would read as a Nemotron `drop`. The count is `counts.ref_duplicates`.
+
 | Flag | Rule (thresholds of `drop_guard@v1`) |
 |---|---|
 | `drop` | ≥ 5 consecutive reference words missing, the reference words before the first and after the last anchor included; a run that repeats the reference words just before it (a parakeet stutter) is ignored |
@@ -8016,7 +8022,10 @@ from the reference when a window rule or `diverge` flagged it; then every
 missing run of ≥ 8 reference words still left is filled. A missing run of
 5–7 words is left as Nemotron wrote it (`unresolved`); an `insert` that
 survived its retries is kept (`unverified`: speech parakeet may have missed
-under music).
+under music). A missing run whose fill span is empty — the reference word
+after it starts no later than its first, which only a reference out of time
+order produces — is not filled: it is logged at WARNING and recorded as
+`skipped_invalid_span`.
 
 **Output.** Every word's times come from the reference alignment: a matched or
 substituted word takes its reference word's start and end, an inserted word
@@ -8050,10 +8059,11 @@ completes carries one object:
 - `outcome` `nemotron`: `version`, `windows`, `flags` (each `{kind, t0, t1,
   words, window, detail}`), `clips` (each `{a, b, causes, tries[{attempt, ok,
   why, wall}], result}`), `spans` (each `{t0, t1, kinds, action, ref_words}`
-  with `action` `retry_ok` / `filled` / `unresolved` / `unverified`), `counts`
-  (`flags`, `flags_by_kind`, `clips`, `tries`, `retry_ok`, `retry_failed`,
-  `first_try_ok`, `fills`, `unresolved`, `unverified`), `filled_words`,
-  `words`, `ref_words`, `residual` (`longest_run`, `runs_ge8`,
+  with `action` `retry_ok` / `filled` / `unresolved` / `unverified` /
+  `skipped_invalid_span`), `counts` (`flags`, `flags_by_kind`, `clips`,
+  `tries`, `retry_ok`, `retry_failed`, `first_try_ok`, `fills`, `unresolved`,
+  `unverified`, `skipped_invalid_span`, `ref_duplicates`), `filled_words`,
+  `words`, `ref_words` (after the duplicates are dropped), `residual` (`longest_run`, `runs_ge8`,
   `insert_runs`, `longest_insert`), `retry_wall_sec`, `retried_audio_sec`,
   `nemotron_wall_sec`, `server_start_sec` (null when unmanaged).
 - `outcome` `fallback`: `version`, `reason` (`no_lexicon` or `error`) and,

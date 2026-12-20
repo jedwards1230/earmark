@@ -5258,10 +5258,35 @@ def _g_words_of(text: str) -> list[_GWord]:
     return out
 
 
+def _g_dedupe_ref(words: list[list[Any]]) -> tuple[list[list[Any]], int]:
+    """``words`` without the reference's repeats of itself: a word dropped when
+    an earlier kept word with the same keys overlaps it in time (or starts at
+    the same instant). Two spoken words never share time, so such a pair is a
+    seam duplicate in the reference — parakeet re-emitting a passage with the
+    same timestamps — not speech. Kept as the truth, it reads as a Nemotron
+    drop. Returns (kept words, words dropped)."""
+    seen: dict[tuple[str, ...], tuple[list[float], list[float]]] = {}
+    kept: list[list[Any]] = []
+    for row in words:
+        w, s, e = row[0], float(row[1]), float(row[2])
+        starts, ends = seen.setdefault(tuple(_tn_keys(str(w))), ([], []))
+        # Kept same-key intervals are disjoint, so the latest start before this
+        # word's end has the latest end of them: the only one that can overlap.
+        i = (bisect.bisect_left(starts, e) if e > s else bisect.bisect_right(starts, s)) - 1
+        if i >= 0 and (ends[i] > s or starts[i] == s):
+            continue
+        j = bisect.bisect_right(starts, s)
+        starts.insert(j, s)
+        ends.insert(j, e)
+        kept.append(row)
+    return kept, len(words) - len(kept)
+
+
 class _GRef:
     """The reference words ([word, start, end]) flattened to keys, each key with
-    its word's times. Parakeet's words are time-ordered, so `between` bisects
-    (with a linear scan for a reference that is not)."""
+    its word's times, after `_g_dedupe_ref` (``dropped`` counts what it took
+    out). Parakeet's words are time-ordered, so `between` bisects (with a
+    linear scan for a reference that is not)."""
 
     def __init__(self, words: list[list[Any]], keys: list[str] | None = None,
                  s: list[float] | None = None, e: list[float] | None = None,
@@ -5272,11 +5297,14 @@ class _GRef:
         self.e = e if e is not None else []
         self.word_of = word_of if word_of is not None else []
         self._sorted: tuple[int, bool] | None = None  # (len(s) when checked, sorted?)
+        self.dropped = 0
 
     @classmethod
     def build(cls, words: list[list[Any]]) -> "_GRef":
-        r = cls(words)
-        for i, (w, s, e) in enumerate(words):
+        kept, dropped = _g_dedupe_ref(words)
+        r = cls(kept)
+        r.dropped = dropped
+        for i, (w, s, e) in enumerate(kept):
             for k in _tn_keys(str(w)):
                 r.keys.append(k)
                 r.s.append(float(s))
@@ -5685,7 +5713,15 @@ def _guard_track(ref_words: list[list[Any]], raw: dict[str, Any], terms: list[st
         if f.words >= th["fill_min"]:
             a = ref.s[f.r0]
             b = ref.s[f.r1] if f.r1 < len(ref.s) else math.inf
-            fill = ref.fill_words(a, b)
+            fill = ref.fill_words(a, b) if b > a else []
+            if not fill:
+                # Only a reference out of time order gets here (the run's next
+                # word starts no later than its first): nothing to fill from.
+                log.warning("Guard: missing run of %d reference words at %.2f-%.2f s has an "
+                            "empty fill span (%.2f-%.2f s); skipped", f.words, f.t0, f.t1, a, b)
+                spans.append({"t0": round(f.t0, 2), "t1": round(f.t1, 2), "kinds": [f.kind],
+                              "action": "skipped_invalid_span", "ref_words": f.words})
+                continue
             final = _g_replace(final, a, b, fill)
             spans.append({"t0": round(a, 2), "t1": round(f.t1, 2), "kinds": [f.kind],
                           "action": "filled", "ref_words": len(fill)})
@@ -5713,6 +5749,8 @@ def _guard_track(ref_words: list[list[Any]], raw: dict[str, Any], terms: list[st
             "fills": sum(s["action"] == "filled" for s in spans),
             "unresolved": sum(s["action"] == "unresolved" for s in spans),
             "unverified": sum(s["action"] == "unverified" for s in spans),
+            "skipped_invalid_span": sum(s["action"] == "skipped_invalid_span" for s in spans),
+            "ref_duplicates": ref.dropped,
         },
         "filled_words": sum(1 for w in final if w.src == "ref"),
         "words": len(final),
