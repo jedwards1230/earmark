@@ -272,6 +272,8 @@ def main() -> int:
     if args.apply and not args.backup_dir:
         print("--apply requires --backup-dir", file=sys.stderr)
         return 2
+    if args.commit_every < 1:
+        ap.error("--commit-every must be at least 1")
     if args.backup_dir:
         os.makedirs(args.backup_dir, exist_ok=True)
 
