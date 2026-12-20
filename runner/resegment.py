@@ -42,11 +42,15 @@ exactly that form of the old segments; any other form is kept and reported
 
 Rows are left alone and reported when re-segmenting could lose something:
   held_textless  a segment has text but no words[] (its text would be dropped)
+  held_text_mismatch  a segment's text is not the join of its words (the
+                 runner never writes one; re-segmenting would replace that text)
   held_empty     the result would be empty (stored words[] missing)
   held_decided   the row has accepted/applied findings: the re-embed changes its
                  chunk text, which retires those corrections as stale
                  (chunk_changed, terminal) and reanchor does not restore them
                  (CONTRACT §2.17). --allow-decided writes them anyway.
+                 The UPDATE re-checks this, so a decision made mid-run holds
+                 the row too (held_decided_at_write).
 
 After --apply, rebuild the embedding chunks of the rewritten transcripts (Go
 service, in-cluster), then re-anchor their findings to the new chunks:
@@ -170,6 +174,22 @@ def textless_segments(segments: list[dict[str, Any]]) -> int:
     )
 
 
+def text_mismatch_segments(segments: list[dict[str, Any]]) -> int:
+    """Segments with words whose text is not the join of those words.
+
+    The runner builds a segment's text as its words joined by spaces, so a row
+    it produced never has one. Re-segmenting rebuilds text from words, so any
+    text the words do not say would be lost.
+    """
+    return sum(
+        1
+        for seg in segments
+        if seg.get("words")
+        and (seg.get("text") or "").strip()
+        != " ".join(w.get("word", "") for w in seg["words"]).strip()
+    )
+
+
 def resegment_row(
     segments: list[dict[str, Any]],
 ) -> tuple[str, list[dict[str, Any]] | None, dict[str, Any] | None]:
@@ -182,9 +202,13 @@ def resegment_row(
                          overwriting a non-empty transcript whose words[] are missing.
       "held_textless"  — a segment has text but no words, which re-segmenting
                          would drop; left for a human to look at.
+      "held_text_mismatch" — a segment's text is not the join of its words, so
+                         re-segmenting would replace it; left for a human too.
     """
     if textless_segments(segments):
         return "held_textless", None, None
+    if text_mismatch_segments(segments):
+        return "held_text_mismatch", None, None
     new_segments = runner.resegment_existing(segments)
     if not new_segments and segments:
         return "held_empty", None, None
@@ -307,10 +331,11 @@ def main() -> int:
         if status != "changed":
             seg_after += len(segments)
             held[status] = held.get(status, 0) + 1
-            if status == "held_textless":
+            if status in ("held_textless", "held_text_mismatch"):
                 print(
-                    f"WARNING {tid}: {textless_segments(segments)} segment(s) have "
-                    "text but no words; row left alone",
+                    f"WARNING {tid}: {status}: {textless_segments(segments)} segment(s) "
+                    f"with text but no words, {text_mismatch_segments(segments)} whose "
+                    "text is not their words; row left alone",
                     file=sys.stderr,
                 )
                 if report is not None:
@@ -400,16 +425,31 @@ def main() -> int:
             ) as f:
                 rcur.execute("SELECT raw_text FROM transcripts WHERE id = %s", (tid,))
                 json.dump({"id": tid, "segments": segments, "raw_text": rcur.fetchone()[0]}, f)
+            # Re-check at write time: a decision committed since the count
+            # above (e.g. a concurrent decide --yes) makes the UPDATE a no-op.
+            guard = (
+                ""
+                if args.allow_decided
+                else " AND NOT EXISTS (SELECT 1 FROM transcript_findings f "
+                "WHERE f.transcript_id = transcripts.id "
+                "AND f.patch_state IN ('accepted', 'applied'))"
+            )
             if new_raw_text is not None:
                 wcur.execute(
-                    "UPDATE transcripts SET segments = %s, raw_text = %s WHERE id = %s",
+                    "UPDATE transcripts SET segments = %s, raw_text = %s WHERE id = %s"
+                    + guard,
                     (json.dumps(new_segments), new_raw_text, tid),
                 )
             else:
                 wcur.execute(
-                    "UPDATE transcripts SET segments = %s WHERE id = %s",
+                    "UPDATE transcripts SET segments = %s WHERE id = %s" + guard,
                     (json.dumps(new_segments), tid),
                 )
+            if wcur.rowcount == 0:
+                held["held_decided_at_write"] = held.get("held_decided_at_write", 0) + 1
+                os.remove(os.path.join(args.backup_dir, f"{tid}.json"))
+                print(f"WARNING {tid}: decided since the dry check; not written", file=sys.stderr)
+                continue
             written += 1
             if written % args.commit_every == 0:
                 conn.commit()

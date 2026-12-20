@@ -2506,6 +2506,8 @@ class ResegmentBackfillTests(unittest.TestCase):
         stored = json.loads(json.dumps(clean))
         repeat = [dict(w) for w in stored[1]["words"][2:]]
         stored[1]["words"] = stored[1]["words"] + repeat
+        # The #88 backfill built text from those words, repeat included.
+        stored[1]["text"] = " ".join(w["word"] for w in stored[1]["words"])
 
         status, new_segments, stats = resegment.resegment_row(stored)
         self.assertEqual(status, "changed", "seam duplicate must be detected as changed")
@@ -2567,6 +2569,15 @@ class ResegmentBackfillTests(unittest.TestCase):
         self.assertEqual(status, "held_textless")
         self.assertIsNone(new_segments)
         self.assertEqual(resegment.textless_segments(stored), 1)
+
+    def test_text_not_matching_words_holds_the_row(self):
+        # A segment whose text says more than its words (e.g. a legacy NeMo
+        # window text) would have that text replaced: hold the row.
+        stored = json.loads(json.dumps(self._clean_segments()))
+        stored[1]["text"] = stored[1]["text"] + " and more"
+        self.assertEqual(resegment.resegment_row(stored)[0], "held_text_mismatch")
+        self.assertEqual(resegment.text_mismatch_segments(stored), 1)
+        self.assertEqual(resegment.text_mismatch_segments(self._clean_segments()), 0)
 
     def test_count_backsteps(self):
         self.assertEqual(resegment.count_backsteps(self._clean_segments()), 0)

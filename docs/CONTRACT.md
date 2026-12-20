@@ -216,7 +216,8 @@ Rules:
   is exactly that form of the old segments; any other form is kept and
   reported. It leaves a row alone, and reports it, when re-segmenting could
   lose something: a segment with `text` but no `words` (its text would be
-  dropped), an empty result, or accepted/applied findings — the re-embed
+  dropped) or whose `text` is not the join of its `words`, an empty result,
+  or accepted/applied findings (re-checked in the `UPDATE` itself) — the re-embed
   changes the row's chunk text, so the overlay retires those corrections as
   `stale` (`chunk_changed`, terminal) and re-anchoring does not restore
   decided findings (§2.17); `--allow-decided` overrides that last hold.

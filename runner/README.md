@@ -321,8 +321,9 @@ These rows are reported but never written:
 | `status` | Why |
 |---|---|
 | `held_textless` | a segment has `text` but no `words`; re-segmenting would drop its text |
+| `held_text_mismatch` | a segment's `text` is not the join of its `words` (the runner never writes one); re-segmenting would replace that text |
 | `held_empty` | the result would be empty (stored `words` missing) |
-| `held_decided` | accepted/applied findings: the re-embed retires them as `stale` (`chunk_changed`) and reanchor does not restore them (CONTRACT §2.17). `--allow-decided` writes the row anyway |
+| `held_decided` | accepted/applied findings: the re-embed retires them as `stale` (`chunk_changed`) and reanchor does not restore them (CONTRACT §2.17). `--allow-decided` writes the row anyway. The `UPDATE` re-checks this, so a decision made mid-run also holds the row (`held_decided_at_write`) |
 
 `--apply` saves each row's old `segments` and `raw_text` to
 `<backup-dir>/<id>.json` before updating it. Then, for each rewritten file:
