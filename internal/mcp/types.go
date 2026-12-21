@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -496,8 +497,10 @@ func formatSearchResultsOpts(results []db.SearchResultWithMetadata, kind searchK
 }
 
 // makeSnippet trims content to roughly max characters. For text search it centres
-// the window on the first case-insensitive occurrence of query; for semantic
-// search (or when query is absent / not found) it returns a leading window. It
+// the window on the first occurrence of query in content, matched the way the
+// search matched it (foldMatchRune: case, punctuation and apostrophes ignored);
+// for semantic search (or when query is absent / not found) it returns a
+// leading window. It
 // reports whether the content was actually shortened so the caller can append a
 // truncation marker. Trimming is rune-safe and snaps to surrounding spaces so
 // words aren't sliced mid-character/mid-word.
@@ -509,9 +512,7 @@ func makeSnippet(content, query string, max int, kind searchKind) (string, bool)
 
 	start := 0
 	if kind == searchText && query != "" {
-		if idx := strings.Index(strings.ToLower(content), strings.ToLower(query)); idx >= 0 {
-			// idx is a byte offset; convert to a rune offset, then centre the window.
-			matchRune := len([]rune(content[:idx]))
+		if matchRune := foldMatchRune(content, query); matchRune >= 0 {
 			start = matchRune - (max-len([]rune(query)))/2
 			if start < 0 {
 				start = 0
@@ -815,4 +816,26 @@ func compareSequence(a, b string) bool {
 		return af < bf
 	}
 	return a < b
+}
+
+// foldMatchRune returns the rune offset in content at which query occurs once
+// both are in search_fold's normal form (migration 00030, the text search's
+// substring match): apostrophes deleted, lowercased, every run of other
+// non-alphanumerics one space, trimmed. -1 when it does not occur or query folds
+// to nothing. It lets the snippet centre on a hit the database found by folding
+// — "blood as I was saying" in a chunk that reads "blood, as I was saying" —
+// where a plain case-insensitive search would miss it and fall back to the
+// chunk's start.
+func foldMatchRune(content, query string) int {
+	fq, _ := db.SearchFoldRunes(query)
+	if len(fq) == 0 {
+		return -1
+	}
+	fc, origin := db.SearchFoldRunes(content)
+	for i := 0; i+len(fq) <= len(fc); i++ {
+		if slices.Equal(fc[i:i+len(fq)], fq) {
+			return origin[i]
+		}
+	}
+	return -1
 }

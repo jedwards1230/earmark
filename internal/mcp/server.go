@@ -283,6 +283,9 @@ func NewMCPServer(database DBInterface, cfg *config.Config) *MCPServer {
 			"label, NOT a semantic-similarity score. " +
 			"Each structured hit carries the book's series[] as {name, sequence} entries (omitted when the " +
 			"book has no series metadata). " +
+			"Case, punctuation and apostrophes are ignored when matching, so a quote typed without its " +
+			"commas still finds it (\"blood as I was saying\" matches \"blood, as I was saying.\"; " +
+			"\"OBrien\" matches \"O'Brien\"). " +
 			"Use this for exact phrases or names; use semantic_search_audiobooks for conceptual queries.",
 		Annotations:  annotations,
 		InputSchema:  textSearchSchema(),

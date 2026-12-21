@@ -1182,3 +1182,39 @@ func TestRunMetricsASRGuardMigration(t *testing.T) {
 		}
 	}
 }
+
+// TestTextSearchFoldMigration pins 00030: the search_fold() normal form and its
+// trigram expression index, built under SHARE (search keeps reading) with no
+// table rewrite, and the exact expression the search SQL folds with — an index
+// on any other expression would never be used.
+func TestTextSearchFoldMigration(t *testing.T) {
+	b, err := migrationFiles.ReadFile("migrations/00030_text_search_fold.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawUp, rawDown, ok := strings.Cut(string(b), "-- +goose Down")
+	if !ok {
+		t.Fatal("no Down section")
+	}
+	up, down := norm(stripSQLComments(rawUp)), norm(stripSQLComments(rawDown))
+	if want := "SET LOCAL lock_timeout = '5s'; LOCK TABLE transcript_chunks IN SHARE MODE; " +
+		"CREATE FUNCTION search_fold(t TEXT) RETURNS TEXT LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE " +
+		"RETURN btrim(regexp_replace(lower(regexp_replace(t COLLATE \"und-x-icu\", '[''’‘ʼ]', '', 'g')), '[^[:alnum:]]+', ' ', 'g')); " +
+		"CREATE INDEX transcript_chunks_text_fold_trgm_idx ON transcript_chunks USING gin (search_fold(text) gin_trgm_ops);"; up != want {
+		t.Errorf("Up = %q\nwant %q", up, want)
+	}
+	if strings.Count(up, `COLLATE "und-x-icu"`) != 1 {
+		t.Error(`search_fold must fold under COLLATE "und-x-icu": lower() and [:alnum:] otherwise follow LC_CTYPE (ASCII only under C)`)
+	}
+	for _, bad := range []string{"EXCLUSIVE", "ALTER TABLE", "STORED"} {
+		if strings.Contains(up, bad) {
+			t.Errorf("Up must not contain %q: no rewrite of transcript_chunks, reads continue during the build", bad)
+		}
+	}
+	if want := "SET LOCAL lock_timeout = '5s'; DROP INDEX transcript_chunks_text_fold_trgm_idx; DROP FUNCTION search_fold(TEXT);"; down != want {
+		t.Errorf("Down = %q\nwant %q", down, want)
+	}
+	if !strings.Contains(resetSQL, "DROP FUNCTION IF EXISTS search_fold(TEXT)") {
+		t.Error("resetSQL must drop search_fold, or the re-migration's CREATE FUNCTION fails")
+	}
+}

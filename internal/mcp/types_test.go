@@ -194,6 +194,49 @@ func TestMakeSnippetKindGate(t *testing.T) {
 	}
 }
 
+// TestFoldMatchRune pins the Go copy of search_fold (migration 00030) used to
+// centre text-search snippets: it finds the query where the database's folded
+// substring match found it, and returns the offset in the ORIGINAL text.
+func TestFoldMatchRune(t *testing.T) {
+	for _, c := range []struct {
+		name, content, query string
+		want                 int
+	}{
+		{"exact", "say hello world", "hello", 4},
+		{"case", "Say HELLO world", "hello", 4},
+		{"comma inside the chunk's phrase", `"Well," she said, "it all comes down to blood, as I was saying."`, "blood as I was saying", 40},
+		{"punctuation typed in the query", "i solemnly swear that i am up to no good", "I solemnly swear, that I am up to no good!", 0},
+		{"curly apostrophe vs ASCII", "Mr. O’Brien left", "O'Brien", 4},
+		{"apostrophe omitted", "Mr. O’Brien left", "obrien", 4},
+		{"hyphen vs space", "took the Time-Turner, and", "time turner", 9},
+		{"multi-byte before the match", "Café — naïve, then the Time-Turner", "time turner", 23},
+		{"absent", "nothing to see", "blood", -1},
+		{"query folds to nothing", "a, b, c", "!!", -1},
+		{"no partial-word false hit across punctuation", "a-b", "ab", -1},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			if got := foldMatchRune(c.content, c.query); got != c.want {
+				t.Errorf("foldMatchRune(%q, %q) = %d, want %d", c.content, c.query, got, c.want)
+			}
+		})
+	}
+}
+
+// TestMakeSnippetCentresOnFoldedMatch: a text-search hit found only by folding
+// (the query has no comma, the chunk does) still gets a snippet centred on the
+// matched passage, not the chunk's opening.
+func TestMakeSnippetCentresOnFoldedMatch(t *testing.T) {
+	pad := strings.Repeat("the rain kept falling over the quiet village ", 6)
+	chunk := pad + `"Well," she said, "it all comes down to blood, as I was saying." ` + pad
+	snip, truncated := makeSnippet(chunk, "it all comes down to blood as I was saying", 120, searchText)
+	if !truncated {
+		t.Fatalf("snippet not truncated: %q", snip)
+	}
+	if !strings.Contains(snip, "it all comes down to blood, as I was saying") {
+		t.Errorf("snippet not centred on the folded match: %q", snip)
+	}
+}
+
 // TestFormatBookTree asserts the author-grouped list_books output groups the same
 // rows under their author with the same per-book metadata.
 func TestFormatBookTree(t *testing.T) {

@@ -34,8 +34,9 @@ version is in `goose_db_version`.
 | 26 | `00026_lexicon_coverage.sql` | `transcripts.lexicon_id` (→ `book_lexicons`, ON DELETE SET NULL; NULL = transcribed without a lexicon); `transcript_archive.lexicon_id`. Catalogue-only, locks held for milliseconds. Down refuses while a lexicon id is set unless `earmark.allow_data_loss = 'on'` (CONTRACT §2.21 "Coverage") |
 | 27 | `00027_transcripts_lexicon_coverage_idx.sql` | `transcripts_lexicon_coverage_idx (file_path COLLATE "C", lexicon_id)` for the coverage read, built under SHARE (reads continue) |
 | 28 | `00028_runner_reports_applies_lexicons.sql` | `runner_reports.applies_lexicons` (BOOLEAN, nullable: the runner's self-reported "applies lexicons" capability, the gate of the coverage `redo` state, CONTRACT §2.21). Catalogue-only ADD COLUMN; Down drops it unguarded (the next heartbeat re-sends every row) |
+| 30 | `00030_text_search_fold.sql` | `search_fold(TEXT)` (IMMUTABLE, under the ICU root collation: apostrophes deleted, lowercased, other non-alphanumeric runs → one space, trimmed) and the trigram expression index `transcript_chunks_text_fold_trgm_idx` on `search_fold(text)` for text search's folded substring match. Built under SHARE, no table rewrite (CONTRACT §1.8 has the cost); Down drops both |
 
-Versions not listed here (16, 18–21) are in CONTRACT §1.8's table.
+Versions not listed here (16, 18–21, 24, 29) are in CONTRACT §1.8's table.
 
 New schema = a new numbered file. Never edit a shipped migration. Run the
 Postgres proofs locally with:
@@ -206,6 +207,9 @@ CREATE INDEX transcript_chunks_embedding_idx
 CREATE INDEX transcript_chunks_file_path_idx ON transcript_chunks (file_path);
 CREATE INDEX transcript_chunks_text_trgm_idx
     ON transcript_chunks USING gin (text gin_trgm_ops);
+-- migration 30: text search's punctuation-folded substring match
+CREATE INDEX transcript_chunks_text_fold_trgm_idx
+    ON transcript_chunks USING gin (search_fold(text) gin_trgm_ops);
 ```
 
 **This table is a derived projection, not storage.** The worker regenerates
@@ -1106,13 +1110,38 @@ LIMIT $3;
 
 ### Full-text search (trigram)
 
+`textSearchSQL` (`db.TextSearch`; `textSearchInBookSQL` adds
+`file_path LIKE $3 ESCAPE '\'` to both arms). Two arms, as separate scans so
+each index recheck tests only its own condition; ranking is the raw-text
+trigram similarity, and the stored text is what is returned.
+
 ```sql
-SELECT c.id, c.text, c.file_path, c.chunk_index, c.start_sec, c.end_sec, c.speaker
+WITH hits AS (
+    SELECT id FROM transcript_chunks WHERE text % $1          -- transcript_chunks_text_trgm_idx
+    UNION
+    SELECT id FROM transcript_chunks
+     WHERE search_fold($1) <> ''
+       AND search_fold(text) LIKE '%' || search_fold($1) || '%'  -- transcript_chunks_text_fold_trgm_idx
+)
+SELECT c.id, c.text, c.file_path, c.chunk_index, c.start_sec, c.end_sec, c.speaker,
+       similarity(c.text, $1) AS similarity,
+       (SELECT COUNT(*) FROM transcript_chunks WHERE transcript_id = c.transcript_id) AS total_chunks
 FROM transcript_chunks c
-WHERE c.text ILIKE '%' || $1 || '%'
-ORDER BY c.chunk_index ASC
+JOIN hits h ON h.id = c.id
+ORDER BY similarity(c.text, $1) DESC, c.chunk_index ASC
 LIMIT $2;
 ```
+
+`search_fold` (migration 30) deletes apostrophes, lowercases, turns every run of
+other non-alphanumerics into one space and trims, so case and punctuation on
+either side do not stop a substring match (`blood as I was saying` matches
+`blood, as I was saying.`; `OBrien` matches `O’Brien`). It folds under
+`COLLATE "und-x-icu"`, so case and letters are Unicode's even on a cluster
+initdb'd `LC_CTYPE=C` (where plain `lower()` and `[:alnum:]` are ASCII only).
+`%`, `_` and `\` are punctuation to it: in a query they separate words, never
+act as wildcards. `db.SearchFoldRunes` is the Go copy the snippet centring uses;
+`TestIntegrationSearchFoldMatchesGo` pins the two together. pg_trgm's `%` already
+lowercases and splits words on non-alphanumerics, so that arm is not folded.
 
 ---
 
