@@ -8,7 +8,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"unicode"
 
 	mcp "github.com/modelcontextprotocol/go-sdk/mcp"
 
@@ -828,41 +827,15 @@ func compareSequence(a, b string) bool {
 // where a plain case-insensitive search would miss it and fall back to the
 // chunk's start.
 func foldMatchRune(content, query string) int {
-	fq, _ := foldRunes(query)
+	fq, _ := db.SearchFoldRunes(query)
 	if len(fq) == 0 {
 		return -1
 	}
-	fc, origin := foldRunes(content)
+	fc, origin := db.SearchFoldRunes(content)
 	for i := 0; i+len(fq) <= len(fc); i++ {
 		if slices.Equal(fc[i:i+len(fq)], fq) {
 			return origin[i]
 		}
 	}
 	return -1
-}
-
-// foldRunes is search_fold in Go: the folded runes, and for each the offset of
-// the rune in s it came from (a collapsed separator maps to its first rune).
-func foldRunes(s string) ([]rune, []int) {
-	in := []rune(s)
-	out := make([]rune, 0, len(in))
-	origin := make([]int, 0, len(in))
-	sep, sepAt := false, 0
-	for i, r := range in {
-		switch {
-		case r == '\'' || r == '\u2019' || r == '\u2018' || r == '\u02BC':
-			// Apostrophes are deleted, not separators: O'Brien == OBrien.
-		case unicode.IsLetter(r) || unicode.IsDigit(r):
-			if sep && len(out) > 0 {
-				out = append(out, ' ')
-				origin = append(origin, sepAt)
-			}
-			sep = false
-			out = append(out, unicode.ToLower(r))
-			origin = append(origin, i)
-		case !sep:
-			sep, sepAt = true, i
-		}
-	}
-	return out, origin
 }

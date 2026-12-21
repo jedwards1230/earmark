@@ -62,7 +62,7 @@ Unscoped: HNSW index. Scoped (`book` set): exact distance scan within the book's
 
 Trigram literal/keyword search. Hits are labelled **"ranked by trigram match"** — no similarity percentage (a similarity % would mislead on a literal match). Each structured hit carries the book's `series[]` (see [Series on results](#series-on-results)).
 
-Matching ignores case, punctuation and apostrophes on both sides: a chunk matches when it is trigram-similar to the query or contains it once both are folded (`blood as I was saying` finds `blood, as I was saying.`, `OBrien` finds `O’Brien`, `time turner` finds `Time-Turner`). A query of punctuation only matches nothing; `%` and `_` are literal characters. The hit text is returned as stored. CONTRACT §2.2.1.
+Matching ignores case, punctuation and apostrophes on both sides: a chunk matches when it is trigram-similar to the query or contains it once both are folded (`blood as I was saying` finds `blood, as I was saying.`, `OBrien` finds `O’Brien`, `time turner` finds `Time-Turner`). Letters and digits are Unicode's on any cluster locale (`ZOË` finds `zoë`). A query of punctuation only matches nothing; `%`, `_` and `\` are punctuation like any other, so they separate words (`bl__d` finds `bl-d`) and are never wildcards. The hit text is returned as stored. CONTRACT §2.2.1.
 
 | Parameter | Type | Default | Notes |
 |-----------|------|---------|-------|

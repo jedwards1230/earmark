@@ -34,7 +34,7 @@ version is in `goose_db_version`.
 | 26 | `00026_lexicon_coverage.sql` | `transcripts.lexicon_id` (→ `book_lexicons`, ON DELETE SET NULL; NULL = transcribed without a lexicon); `transcript_archive.lexicon_id`. Catalogue-only, locks held for milliseconds. Down refuses while a lexicon id is set unless `earmark.allow_data_loss = 'on'` (CONTRACT §2.21 "Coverage") |
 | 27 | `00027_transcripts_lexicon_coverage_idx.sql` | `transcripts_lexicon_coverage_idx (file_path COLLATE "C", lexicon_id)` for the coverage read, built under SHARE (reads continue) |
 | 28 | `00028_runner_reports_applies_lexicons.sql` | `runner_reports.applies_lexicons` (BOOLEAN, nullable: the runner's self-reported "applies lexicons" capability, the gate of the coverage `redo` state, CONTRACT §2.21). Catalogue-only ADD COLUMN; Down drops it unguarded (the next heartbeat re-sends every row) |
-| 30 | `00030_text_search_fold.sql` | `search_fold(TEXT)` (IMMUTABLE: apostrophes deleted, lowercased, other non-alphanumeric runs → one space, trimmed) and the trigram expression index `transcript_chunks_text_fold_trgm_idx` on `search_fold(text)` for text search's folded substring match. Built under SHARE, no table rewrite (CONTRACT §1.8 has the cost); Down drops both |
+| 30 | `00030_text_search_fold.sql` | `search_fold(TEXT)` (IMMUTABLE, under the ICU root collation: apostrophes deleted, lowercased, other non-alphanumeric runs → one space, trimmed) and the trigram expression index `transcript_chunks_text_fold_trgm_idx` on `search_fold(text)` for text search's folded substring match. Built under SHARE, no table rewrite (CONTRACT §1.8 has the cost); Down drops both |
 
 Versions not listed here (16, 18–21, 24, 29) are in CONTRACT §1.8's table.
 
@@ -1135,7 +1135,12 @@ LIMIT $2;
 `search_fold` (migration 30) deletes apostrophes, lowercases, turns every run of
 other non-alphanumerics into one space and trims, so case and punctuation on
 either side do not stop a substring match (`blood as I was saying` matches
-`blood, as I was saying.`; `OBrien` matches `O’Brien`). pg_trgm's `%` already
+`blood, as I was saying.`; `OBrien` matches `O’Brien`). It folds under
+`COLLATE "und-x-icu"`, so case and letters are Unicode's even on a cluster
+initdb'd `LC_CTYPE=C` (where plain `lower()` and `[:alnum:]` are ASCII only).
+`%`, `_` and `\` are punctuation to it: in a query they separate words, never
+act as wildcards. `db.SearchFoldRunes` is the Go copy the snippet centring uses;
+`TestIntegrationSearchFoldMatchesGo` pins the two together. pg_trgm's `%` already
 lowercases and splits words on non-alphanumerics, so that arm is not folded.
 
 ---

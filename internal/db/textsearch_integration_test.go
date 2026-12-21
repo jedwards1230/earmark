@@ -142,15 +142,21 @@ func TestIntegrationTextSearchInBookFolds(t *testing.T) {
 func TestIntegrationTextSearchFoldUsesIndex(t *testing.T) {
 	d := foldDB(t)
 	ctx := itCtx(t)
-	conn, err := d.pool.Acquire(ctx)
+	// SET LOCAL inside a transaction: the settings end with it, so they never
+	// leak to whoever takes the pooled connection next. Plain index scans are
+	// off too: on a five-row table PG 18 otherwise prefers a full scan of the
+	// primary key with the match as a filter, and GIN only does bitmap scans.
+	tx, err := d.pool.Begin(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer conn.Release()
-	if _, err := conn.Exec(ctx, `SET enable_seqscan = off`); err != nil {
-		t.Fatal(err)
+	defer func() { _ = tx.Rollback(ctx) }()
+	for _, set := range []string{"enable_seqscan", "enable_indexscan", "enable_indexonlyscan"} {
+		if _, err := tx.Exec(ctx, `SET LOCAL `+set+` = off`); err != nil {
+			t.Fatal(err)
+		}
 	}
-	rows, err := conn.Query(ctx, `EXPLAIN `+textSearchSQL, "it all comes down to blood as I was saying", 10)
+	rows, err := tx.Query(ctx, `EXPLAIN `+textSearchSQL, "it all comes down to blood as I was saying", 10)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -175,7 +181,7 @@ func TestIntegrationTextSearchFoldUsesIndex(t *testing.T) {
 // TestIntegrationTextSearchFoldDown: 00030's Down removes the index and the
 // function, and Up applies again.
 func TestIntegrationTextSearchFoldDown(t *testing.T) {
-	ctx := context.Background()
+	ctx := itCtx(t)
 	dbURL, _ := migratedTestDB(t)
 	if _, err := providerFor(t, dbURL).DownTo(ctx, 29); err != nil {
 		t.Fatalf("Down to 29: %v", err)
@@ -189,5 +195,49 @@ func TestIntegrationTextSearchFoldDown(t *testing.T) {
 	}
 	if _, err := providerFor(t, dbURL).UpTo(ctx, 30); err != nil {
 		t.Fatalf("Up after Down: %v", err)
+	}
+}
+
+// searchFoldCorpus covers what the fold has to agree on: ASCII case and
+// punctuation, every apostrophe it deletes, LIKE's metacharacters (separators
+// like any other punctuation), non-ASCII letters and digits in several scripts,
+// and non-letters (symbols, emoji, a combining accent) that must separate.
+var searchFoldCorpus = []string{
+	"", "!!!", "  Hello,   World!  ", "blood, as I was saying.", "Time-Turner", "50%_off\\now",
+	"O'Brien", "O’Brien", "O‘Brien", "Oʼbrien", "don't", "rock 'n' roll",
+	"ÉMILE Zola", "Zoë", "ZOË", "Ñandú", "Straße", "ÆSIR Ørsted", "Łódź", "ÇA",
+	"ΑΘΗΝΑ καλημέρα", "МОСКВА", "東京タワー", "١٢٣ ٤٥", "ⅫⅢ", "ｆｕｌｌ ＷＩＤＴＨ",
+	"a—b–c…d", "tab\tnew\nline\u00a0nbsp", "caf\u00e9", "cafe\u0301", "heart ❤ emoji 🎧 here",
+}
+
+// TestIntegrationSearchFoldMatchesGo pins search_fold (SQL) to SearchFold (Go,
+// the snippet centring) on a database created LC_CTYPE=C, LC_COLLATE=C, where
+// a locale-following lower() would leave É alone and [:alnum:] would drop ë,
+// and on the default-locale test database.
+func TestIntegrationSearchFoldMatchesGo(t *testing.T) {
+	cURL := newTestDatabaseCLocale(t)
+	if err := migrate(itCtx(t), cURL, testLog()); err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	defURL, _ := migratedTestDB(t)
+	for _, db := range []struct{ name, url string }{{"C locale", cURL}, {"default locale", defURL}} {
+		t.Run(db.name, func(t *testing.T) {
+			ctx := itCtx(t)
+			conn := connect(t, db.url)
+			for _, in := range searchFoldCorpus {
+				var got string
+				if err := conn.QueryRow(ctx, `SELECT search_fold($1)`, in).Scan(&got); err != nil {
+					t.Fatalf("search_fold(%q): %v", in, err)
+				}
+				if want := SearchFold(in); got != want {
+					t.Errorf("search_fold(%q) = %q, SearchFold = %q", in, got, want)
+				}
+			}
+			var ok bool
+			if err := conn.QueryRow(ctx, `SELECT search_fold('ZOË LAMBERT, DE ÉMILE') LIKE '%' || search_fold('zoë lambert de émile') || '%'`).
+				Scan(&ok); err != nil || !ok {
+				t.Errorf("non-ASCII case does not fold: match = %v, %v", ok, err)
+			}
+		})
 	}
 }

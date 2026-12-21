@@ -1199,9 +1199,12 @@ func TestTextSearchFoldMigration(t *testing.T) {
 	up, down := norm(stripSQLComments(rawUp)), norm(stripSQLComments(rawDown))
 	if want := "SET LOCAL lock_timeout = '5s'; LOCK TABLE transcript_chunks IN SHARE MODE; " +
 		"CREATE FUNCTION search_fold(t TEXT) RETURNS TEXT LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE " +
-		"RETURN btrim(regexp_replace(lower(regexp_replace(t, '[''’‘ʼ]', '', 'g')), '[^[:alnum:]]+', ' ', 'g')); " +
+		"RETURN btrim(regexp_replace(lower(regexp_replace(t COLLATE \"und-x-icu\", '[''’‘ʼ]', '', 'g')), '[^[:alnum:]]+', ' ', 'g')); " +
 		"CREATE INDEX transcript_chunks_text_fold_trgm_idx ON transcript_chunks USING gin (search_fold(text) gin_trgm_ops);"; up != want {
 		t.Errorf("Up = %q\nwant %q", up, want)
+	}
+	if strings.Count(up, `COLLATE "und-x-icu"`) != 1 {
+		t.Error(`search_fold must fold under COLLATE "und-x-icu": lower() and [:alnum:] otherwise follow LC_CTYPE (ASCII only under C)`)
 	}
 	for _, bad := range []string{"EXCLUSIVE", "ALTER TABLE", "STORED"} {
 		if strings.Contains(up, bad) {

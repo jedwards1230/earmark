@@ -1454,9 +1454,13 @@ func (db *DB) searchInBook(ctx context.Context, q rowScanner, vec []float32, dir
 //     apostrophes deleted, lowercased, every run of non-alphanumerics one space,
 //     trimmed), served by the expression index transcript_chunks_text_fold_trgm_idx.
 //     A quote typed without its punctuation still matches a Nemotron chunk that
-//     has a comma or full stop inside it, and the reverse. Folding also strips
-//     LIKE's own metacharacters (% _ \) from the query, so they are literals. A
-//     query that folds to nothing (punctuation only) gets no fallback match.
+//     has a comma or full stop inside it, and the reverse. LIKE's own
+//     metacharacters (% _ \) are punctuation to the fold, so in a query they
+//     become word separators like any other punctuation (`bl__d` folds to `bl d`
+//     and matches `bl-d` or `bl d`), never wildcards. A query that folds to
+//     nothing (punctuation only) gets no fallback match. The fold is
+//     locale-independent (ICU root collation), so non-ASCII letters fold the
+//     same on any cluster.
 //
 // The arms are a UNION rather than one OR on purpose: GIN trigram matches are
 // lossy, and for a short query the `%` arm's index scan returns most of the

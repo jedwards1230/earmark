@@ -11,10 +11,20 @@
 -- parakeet's did not, so a quote typed without its inner comma stopped
 -- substring-matching once a book was re-transcribed.
 --
+-- Locale-independent: the input is cast to the ICU root collation
+-- ("und-x-icu"), so lower() and the [:alnum:] class follow Unicode (ICU
+-- u_isalnum, root-locale case mapping) whatever the database's LC_CTYPE. On a
+-- cluster initdb'd with LC_CTYPE=C, plain lower() leaves É alone and [:alnum:]
+-- is ASCII only, so "Zoë" would fold to "zo". Same choice as correction_key
+-- (migration 00013). db.SearchFoldRunes is the Go copy (snippet centring);
+-- TestIntegrationSearchFoldMatchesGo pins the two together on a C-locale
+-- database.
+--
 -- IMMUTABLE so it can key an index: every function it calls is IMMUTABLE, and
--- the SQL-standard body (RETURN, no string) binds them when it is created, so
--- no search_path can redirect them later. lower() and [:alnum:] follow the
--- database's LC_CTYPE, which is fixed for the life of the database.
+-- the SQL-standard body (RETURN, no string) binds them and the collation when it
+-- is created, so no search_path can redirect them later. (An ICU library upgrade
+-- that changes Unicode properties would call for a REINDEX, like any ICU
+-- collation.)
 --
 -- transcript_chunks_text_fold_trgm_idx is a trigram GIN index on
 -- search_fold(text): it serves `search_fold(c.text) LIKE '%' || search_fold($1)
@@ -41,7 +51,8 @@ SET LOCAL lock_timeout = '5s';
 LOCK TABLE transcript_chunks IN SHARE MODE;
 CREATE FUNCTION search_fold(t TEXT) RETURNS TEXT
     LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE
-    RETURN btrim(regexp_replace(lower(regexp_replace(t, '[''’‘ʼ]', '', 'g')), '[^[:alnum:]]+', ' ', 'g'));
+    RETURN btrim(regexp_replace(lower(regexp_replace(t COLLATE "und-x-icu", '[''’‘ʼ]', '', 'g')),
+                                '[^[:alnum:]]+', ' ', 'g'));
 CREATE INDEX transcript_chunks_text_fold_trgm_idx ON transcript_chunks USING gin (search_fold(text) gin_trgm_ops);
 
 -- +goose Down
