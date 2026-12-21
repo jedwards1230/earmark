@@ -1445,12 +1445,35 @@ func (db *DB) searchInBook(ctx context.Context, q rowScanner, vec []float32, dir
 // It is a package-level variable (not a constant) solely so that tests can
 // inspect the SQL shape and catch regressions to the old ILIKE-only form.
 //
-// The query uses:
-//   - `c.text % $1`          — trigram similarity operator (GIN-accelerated)
-//   - `similarity(c.text, $1) DESC` — similarity-ranked ordering
-//   - `ILIKE '%' || $1 || '%'` — fallback for very short queries below the
-//     pg_trgm threshold (leading wildcard, so GIN not used for this clause)
+// A chunk matches on either of two arms (CONTRACT §2.2.1 text_search_audiobooks):
+//   - `text % $1` — pg_trgm similarity (transcript_chunks_text_trgm_idx). pg_trgm
+//     already lowercases and splits words on non-alphanumerics, so this arm is
+//     insensitive to case and punctuation without any folding;
+//   - `search_fold(text) LIKE '%' || search_fold($1) || '%'` — the substring
+//     fallback, with both sides in search_fold's normal form (migration 00030:
+//     apostrophes deleted, lowercased, every run of non-alphanumerics one space,
+//     trimmed), served by the expression index transcript_chunks_text_fold_trgm_idx.
+//     A quote typed without its punctuation still matches a Nemotron chunk that
+//     has a comma or full stop inside it, and the reverse. Folding also strips
+//     LIKE's own metacharacters (% _ \) from the query, so they are literals. A
+//     query that folds to nothing (punctuation only) gets no fallback match.
+//
+// The arms are a UNION rather than one OR on purpose: GIN trigram matches are
+// lossy, and for a short query the `%` arm's index scan returns most of the
+// table for recheck. Under an OR every one of those rows would also have its
+// text folded again during the recheck (~1.5x the query time measured on 44k
+// chunks); as separate scans each arm rechecks only its own condition.
+//
+// Ranking is unchanged: `similarity(c.text, $1) DESC`, then chunk order. The
+// returned text is the chunk text as stored; only matching sees the folded form.
 var textSearchSQL = `
+	WITH hits AS (
+		SELECT id FROM transcript_chunks WHERE text % $1
+		UNION
+		SELECT id FROM transcript_chunks
+		 WHERE search_fold($1) <> ''
+		   AND search_fold(text) LIKE '%' || search_fold($1) || '%'
+	)
 	SELECT
 		c.id,
 		c.text,
@@ -1462,8 +1485,7 @@ var textSearchSQL = `
 		similarity(c.text, $1) AS similarity,
 		(SELECT COUNT(*) FROM transcript_chunks WHERE transcript_id = c.transcript_id) AS total_chunks
 	FROM transcript_chunks c
-	WHERE c.text % $1
-	   OR c.text ILIKE '%' || $1 || '%'
+	JOIN hits h ON h.id = c.id
 	ORDER BY similarity(c.text, $1) DESC, c.chunk_index ASC
 	LIMIT $2
 `
@@ -1485,21 +1507,12 @@ type rowScanner interface {
 	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
 }
 
-// TextSearch performs a trigram full-text search over transcript_chunks using
-// pg_trgm similarity so the GIN index on text (text_trgm_idx) is usable.
-//
-// Strategy: rank by trigram similarity descending (best match first), with an
-// ILIKE fallback so short substrings that don't meet the similarity threshold
-// are still surfaced. The GIN index accelerates the similarity() ranking path;
-// the ILIKE clause is an additional safety net for very short queries where
-// pg_trgm similarity may be 0. Combined, the results are still sorted by
-// similarity DESC so the most relevant chunks appear first.
-//
-// Tradeoff: ILIKE with a leading wildcard prevents the GIN index from being
-// used for that clause alone, but the similarity() predicate keeps overall
-// performance good for typical query lengths (3+ chars). For very short
-// single-character queries the ILIKE clause dominates; those are rare in
-// practice.
+// TextSearch performs a trigram full-text search over transcript_chunks: a
+// chunk matches when it is trigram-similar to query (pg_trgm `%`) or contains it
+// as a substring once both are folded by search_fold (case, punctuation and
+// apostrophes ignored). Results are ranked by similarity(text, query)
+// descending, best match first. See textSearchSQL for the query and the
+// indexes each arm uses.
 func (db *DB) TextSearch(ctx context.Context, query string, limit int) ([]SearchResultWithMetadata, error) {
 	return db.textSearch(ctx, db.pool, query, limit)
 }
@@ -1517,10 +1530,20 @@ func (db *DB) textSearch(ctx context.Context, q rowScanner, query string, limit 
 }
 
 // textSearchInBookSQL is textSearchSQL scoped to one book directory: the same
-// trigram-ranked search, but with the chunk's file_path constrained to that
-// book's tracks ($3 is the dir prefix, e.g. "<dir>/%"). Same SELECT/scan shape
-// as textSearchSQL so scanResults is reused unchanged.
+// two-arm trigram search, with the chunk's file_path constrained to that book's
+// tracks ($3 is the dir prefix, e.g. "<dir>/%") in both arms. Same SELECT/scan
+// shape as textSearchSQL so scanResults is reused unchanged.
 var textSearchInBookSQL = `
+	WITH hits AS (
+		SELECT id FROM transcript_chunks
+		 WHERE file_path LIKE $3 ESCAPE '\'
+		   AND text % $1
+		UNION
+		SELECT id FROM transcript_chunks
+		 WHERE file_path LIKE $3 ESCAPE '\'
+		   AND search_fold($1) <> ''
+		   AND search_fold(text) LIKE '%' || search_fold($1) || '%'
+	)
 	SELECT
 		c.id,
 		c.text,
@@ -1532,8 +1555,7 @@ var textSearchInBookSQL = `
 		similarity(c.text, $1) AS similarity,
 		(SELECT COUNT(*) FROM transcript_chunks WHERE transcript_id = c.transcript_id) AS total_chunks
 	FROM transcript_chunks c
-	WHERE c.file_path LIKE $3 ESCAPE '\'
-	  AND (c.text % $1 OR c.text ILIKE '%' || $1 || '%')
+	JOIN hits h ON h.id = c.id
 	ORDER BY similarity(c.text, $1) DESC, c.chunk_index ASC
 	LIMIT $2
 `
@@ -4707,6 +4729,7 @@ var resetSQL = `
 	DROP FUNCTION IF EXISTS finding_labels_append_only()          CASCADE;
 	DROP FUNCTION IF EXISTS book_lexicons_append_only()           CASCADE;
 	DROP FUNCTION IF EXISTS finding_correction_key(TEXT, TEXT, TEXT) CASCADE;
+	DROP FUNCTION IF EXISTS search_fold(TEXT)                     CASCADE;
 	DROP TABLE    IF EXISTS goose_db_version;
 `
 

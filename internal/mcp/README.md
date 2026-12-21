@@ -105,7 +105,9 @@ default; `book` scopes to one title via ASIN-aware resolution.
 ### `text_search_audiobooks`
 
 Trigram/keyword search. Hits are labelled **"ranked by trigram match"** (no
-similarity %). `snippet` centres the excerpt on the literal match.
+similarity %). Case, punctuation and apostrophes are ignored when matching
+(`blood as I was saying` finds `blood, as I was saying.`; migration 30's
+`search_fold`). `snippet` centres the excerpt on the match.
 
 | Param | Default | Notes |
 |-------|---------|-------|

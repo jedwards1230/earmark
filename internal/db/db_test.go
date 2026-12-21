@@ -678,46 +678,57 @@ func TestTextSearchExecutesAndRanks(t *testing.T) {
 
 	// Confirm the executed SQL actually carried the trigram predicate + ranking,
 	// proving the query that ran is the GIN-friendly one (not a silent fallback).
-	if !strings.Contains(textSearchSQL, "c.text % $1") {
+	if !strings.Contains(textSearchSQL, "text % $1") {
 		t.Error("executed SQL missing trigram operator")
 	}
 }
 
-// TestTextSearchSQLShape validates that textSearchSQL uses the trigram similarity
-// operator and ordering, and has an ILIKE fallback. This is a regression guard:
-// if someone reverts to ILIKE-only the trigram GIN index is bypassed and this
-// test will fail.
+// TestTextSearchSQLShape pins textSearchSQL and textSearchInBookSQL: two match
+// arms in a UNION — the pg_trgm `%` operator on the raw text (its GIN index) and
+// the punctuation-folded substring fallback on search_fold(text) (migration
+// 00030's expression index; both sides folded the same way) — ranked by
+// similarity on the raw text, which is what the user is shown.
 //
-// The test does NOT require a live database — it inspects the SQL string that
-// TextSearch sends to the pool. A live-DB integration test is deferred to M-8
-// (testcontainers suite, needs Docker in CI).
+// The test does NOT require a live database — it inspects the SQL strings.
+// TestIntegrationTextSearchFoldsPunctuation runs them against Postgres.
 func TestTextSearchSQLShape(t *testing.T) {
-	sql := textSearchSQL
-
-	// Must use the trigram similarity operator so the GIN index on text is hit.
-	if !strings.Contains(sql, "c.text % $1") {
-		t.Errorf("textSearchSQL missing trigram operator 'c.text %% $1': got:\n%s", sql)
+	for name, sql := range map[string]string{"textSearchSQL": textSearchSQL, "textSearchInBookSQL": textSearchInBookSQL} {
+		t.Run(name, func(t *testing.T) {
+			for _, want := range []string{
+				// Trigram arm: the operator on the indexed column, so the GIN index is hit.
+				"text % $1",
+				// Fallback arm: folded on BOTH sides, in exactly the indexed expression
+				// (search_fold(text)), so transcript_chunks_text_fold_trgm_idx serves it.
+				"search_fold(text) LIKE '%' || search_fold($1) || '%'",
+				// A query that folds to nothing must not match every chunk ('%%').
+				"search_fold($1) <> ''",
+				// Separate scans: each arm rechecks only its own condition.
+				"UNION",
+				// Ranking and the scanned column are unchanged.
+				"similarity(c.text, $1) AS similarity",
+				"ORDER BY similarity(c.text, $1) DESC, c.chunk_index ASC",
+				// The returned text is the stored chunk text, never the folded form.
+				"c.text,",
+			} {
+				if !strings.Contains(sql, want) {
+					t.Errorf("%s missing %q:\n%s", name, want, sql)
+				}
+			}
+			// The pre-00030 fallback compared raw text, so any comma inside a quote
+			// defeated it. It must not come back.
+			for _, bad := range []string{"ILIKE", "c.text ILIKE", "text LIKE '%' || $1"} {
+				if strings.Contains(sql, bad) {
+					t.Errorf("%s still has the raw-text fallback %q:\n%s", name, bad, sql)
+				}
+			}
+		})
 	}
-
-	// Must rank by similarity() descending — the core of the trigram rewrite.
-	if !strings.Contains(sql, "similarity(c.text, $1) DESC") {
-		t.Errorf("textSearchSQL missing 'ORDER BY similarity(c.text, $1) DESC': got:\n%s", sql)
+	// The scoped form constrains BOTH arms to the book.
+	if n := strings.Count(textSearchInBookSQL, `file_path LIKE $3 ESCAPE '\'`); n != 2 {
+		t.Errorf("textSearchInBookSQL scopes %d arms to the book, want 2:\n%s", n, textSearchInBookSQL)
 	}
-
-	// Must have a similarity() column in the SELECT list for scanning.
-	if !strings.Contains(sql, "similarity(c.text, $1) AS similarity") {
-		t.Errorf("textSearchSQL missing 'similarity(c.text, $1) AS similarity' in SELECT: got:\n%s", sql)
-	}
-
-	// Must retain the ILIKE fallback for short queries below the pg_trgm threshold.
-	if !strings.Contains(sql, "ILIKE") {
-		t.Errorf("textSearchSQL missing ILIKE fallback clause: got:\n%s", sql)
-	}
-
-	// Must NOT be ILIKE-only: confirm the trigram WHERE predicate is present.
-	// An ILIKE-only rewrite would be: WHERE c.text ILIKE ... with no '% $1'.
-	if strings.Contains(sql, "WHERE c.text ILIKE") && !strings.Contains(sql, "c.text % $1") {
-		t.Errorf("textSearchSQL reverted to ILIKE-only — trigram operator missing: got:\n%s", sql)
+	if strings.Contains(textSearchSQL, "$3") {
+		t.Errorf("textSearchSQL (whole library) must not be scoped:\n%s", textSearchSQL)
 	}
 }
 
@@ -1399,10 +1410,10 @@ func TestTextSearchInBookScopesToDir(t *testing.T) {
 	}
 
 	// The book-scoped SQL must constrain file_path and reuse the trigram predicate.
-	if !strings.Contains(textSearchInBookSQL, "c.file_path LIKE $3") {
+	if !strings.Contains(textSearchInBookSQL, "file_path LIKE $3") {
 		t.Error("textSearchInBookSQL missing file_path scope")
 	}
-	if !strings.Contains(textSearchInBookSQL, "c.text % $1") {
+	if !strings.Contains(textSearchInBookSQL, "text % $1") {
 		t.Error("textSearchInBookSQL missing trigram predicate")
 	}
 }
