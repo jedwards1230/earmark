@@ -17,8 +17,10 @@
 /.claude/
 /.vscode/
 /.mcp.json
-CLAUDE.md
 AGENTS.md
+# Legacy name, renamed to AGENTS.md. Kept so the rename PR (which deletes
+# CLAUDE.md) and any stray re-add still count as dev-only.
+CLAUDE.md
 /CONTRIBUTING*
 
 # Docs that are not embedded in the image (docs/openapi.{go,yaml} are product)

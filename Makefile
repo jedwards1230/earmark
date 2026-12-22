@@ -62,7 +62,7 @@ docker:
 
 # Run the status dashboard with synthetic data — no Postgres, no DATABASE_URL.
 # This is the accessible dev server for UI work and AI-agent visual verification
-# (see CLAUDE.md "Visual Verification"). Serves http://localhost:8081/.
+# (see AGENTS.md "Visual Verification"). Serves http://localhost:8081/.
 .PHONY: dashboard
 dashboard:
 	@echo "📊 Serving demo dashboard on http://localhost:8081/ (Ctrl-C to stop)..."

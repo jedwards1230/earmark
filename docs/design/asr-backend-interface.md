@@ -531,7 +531,7 @@ Only if/when we want earmark to *steer* work, not just observe it.
 Phase 1: `docs/CONTRACT.md`, `internal/asr/*` (new), `internal/db/db.go`
 (schema-init ALTERs + runner UPSERT slice + `HostMetrics`/`ServerObservation`
 fields), `internal/config/config.go` (`ASRServer` fields), `.env.example`,
-`deploy/helm/earmark/values.yaml` (comment/schema), `CLAUDE.md` (package note).
+`deploy/helm/earmark/values.yaml` (comment/schema), `AGENTS.md` (package note).
 Plus `runner/runner.py` and the deployment's `ASR_SERVERS` values — atomic per
 Change Control.
 

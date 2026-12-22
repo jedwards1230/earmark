@@ -1,8 +1,8 @@
-# CLAUDE.md
+# earmark
 
 @CONTRIBUTING.md
 
-This file provides guidance to Claude Code when working with the earmark repository.
+This file provides guidance to coding agents working in the earmark repository.
 
 ## Project Overview
 

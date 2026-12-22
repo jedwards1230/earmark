@@ -377,7 +377,7 @@ func TestComputePipelineLifecycle_NilStats(t *testing.T) {
 // TestDemoLifecycleScenariosRender drives the full /status/data fragment through
 // the demo DB + demo GPU prober for the two pipeline-lifecycle scenarios, so the
 // "winding down — GPU still working" and "idle · models resident" states stay
-// renderable (CLAUDE.md requires every UI path be visually checkable via demo).
+// renderable (AGENTS.md requires every UI path be visually checkable via demo).
 func TestDemoLifecycleScenariosRender(t *testing.T) {
 	tests := []struct {
 		scenario     string

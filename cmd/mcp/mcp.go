@@ -42,7 +42,7 @@ Examples:
   MCP_TRANSPORT=http MCP_HTTP_ADDR=:9000 earmark mcp
 
   # Serve only the status dashboard with synthetic data and NO database
-  # (for local UI work / visual verification — see CLAUDE.md)
+  # (for local UI work / visual verification — see AGENTS.md)
   earmark mcp --demo`,
 	Run: runMCP,
 }
