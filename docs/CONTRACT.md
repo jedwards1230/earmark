@@ -5935,6 +5935,36 @@ text plus same patch set produces a **byte-identical** result on every rebuild
 and in any input row order. That property is what makes `transcript_chunks` safe
 to throw away: a rebuild cannot make the searchable corpus drift.
 
+##### Capitalisation
+
+A correction is replayed with the **capitalisation of the span it replaces**
+when it has none of its own (`patch.Recase`). The judge writes many corrections
+in lowercase, and on a cased transcript a verbatim splice would fix a name's
+spelling and lose its capital ("Dermstrang" → "durmstrang"). Recase acts only
+when the correction has no upper-case letter and the located span has at least
+one; a correction that carries any capital is replayed exactly as written.
+
+- **Same number of words** (whitespace-separated): each correction word copies
+  its span word's pattern. ALL CAPS (two or more letters, all upper) stays ALL
+  CAPS, a leading capital gives a leading capital, lowercase stays lowercase.
+  Apostrophes stay where they are ("Creature's" + `kreacher's` →
+  "Kreacher's"); a hyphenated word whose parts line up with the span word's
+  copies the pattern part by part ("Mary-Jane" + `mary-jayne` → "Mary-Jayne").
+- **A different number of words**: if every span word starts with a capital,
+  every correction word does ("Dur-Grimst-Injitum" + `durgrimst inge itum` →
+  "Durgrimst Inge Itum"); otherwise, if the first span word does, only the
+  first correction word does; otherwise the correction is unchanged.
+
+It runs inside the splice that every replay goes through (the embed worker's
+rebuild, `ApplyCorrections`, and a reviewer's preview), so the decide apply, the
+`decide_transcript_correction` accept and `create_transcript_correction` all get
+it. It reads the located pristine span, so a re-anchored or rebuilt overlay
+lands the same text, byte-identical, as the first apply. Only the replayed text
+changes: `suggested_correction` is stored as proposed, so `correction_key`,
+duplicate grouping, the lexicon and spelling checks (all case-insensitive) and
+every decide recipe id are unchanged. `applied_after_text` records the text
+that landed, recased.
+
 ##### Stale rule (never delete a finding)
 
 `patch.Replay` is the lenient wrapper the projection uses. A correction that
@@ -6093,8 +6123,8 @@ history"), so what was undone, by whom and when stays queryable.
 
 `applied_at` plus `applied_before_text` / `applied_after_text` remain an **audit
 trail** of what landed, with one **semantic narrowing**: they now hold the
-**span-level** before/after (the located span and its replacement), not the
-whole chunk. Whole-chunk before/after became ill-defined once a chunk can carry
+**span-level** before/after (the located span and its replacement as it
+landed, after "Capitalisation"), not the whole chunk. Whole-chunk before/after became ill-defined once a chunk can carry
 several corrections — there is no single "before" that attributes a difference
 to one finding.
 

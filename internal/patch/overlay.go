@@ -73,7 +73,7 @@ type AppliedPatch struct {
 	ID     string
 	Span   Span
 	Before string // the located span text, verbatim
-	After  string // the correction
+	After  string // the correction as it landed (Recase applied)
 }
 
 // StaleRef records one correction that could not be replayed, and why.
@@ -282,7 +282,13 @@ func splice(text string, rs []resolvedPatch) (string, []AppliedPatch) {
 
 	applied := make([]AppliedPatch, 0, len(rs))
 	for _, r := range rs {
-		repl := []rune(r.patch.Correction)
+		// Every replay path (the worker's rebuild, ApplyCorrections, a
+		// reviewer's preview) splices here, so the span's capitalisation is
+		// carried onto an all-lowercase correction in exactly one place
+		// (Recase). It reads the pristine span, so a rebuild repeats it.
+		before := string(pristine[r.span.Start:r.span.End])
+		correction := Recase(before, r.patch.Correction)
+		repl := []rune(correction)
 		next := make([]rune, 0, len(out)-(r.span.End-r.span.Start)+len(repl))
 		next = append(next, out[:r.span.Start]...)
 		next = append(next, repl...)
@@ -294,8 +300,10 @@ func splice(text string, rs []resolvedPatch) (string, []AppliedPatch) {
 			Span: r.span,
 			// Before is the located SPAN from the pristine text, verbatim — not
 			// the whole chunk, which would be ambiguous with several patches.
-			Before: string(pristine[r.span.Start:r.span.End]),
-			After:  r.patch.Correction,
+			Before: before,
+			// After is the text that landed: the correction as Recase
+			// rewrote it, which is what applied_after_text records.
+			After: correction,
 		})
 	}
 	return string(out), applied

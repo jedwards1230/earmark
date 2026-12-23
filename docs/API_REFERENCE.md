@@ -75,7 +75,7 @@ Matching ignores case, punctuation and apostrophes on both sides: a chunk matche
 
 Full transcript for a track, paginated (`raw_text` can be 600 k+ chars). Multi-track book → returns a track chooser first.
 
-When the track has reviewed corrections it serves the **corrected** text — the same text search returns — as **chunks** (`corrected: true`, `unit: "chunk"`, each chunk with its start/end time, no word timestamps). Otherwise it serves the raw ASR **segments** (`corrected: false`, `unit: "segment"`). `includeWordTimestamps=true` always returns the ASR segments with per-word times, and says in `note` when corrections exist. See CONTRACT §2.2.1.
+When the track has reviewed corrections it serves the **corrected** text — the same text search returns, with each correction carrying the capitals of the words it replaced when it was written in lowercase (CONTRACT §2.17 "Capitalisation") — as **chunks** (`corrected: true`, `unit: "chunk"`, each chunk with its start/end time, no word timestamps). Otherwise it serves the raw ASR **segments** (`corrected: false`, `unit: "segment"`). `includeWordTimestamps=true` always returns the ASR segments with per-word times, and says in `note` when corrections exist. See CONTRACT §2.2.1.
 
 | Parameter | Type | Default | Notes |
 |-----------|------|---------|-------|

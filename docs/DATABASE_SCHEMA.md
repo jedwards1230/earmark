@@ -413,7 +413,8 @@ every state into), `superseded_at` (when a requeue or clear archived it;
 migration 5), the anchor trio (`anchor_offset`,
 `anchor_occurrence`, `chunk_text_sha256`), `decided_at`/`decided_by`,
 `applied_at`/`applied_before_text`/`applied_after_text` (**span**-level, not
-whole-chunk), and `stale_reason`. This table is the authoritative home of a
+whole-chunk; the after text is the correction as it landed, with the span's
+capitals carried onto an all-lowercase correction), and `stale_reason`. This table is the authoritative home of a
 human-accepted correction — `transcript_chunks` only ever carries a replayed
 copy. CONTRACT §2.17 is the reference. Also omitted: `origin` (`judge` |
 `human`), `resolved_model` (the model that answered), and `recipe_id`
