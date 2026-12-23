@@ -29,7 +29,7 @@ func doneRatio(b db.BookSummary) float64 {
 // demoDB is an in-memory DBInterface implementation that serves synthetic data
 // for the status dashboard. It lets the dashboard render with no Postgres,
 // which is what makes local UI work and AI-agent visual verification cheap
-// (see CLAUDE.md "Visual Verification"). It is never wired into production
+// (see AGENTS.md "Visual Verification"). It is never wired into production
 // code paths — only `earmark mcp --demo` constructs it.
 //
 // scenario selects which state to render so every UI path is visually testable:
