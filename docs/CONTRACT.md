@@ -5952,8 +5952,11 @@ one; a correction that carries any capital is replayed exactly as written.
   copies the pattern part by part ("Mary-Jane" + `mary-jayne` → "Mary-Jayne").
 - **A different number of words**: if every span word starts with a capital,
   every correction word does ("Dur-Grimst-Injitum" + `durgrimst inge itum` →
-  "Durgrimst Inge Itum"); otherwise, if the first span word does, only the
-  first correction word does; otherwise the correction is unchanged.
+  "Durgrimst Inge Itum"), except a minor word after the first — an article,
+  short conjunction or preposition, or a name particle such as `le`, `de`,
+  `van` — which stays lowercase ("Durm of Strang"); otherwise, if the first span
+  word does, only the first correction word does; otherwise the correction is
+  unchanged.
 
 It runs inside the splice that every replay goes through (the embed worker's
 rebuild, `ApplyCorrections`, and a reviewer's preview), so the decide apply, the
@@ -5964,6 +5967,16 @@ changes: `suggested_correction` is stored as proposed, so `correction_key`,
 duplicate grouping, the lexicon and spelling checks (all case-insensitive) and
 every decide recipe id are unchanged. `applied_after_text` records the text
 that landed, recased.
+
+**Rollout: the corpus converges on rebuild.** Nothing re-flags existing
+transcripts. A chunk is replayed only when it is next rebuilt (its
+`embedding_stale` flag, set by an accept, a decide write, a revert or a
+correction, or a re-embed), so a correction applied before this rule keeps its
+lowercase text and `applied_after_text` until then. When the rule shipped
+(earmark 0.62.3, December 2026) production held two `applied` findings, both on
+lowercase parakeet transcripts, so no cased text was affected. To recase an
+older applied correction sooner, re-embed its book (`earmark requeue --reembed
+<book> --yes`), which rebuilds every chunk and keeps the findings.
 
 ##### Stale rule (never delete a finding)
 

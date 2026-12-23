@@ -34,6 +34,9 @@ func TestRecase(t *testing.T) {
 		// A different number of words.
 		{"every span word capitalised: title every word", "Dur-Grimst-Injitum", "durgrimst inge itum", "Durgrimst Inge Itum"},
 		{"one capitalised span word, split in two", "Dermstrang", "durm strang", "Durm Strang"},
+		{"minor words stay lowercase after the first", "Dermstrang", "durm of strang", "Durm of Strang"},
+		{"name particle stays lowercase", "Ludwig Vanbeethoven", "ludwig van beethoven", "Ludwig van Beethoven"},
+		{"a minor word first is still capitalised", "Thereupon", "the reupon", "The Reupon"},
 		{"only the first span word capitalised", "Morgan le", "morgana le fay", "Morgana le fay"},
 		{"first span word lowercase: unchanged", "an Creature", "and kreacher came", "and kreacher came"},
 

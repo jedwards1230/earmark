@@ -22,8 +22,9 @@ import (
 //     "Kreacher's"); a hyphenated word whose parts line up with the span
 //     word's parts copies the pattern part by part ("Mary-Jane" → "Mary-Jayne");
 //   - a different number of words: if every span word starts with a capital,
-//     every correction word does; otherwise, if the first span word does, only
-//     the first correction word does.
+//     every correction word does, except a minor word (minorWords: "of",
+//     "the", "le", …) after the first ("Durm of Strang"); otherwise, if the
+//     first span word does, only the first correction word does.
 //
 // Pure and deterministic, like the rest of replay: the same span and
 // correction always give the same text, so a rebuild stays byte-identical.
@@ -55,7 +56,12 @@ func Recase(span, correction string) string {
 		}
 	case allCapitalised(orig):
 		for i, r := range words {
-			emit(i, capitaliseFirst(correction[r.start:r.end]))
+			w := correction[r.start:r.end]
+			if i > 0 && minorWords[w] {
+				emit(i, w) // title case keeps "of", "the", "le", … lowercase
+				continue
+			}
+			emit(i, capitaliseFirst(w))
 		}
 	case startsCapitalised(orig[0]):
 		emit(0, capitaliseFirst(correction[words[0].start:words[0].end]))
@@ -64,6 +70,19 @@ func Recase(span, correction string) string {
 	}
 	b.WriteString(correction[last:])
 	return b.String()
+}
+
+// minorWords stay lowercase after the first word when Recase title-cases a
+// correction whose word count differs from the span's: articles, short
+// conjunctions and prepositions, and the name particles common in the library
+// ("Morgan le Fay", "Ludwig van Beethoven"). A word in the span keeps its own
+// case on the same-count path, so this list only matters when words are added.
+var minorWords = map[string]bool{
+	"a": true, "an": true, "and": true, "as": true, "at": true, "but": true,
+	"by": true, "for": true, "in": true, "nor": true, "of": true, "on": true,
+	"or": true, "the": true, "to": true,
+	"da": true, "de": true, "del": true, "della": true, "der": true, "di": true,
+	"du": true, "la": true, "le": true, "van": true, "von": true,
 }
 
 // byteRange is a [start, end) byte range of one whitespace-separated word.
