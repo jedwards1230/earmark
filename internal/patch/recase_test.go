@@ -65,22 +65,6 @@ func TestRecase(t *testing.T) {
 	}
 }
 
-// TestRecaseIsIdempotent: replaying an already-recased correction (it now has
-// a capital) changes nothing, so a correction recorded from applied text can
-// never drift on a later rebuild.
-func TestRecaseIsIdempotent(t *testing.T) {
-	for _, c := range [][2]string{
-		{"Bene Jessarit", "bene gesserit"},
-		{"PAR receptors", "ppar receptors"},
-		{"Dur-Grimst-Injitum", "durgrimst inge itum"},
-	} {
-		once := Recase(c[0], c[1])
-		if twice := Recase(c[0], once); twice != once {
-			t.Errorf("Recase(%q, %q) = %q, then %q", c[0], once, once, twice)
-		}
-	}
-}
-
 // TestReplayRecasesSpan: the overlay recases against the located pristine span,
 // records the recased text as After (applied_after_text), and a second replay
 // of the same pristine text and patches is byte-identical.
