@@ -3,63 +3,69 @@ package patch
 import "testing"
 
 func TestRecase(t *testing.T) {
+	// name is whether the finding is a misheard_proper_noun (IssueProperNoun).
+	// It only matters when the word count differs.
+	const name, word = true, false
 	tests := []struct {
-		name       string
+		desc       string
 		span       string
 		correction string
+		name       bool
 		want       string
 	}{
 		// The decide dry run's examples (2026-12-22, Nemotron transcripts).
-		{"two title words", "Bene Jessarit", "bene gesserit", "Bene Gesserit"},
-		{"one title word", "Dermstrang", "durmstrang", "Durmstrang"},
-		{"two names, spelling changes", "Callie Callender", "keli carender", "Keli Carender"},
-		{"apostrophe stays put", "Creature's", "kreacher's", "Kreacher's"},
-		{"trailing possessive apostrophe", "Eld's", "elves'", "Elves'"},
-		{"correction already capitalised is kept as written", "Creature's", "Kreacher's", "Kreacher's"},
-		{"any capital in the correction keeps it verbatim", "Map versus Ohio", "mapp versus Ohio", "mapp versus Ohio"},
-		{"all-lowercase original is left alone", "delio", "diehl", "diehl"},
-		{"sentence-initial misheard word", "Their", "there", "There"},
-		{"lowercase span word stays lowercase", "Map versus Ohio", "mapp versus ohio", "Mapp versus Ohio"},
+		{"two title words", "Bene Jessarit", "bene gesserit", name, "Bene Gesserit"},
+		{"one title word", "Dermstrang", "durmstrang", name, "Durmstrang"},
+		{"two names, spelling changes", "Callie Callender", "keli carender", name, "Keli Carender"},
+		{"apostrophe stays put", "Creature's", "kreacher's", name, "Kreacher's"},
+		{"trailing possessive apostrophe", "Eld's", "elves'", word, "Elves'"},
+		{"correction already capitalised is kept as written", "Creature's", "Kreacher's", name, "Kreacher's"},
+		{"any capital in the correction keeps it verbatim", "Map versus Ohio", "mapp versus Ohio", name, "mapp versus Ohio"},
+		{"all-lowercase original is left alone", "delio", "diehl", name, "diehl"},
+		{"sentence-initial misheard word", "Their", "there", word, "There"},
+		{"lowercase span word stays lowercase", "Map versus Ohio", "mapp versus ohio", name, "Mapp versus Ohio"},
 
 		// ALL CAPS and single capitals.
-		{"acronym stays all caps", "PAR receptors", "ppar receptors", "PPAR receptors"},
-		{"single capital letter is a leading capital", "I", "eye", "Eye"},
+		{"acronym stays all caps", "PAR receptors", "ppar receptors", word, "PPAR receptors"},
+		{"single capital letter is a leading capital", "I", "eye", word, "Eye"},
 
 		// Hyphens.
-		{"hyphen parts line up", "Mary-Jane", "mary-jayne", "Mary-Jayne"},
-		{"hyphen parts copy their own pattern", "Mary-jane", "mary-jayne", "Mary-jayne"},
-		{"hyphen parts do not line up", "Dur-Grimst", "durgrimst", "Durgrimst"},
-		{"lowercase prefix, capitalised name", "series-Registered", "ceres-registered", "ceres-Registered"},
+		{"hyphen parts line up", "Mary-Jane", "mary-jayne", name, "Mary-Jayne"},
+		{"hyphen parts copy their own pattern", "Mary-jane", "mary-jayne", name, "Mary-jayne"},
+		{"hyphen parts do not line up", "Dur-Grimst", "durgrimst", name, "Durgrimst"},
+		{"lowercase prefix, capitalised name", "series-Registered", "ceres-registered", name, "ceres-Registered"},
 
-		// A different number of words.
-		{"every span word capitalised: title every word", "Dur-Grimst-Injitum", "durgrimst inge itum", "Durgrimst Inge Itum"},
-		{"one capitalised span word, split in two", "Dermstrang", "durm strang", "Durm Strang"},
-		{"minor words stay lowercase after the first", "Dermstrang", "durm of strang", "Durm of Strang"},
-		{"name particle stays lowercase", "Ludwig Vanbeethoven", "ludwig van beethoven", "Ludwig van Beethoven"},
-		{"a minor word first is still capitalised", "Thereupon", "the reupon", "The Reupon"},
-		{"minor word with attached punctuation", "Dermstrang", "durm of, strang", "Durm of, Strang"},
-		// A one-word span is all capitalised whether it is a name or a
-		// sentence opener; the overlay cannot tell them apart, so a split
-		// sentence-initial word title-cases its non-minor words. Intended: it
-		// is right for names ("Durm Strang"), and decide applies far more
-		// proper-noun splits than word splits.
-		{"sentence-initial word split in two (intended)", "Their", "they are", "They Are"},
-		{"only the first span word capitalised", "Morgan le", "morgana le fay", "Morgana le fay"},
-		{"first span word lowercase: unchanged", "an Creature", "and kreacher came", "and kreacher came"},
+		// A different number of words, a name: title case.
+		{"name: every span word capitalised, title every word", "Dur-Grimst-Injitum", "durgrimst inge itum", name, "Durgrimst Inge Itum"},
+		{"name: one capitalised word split in two", "Dermstrang", "durm strang", name, "Durm Strang"},
+		{"name: minor words stay lowercase after the first", "Dermstrang", "durm of strang", name, "Durm of Strang"},
+		{"name: particle stays lowercase", "Ludwig Vanbeethoven", "ludwig van beethoven", name, "Ludwig van Beethoven"},
+		{"name: a minor word first is still capitalised", "Thereupon", "the reupon", name, "The Reupon"},
+		{"name: minor word with attached punctuation", "Dermstrang", "durm of, strang", name, "Durm of, Strang"},
+		{"name: only the first span word capitalised", "Morgan le", "morgana le fay", name, "Morgana le fay"},
+		{"name: first span word lowercase, unchanged", "an Creature", "and kreacher came", name, "and kreacher came"},
+
+		// A different number of words, not a name: a capitalised word is most
+		// likely a sentence opener, so only the first word is capitalised.
+		{"word: sentence opener split in two", "Their", "they are", word, "They are"},
+		{"word: every span word capitalised, first word only", "Ice Cream", "i scream loud", word, "I scream loud"},
+		{"word: two words joined", "Any Way", "anyway", word, "Anyway"},
+		{"word: first span word lowercase, unchanged", "an Creature", "and kreacher came", word, "and kreacher came"},
+		{"empty issue type is not a name", "Dermstrang", "durm strang", word, "Durm strang"},
 
 		// Text around the words.
-		{"separators survive verbatim", "Callie Callender", "keli  carender", "Keli  Carender"},
-		{"leading punctuation is skipped", "'Tis", "'tis", "'Tis"},
-		{"non-ASCII capital", "Ørstad", "ørsted", "Ørsted"},
-		{"accented capital", "Émile", "emil", "Emil"},
-		{"empty correction is returned unchanged", "Dermstrang", "", ""},
-		{"whitespace-only correction is returned unchanged", "Dermstrang", "  ", "  "},
-		{"no letters in the correction", "Dermstrang", "42", "42"},
+		{"separators survive verbatim", "Callie Callender", "keli  carender", name, "Keli  Carender"},
+		{"leading punctuation is skipped", "'Tis", "'tis", word, "'Tis"},
+		{"non-ASCII capital", "Ørstad", "ørsted", name, "Ørsted"},
+		{"accented capital", "Émile", "emil", name, "Emil"},
+		{"empty correction is returned unchanged", "Dermstrang", "", name, ""},
+		{"whitespace-only correction is returned unchanged", "Dermstrang", "  ", name, "  "},
+		{"no letters in the correction", "Dermstrang", "42", name, "42"},
 	}
 	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			if got := Recase(tt.span, tt.correction); got != tt.want {
-				t.Errorf("Recase(%q, %q) = %q, want %q", tt.span, tt.correction, got, tt.want)
+		t.Run(tt.desc, func(t *testing.T) {
+			if got := Recase(tt.span, tt.correction, tt.name); got != tt.want {
+				t.Errorf("Recase(%q, %q, %v) = %q, want %q", tt.span, tt.correction, tt.name, got, tt.want)
 			}
 		})
 	}
@@ -108,5 +114,22 @@ func TestReplayRecasesSpan(t *testing.T) {
 	// The input patches are never rewritten: suggested_correction stays as stored.
 	if patches[0].Correction != "kreacher's" {
 		t.Errorf("patch correction mutated to %q", patches[0].Correction)
+	}
+}
+
+// TestReplayRecasesByIssueType: splice hands Recase the patch's issue type, so
+// in one chunk a name that gains a word is title-cased and a sentence opener
+// that gains one only keeps its first capital.
+func TestReplayRecasesByIssueType(t *testing.T) {
+	const chunk = "Their trained at Dermstrang."
+	hash := ChunkHash(chunk)
+	patches := []Patch{
+		{ID: "w", Anchor: Anchor{OriginalText: "Their", Offset: 0, Occurrence: 0}, Correction: "they are", ChunkHash: hash, IssueType: "misheard_word"},
+		{ID: "n", Anchor: Anchor{OriginalText: "Dermstrang", Offset: 17, Occurrence: 0}, Correction: "durm strang", ChunkHash: hash, IssueType: IssueProperNoun},
+	}
+	const want = "They are trained at Durm Strang."
+	res := Replay(chunk, patches)
+	if res.Text != want {
+		t.Fatalf("Replay text = %q, want %q (stale %+v)", res.Text, want, res.Stale)
 	}
 }

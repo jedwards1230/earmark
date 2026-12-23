@@ -21,16 +21,20 @@ import (
 //     Apostrophes stay where they are ("Creature's" → "kreacher's" →
 //     "Kreacher's"); a hyphenated word whose parts line up with the span
 //     word's parts copies the pattern part by part ("Mary-Jane" → "Mary-Jayne");
-//   - a different number of words: if every span word starts with a capital,
-//     every correction word does, except a minor word (minorWords: "of",
-//     "the", "le", …) after the first ("Durm of Strang"); otherwise, if the
-//     first span word does, only the first correction word does.
+//   - a different number of words: when name is true (the finding is a
+//     misheard_proper_noun, IssueProperNoun) and every span word starts with a
+//     capital, every correction word does, except a minor word (minorWords:
+//     "of", "the", "le", …) after the first ("Dermstrang" → "durm of strang"
+//     → "Durm of Strang"). Otherwise, if the first span word starts with a
+//     capital, only the first correction word does: a capitalised word that is
+//     not a name is most likely a sentence opener ("Their" → "they are" →
+//     "They are").
 //
 // Pure and deterministic, like the rest of replay: the same span and
 // correction always give the same text, so a rebuild stays byte-identical.
 // Only the replayed text changes; transcript_findings.suggested_correction is
 // never rewritten.
-func Recase(span, correction string) string {
+func Recase(span, correction string, name bool) string {
 	if hasUpper(correction) || !hasUpper(span) {
 		return correction
 	}
@@ -54,7 +58,7 @@ func Recase(span, correction string) string {
 		for i, r := range words {
 			emit(i, copyWordCase(orig[i], correction[r.start:r.end]))
 		}
-	case allCapitalised(orig):
+	case name && allCapitalised(orig):
 		for i, r := range words {
 			w := correction[r.start:r.end]
 			if i > 0 && minorWords[strings.TrimFunc(w, notLetter)] {
@@ -72,8 +76,13 @@ func Recase(span, correction string) string {
 	return b.String()
 }
 
+// IssueProperNoun is the transcript_findings.issue_type of a misheard name
+// (CONTRACT §2.15). Only a correction of this type is title-cased when its word
+// count differs from the span's; see Recase.
+const IssueProperNoun = "misheard_proper_noun"
+
 // minorWords stay lowercase after the first word when Recase title-cases a
-// correction whose word count differs from the span's: articles, short
+// name whose word count differs from the span's: articles, short
 // conjunctions and prepositions, and the name particles common in the library
 // ("Morgan le Fay", "Ludwig van Beethoven"). A word in the span keeps its own
 // case on the same-count path, so this list only matters when words are added.

@@ -400,6 +400,7 @@ func decideChunks(ctx context.Context, q rowQuerier, recipeID string, keys []Chu
 			Anchor:     patch.Anchor{OriginalText: f.Original, Offset: f.AnchorOffset, Occurrence: f.AnchorOccurrence},
 			Correction: f.Replacement,
 			ChunkHash:  f.ChunkTextSHA256,
+			IssueType:  f.IssueType,
 		})
 	}
 	return out, nil

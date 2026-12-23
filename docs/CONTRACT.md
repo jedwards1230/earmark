@@ -5950,13 +5950,21 @@ one; a correction that carries any capital is replayed exactly as written.
   Apostrophes stay where they are ("Creature's" + `kreacher's` →
   "Kreacher's"); a hyphenated word whose parts line up with the span word's
   copies the pattern part by part ("Mary-Jane" + `mary-jayne` → "Mary-Jayne").
-- **A different number of words**: if every span word starts with a capital,
-  every correction word does ("Dur-Grimst-Injitum" + `durgrimst inge itum` →
-  "Durgrimst Inge Itum"), except a minor word after the first — an article,
-  short conjunction or preposition, or a name particle such as `le`, `de`,
-  `van` — which stays lowercase ("Durm of Strang"); otherwise, if the first span
-  word does, only the first correction word does; otherwise the correction is
-  unchanged.
+- **A different number of words**: the finding's `issue_type` decides. For a
+  `misheard_proper_noun` whose span words all start with a capital, every
+  correction word does ("Dermstrang" + `durm strang` → "Durm Strang";
+  "Dur-Grimst-Injitum" + `durgrimst inge itum` → "Durgrimst Inge Itum"), except
+  a minor word after the first — an article, short conjunction or preposition,
+  or a name particle such as `le`, `de`, `van` — which stays lowercase
+  ("Durm of Strang"). For any other issue type, and for a name whose span is
+  not all capitalised, only the first correction word gets a capital, and only
+  when the first span word starts with one: a capitalised word that is not a
+  name is most likely a sentence opener ("Their" + `they are` as a
+  `misheard_word` → "They are"). If the first span word is lowercase, the
+  correction is unchanged.
+
+The overlay read (`GetCorrectionOverlay`) carries each finding's `issue_type`
+to replay for this; nothing else in replay reads it.
 
 It runs inside the splice that every replay goes through (the embed worker's
 rebuild, `ApplyCorrections`, and a reviewer's preview), so the decide apply, the

@@ -63,6 +63,9 @@ type CorrectionRow struct {
 	AnchorOffset        *int
 	AnchorOccurrence    *int
 	ChunkTextSHA256     *string
+	// IssueType decides how replay recases an all-lowercase correction
+	// (patch.Recase); the column is NOT NULL.
+	IssueType string
 }
 
 // AppliedFinding is one correction that landed during a replay.
@@ -106,7 +109,7 @@ var supersedeFromStates = patch.StatesAllowing(patch.StateSuperseded)
 // arrive in the same order, which keeps a rebuild reproducible end-to-end.
 var correctionOverlaySQL = `
 	SELECT id, chunk_index, original_text, suggested_correction,
-	       anchor_offset, anchor_occurrence, chunk_text_sha256
+	       anchor_offset, anchor_occurrence, chunk_text_sha256, issue_type
 	FROM transcript_findings
 	WHERE transcript_id = $1
 	  AND patch_state = ANY($2)
@@ -166,7 +169,7 @@ func (db *DB) getCorrectionOverlay(ctx context.Context, b txBeginner, transcript
 	for rows.Next() {
 		var c CorrectionRow
 		if err := rows.Scan(&c.ID, &c.ChunkIndex, &c.OriginalText, &c.SuggestedCorrection,
-			&c.AnchorOffset, &c.AnchorOccurrence, &c.ChunkTextSHA256); err != nil {
+			&c.AnchorOffset, &c.AnchorOccurrence, &c.ChunkTextSHA256, &c.IssueType); err != nil {
 			return nil, readAt, fmt.Errorf("scan correction row: %w", err)
 		}
 		out = append(out, c)
@@ -328,6 +331,7 @@ func BuildOverlay(rows []CorrectionRow) (patch.Overlay, []string) {
 			},
 			Correction: strOrEmpty(r.SuggestedCorrection),
 			ChunkHash:  strOrEmpty(r.ChunkTextSHA256),
+			IssueType:  r.IssueType,
 		}
 		overlay[*r.ChunkIndex] = append(overlay[*r.ChunkIndex], p)
 	}

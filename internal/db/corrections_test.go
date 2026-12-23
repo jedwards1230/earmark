@@ -553,10 +553,10 @@ func TestGetCorrectionOverlay_ScansRows(t *testing.T) {
 
 	rows := pgxmock.NewRows([]string{
 		"id", "chunk_index", "original_text", "suggested_correction",
-		"anchor_offset", "anchor_occurrence", "chunk_text_sha256",
+		"anchor_offset", "anchor_occurrence", "chunk_text_sha256", "issue_type",
 	}).
-		AddRow("f1", &idx, "auto sebo", &correction, &off, &occ, &hash).
-		AddRow("f2", (*int)(nil), "fox", (*string)(nil), (*int)(nil), (*int)(nil), (*string)(nil))
+		AddRow("f1", &idx, "auto sebo", &correction, &off, &occ, &hash, "misheard_proper_noun").
+		AddRow("f2", (*int)(nil), "fox", (*string)(nil), (*int)(nil), (*int)(nil), (*string)(nil), "misheard_word")
 
 	watermark := time.Date(2026, 8, 19, 12, 0, 0, 0, time.UTC)
 	mock.ExpectBegin()

@@ -53,6 +53,11 @@ type Patch struct {
 	// ChunkHash is chunk_text_sha256 as recorded when the judge reviewed the
 	// chunk. Empty means "legacy row, no hash recorded" and skips the check.
 	ChunkHash string
+	// IssueType is transcript_findings.issue_type. Replay reads it only to
+	// recase a lowercase correction (Recase): IssueProperNoun title-cases a
+	// correction that adds or drops words, any other type capitalises only its
+	// first word. Empty is treated as "not a name".
+	IssueType string
 }
 
 // Overlay is a transcript's accepted corrections, keyed by chunk index.
@@ -287,7 +292,7 @@ func splice(text string, rs []resolvedPatch) (string, []AppliedPatch) {
 		// carried onto an all-lowercase correction in exactly one place
 		// (Recase). It reads the pristine span, so a rebuild repeats it.
 		before := string(pristine[r.span.Start:r.span.End])
-		correction := Recase(before, r.patch.Correction)
+		correction := Recase(before, r.patch.Correction, r.patch.IssueType == IssueProperNoun)
 		repl := []rune(correction)
 		next := make([]rune, 0, len(out)-(r.span.End-r.span.Start)+len(repl))
 		next = append(next, out[:r.span.Start]...)

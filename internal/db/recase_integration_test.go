@@ -15,7 +15,9 @@ import (
 // decide_transcript_correction tool) and a direct edit (InsertManualCorrection,
 // create_transcript_correction). The overlaid chunk text and
 // applied_after_text carry the capitals; suggested_correction and
-// correction_key are untouched; a second rebuild is byte-identical.
+// correction_key are untouched; a second rebuild is byte-identical. The
+// overlay read carries issue_type to replay, so a name that gains a word is
+// title-cased and a sentence opener that gains one keeps only its first capital.
 func TestIntegrationApplyRecasesLowercaseCorrection(t *testing.T) {
 	dbURL := newTestDatabase(t)
 	d := integrationDB(t, dbURL)
@@ -23,8 +25,8 @@ func TestIntegrationApplyRecasesLowercaseCorrection(t *testing.T) {
 	ctx := context.Background()
 	tID, path := seedTranscript(t, d)
 
-	const source = "The Bene Jessarit trained her at Dermstrang with Creature's help."
-	const want = "The Bene Gesserit trained her at Durmstrang with Kreacher's help."
+	const source = "Their the Bene Jessarit trained her at Dermstrang with Creature's help."
+	const want = "They are the Bene Gesserit trained her at Durm Strang with Kreacher's help."
 	sha := patch.ChunkHash(source)
 	emb := make([]float32, 768)
 	chunk := Chunk{ID: ChunkUUID(tID, 0), TranscriptID: tID, FilePath: path, ChunkIndex: 0,
@@ -33,16 +35,16 @@ func TestIntegrationApplyRecasesLowercaseCorrection(t *testing.T) {
 		t.Fatalf("insert chunk: %v", err)
 	}
 
-	propose := func(original, correction string) string {
+	propose := func(original, correction, issueType string) string {
 		t.Helper()
 		var id string
 		if err := d.pool.QueryRow(ctx, `
 			INSERT INTO transcript_findings (transcript_id, file_path, chunk_id, chunk_index,
 			       start_sec, end_sec, original_text, issue_type, suggested_correction,
 			       confidence, model, patch_state, anchor_offset, anchor_occurrence, chunk_text_sha256)
-			VALUES ($1, $2, $3, 0, 0, 10, $4, 'misheard_proper_noun', $5, 0.9, 'm', 'proposed', $6, 0, $7)
+			VALUES ($1, $2, $3, 0, 0, 10, $4, $8, $5, 0.9, 'm', 'proposed', $6, 0, $7)
 			RETURNING id`,
-			tID, path, chunk.ID, original, correction, strings.Index(source, original), sha).Scan(&id); err != nil {
+			tID, path, chunk.ID, original, correction, strings.Index(source, original), sha, issueType).Scan(&id); err != nil {
 			t.Fatalf("seed finding: %v", err)
 		}
 		return id
@@ -58,7 +60,7 @@ func TestIntegrationApplyRecasesLowercaseCorrection(t *testing.T) {
 	}
 
 	// decide --yes: an apply decision moves the finding to accepted.
-	byDecide := propose("Bene Jessarit", "bene gesserit")
+	byDecide := propose("Bene Jessarit", "bene gesserit", patch.IssueProperNoun)
 	recipe := strings.Repeat("c3", 32)
 	registerTestRecipe(t, conn, recipe, 1)
 	if _, err := d.ApplyDecisions(ctx, recipe, []DecisionEvent{{
@@ -67,10 +69,14 @@ func TestIntegrationApplyRecasesLowercaseCorrection(t *testing.T) {
 	}}); err != nil {
 		t.Fatalf("apply decision: %v", err)
 	}
-	// A reviewer's accept through the MCP tool.
-	byReviewer := propose("Dermstrang", "durmstrang")
-	if err := d.SetPatchState(ctx, byReviewer, patch.StateProposed, patch.StateAccepted, "mcp:it"); err != nil {
-		t.Fatalf("accept: %v", err)
+	// Reviewers' accepts through the MCP tool: a name split in two, and a
+	// sentence-opening misheard word split in two.
+	byReviewer := propose("Dermstrang", "durm strang", patch.IssueProperNoun)
+	byWord := propose("Their", "they are", "misheard_word")
+	for _, id := range []string{byReviewer, byWord} {
+		if err := d.SetPatchState(ctx, id, patch.StateProposed, patch.StateAccepted, "mcp:it"); err != nil {
+			t.Fatalf("accept %s: %v", id, err)
+		}
 	}
 	// A direct edit through create_transcript_correction.
 	plan, err := patch.PlanDirectEdit(source, nil, patch.Patch{
@@ -89,7 +95,7 @@ func TestIntegrationApplyRecasesLowercaseCorrection(t *testing.T) {
 		t.Fatalf("manual correction: %v", err)
 	}
 
-	ids := []string{byDecide, byReviewer, byEdit}
+	ids := []string{byDecide, byReviewer, byWord, byEdit}
 	stored := map[string][2]string{}
 	for _, id := range ids {
 		c, k := keyOf(id)
@@ -141,7 +147,8 @@ func TestIntegrationApplyRecasesLowercaseCorrection(t *testing.T) {
 
 	for id, w := range map[string][2]string{
 		byDecide:   {"Bene Jessarit", "Bene Gesserit"},
-		byReviewer: {"Dermstrang", "Durmstrang"},
+		byReviewer: {"Dermstrang", "Durm Strang"},
+		byWord:     {"Their", "They are"},
 		byEdit:     {"Creature's", "Kreacher's"},
 	} {
 		var state, before, after string
