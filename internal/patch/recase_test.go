@@ -37,6 +37,13 @@ func TestRecase(t *testing.T) {
 		{"minor words stay lowercase after the first", "Dermstrang", "durm of strang", "Durm of Strang"},
 		{"name particle stays lowercase", "Ludwig Vanbeethoven", "ludwig van beethoven", "Ludwig van Beethoven"},
 		{"a minor word first is still capitalised", "Thereupon", "the reupon", "The Reupon"},
+		{"minor word with attached punctuation", "Dermstrang", "durm of, strang", "Durm of, Strang"},
+		// A one-word span is all capitalised whether it is a name or a
+		// sentence opener; the overlay cannot tell them apart, so a split
+		// sentence-initial word title-cases its non-minor words. Intended: it
+		// is right for names ("Durm Strang"), and decide applies far more
+		// proper-noun splits than word splits.
+		{"sentence-initial word split in two (intended)", "Their", "they are", "They Are"},
 		{"only the first span word capitalised", "Morgan le", "morgana le fay", "Morgana le fay"},
 		{"first span word lowercase: unchanged", "an Creature", "and kreacher came", "and kreacher came"},
 

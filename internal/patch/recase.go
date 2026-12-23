@@ -57,7 +57,7 @@ func Recase(span, correction string) string {
 	case allCapitalised(orig):
 		for i, r := range words {
 			w := correction[r.start:r.end]
-			if i > 0 && minorWords[w] {
+			if i > 0 && minorWords[strings.TrimFunc(w, notLetter)] {
 				emit(i, w) // title case keeps "of", "the", "le", … lowercase
 				continue
 			}
@@ -172,6 +172,10 @@ func allCaps(w string) bool {
 	}
 	return letters >= 2
 }
+
+// notLetter reports whether r is not a letter (TrimFunc's cut set for the
+// minor-word lookup, so "of," and "the." still match).
+func notLetter(r rune) bool { return !unicode.IsLetter(r) }
 
 // hasUpper reports whether s has any upper- or title-case letter.
 func hasUpper(s string) bool {
