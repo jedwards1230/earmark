@@ -269,6 +269,43 @@ func TestProcessTranscript_RebuildIsByteIdentical(t *testing.T) {
 	require.Contains(t, texts[0], "message")
 }
 
+// TestProcessTranscript_RecasesLowercaseCorrection: on a cased transcript an
+// all-lowercase correction lands with the span's capitalisation (patch.Recase),
+// the recased text is what applied_after_text records, and every rebuild gives
+// the same text.
+func TestProcessTranscript_RecasesLowercaseCorrection(t *testing.T) {
+	fdb := &fakeDB{}
+	w := &Worker{ctx: context.Background(), db: fdb, log: log.NewLogger("worker-test")}
+	cfg := &config.Config{ChunkSize: 512}
+	tr := &db.Transcript{
+		ID:       "tid-recase",
+		JobID:    "job-recase",
+		FilePath: "/books/author/title/ch1.mp3",
+		RawText:  "The Bene Jessarit trained her at Dermstrang.",
+	}
+
+	pristine := pristineChunksFor(t, w, tr, cfg)
+	require.Len(t, pristine, 1, "fixture assumes a single chunk")
+	fdb.overlay = []db.CorrectionRow{
+		correctionRow("f1", 0, pristine[0].Text, "Bene Jessarit", "bene gesserit"),
+		correctionRow("f2", 0, pristine[0].Text, "Dermstrang", "durmstrang"),
+	}
+
+	for i := range 2 {
+		fdb.chunks, fdb.appliedRecs = nil, nil
+		require.NoError(t, w.processTranscript(cfg, tr), "rebuild %d", i)
+		require.Len(t, fdb.chunks, 1)
+		require.Equal(t, "The Bene Gesserit trained her at Durmstrang.", fdb.chunks[0].Text, "rebuild %d", i)
+		require.Equal(t, pristine[0].Text, fdb.chunks[0].SourceText)
+		require.ElementsMatch(t, []db.AppliedFinding{
+			{ID: "f1", Before: "Bene Jessarit", After: "Bene Gesserit"},
+			{ID: "f2", Before: "Dermstrang", After: "Durmstrang"},
+		}, fdb.appliedRecs, "rebuild %d", i)
+	}
+	// The stored correction is never rewritten.
+	require.Equal(t, "bene gesserit", *fdb.overlay[0].SuggestedCorrection)
+}
+
 // TestProcessTranscript_OverlayLoadFailureFailsClosed: if the overlay cannot be
 // read we must NOT embed pristine text as though it were corrected. In the
 // corpus that is indistinguishable from "there were no corrections", so the

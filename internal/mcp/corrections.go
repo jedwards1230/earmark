@@ -412,6 +412,7 @@ func (h *ToolHandlers) handleCreateCorrection(ctx context.Context, req *mcp.Call
 		},
 		Correction: correction,
 		ChunkHash:  strings.TrimSpace(args.getString("expected_chunk_sha256", "")),
+		IssueType:  issueType,
 	}
 
 	plan, err := patch.PlanDirectEdit(target.Pristine, overlay[target.ChunkIndex], edit)
@@ -522,6 +523,7 @@ func buildCorrectionEntry(c db.CorrectionDetail) CorrectionEntry {
 		},
 		Correction: derefString(c.SuggestedCorrection),
 		ChunkHash:  derefString(c.ChunkTextSHA256),
+		IssueType:  c.IssueType,
 	}})
 
 	switch {
