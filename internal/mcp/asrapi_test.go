@@ -164,13 +164,20 @@ func runnerRoutes(t *testing.T) []apiRoute {
 			out = append(out, rt)
 		}
 	}
-	if len(out) != 13 {
-		t.Fatalf("want 13 runner routes, got %d", len(out))
+	if len(out) != 14 {
+		t.Fatalf("want 14 runner routes, got %d", len(out))
 	}
 	return out
 }
 
-func concrete(pattern string) string { return strings.ReplaceAll(pattern, "{id}", testJobID) }
+// concrete fills a route pattern's {id}, and gives the runner source the
+// version query it requires.
+func concrete(pattern string) string {
+	if pattern == "/api/v1/asr/runner-source" {
+		return pattern + "?version=v1.2.3"
+	}
+	return strings.ReplaceAll(pattern, "{id}", testJobID)
+}
 
 // TestASRAuth: every runner route fails closed without RUNNER_API_TOKEN,
 // 401s a missing, wrong or CONTROL token, and the runner token opens none of
@@ -218,13 +225,17 @@ func TestASRAuth(t *testing.T) {
 
 // TestASRStoreUnavailable: a database without the runner capability (the
 // demo, the plain mocks) answers 503 after authentication, never panics —
-// except the arbiter resume, a no-op that never touches the store.
+// except the arbiter resume and the runner source, which never touch the
+// store (a dev build serves no runner version: 404).
 func TestASRStoreUnavailable(t *testing.T) {
 	_, h := asrServer(&SimpleMockDB{})
 	for _, rt := range runnerRoutes(t) {
 		want := http.StatusServiceUnavailable
-		if rt.Pattern == "/api/v1/asr/arbiter/resume" {
+		switch rt.Pattern {
+		case "/api/v1/asr/arbiter/resume":
 			want = http.StatusOK
+		case "/api/v1/asr/runner-source":
+			want = http.StatusNotFound
 		}
 		w := asrDo(t, h, rt.Method, concrete(rt.Pattern), testRunnerToken, `{"runner":"r"}`)
 		if w.Code != want {
@@ -555,7 +566,7 @@ func TestASRInfo(t *testing.T) {
 	if w.Code != 200 || got.APIVersion != 1 || got.SchemaVersion != 19 || got.ServerVersion == "" {
 		t.Fatalf("%d %+v", w.Code, got)
 	}
-	for _, feat := range []string{"control", "claim", "jobs", "heartbeat", "update-state", "gpu-parked", "arbiter-resume"} {
+	for _, feat := range []string{"control", "claim", "jobs", "heartbeat", "update-state", "gpu-parked", "arbiter-resume", "runner-source"} {
 		found := false
 		for _, g := range got.Features {
 			found = found || g == feat

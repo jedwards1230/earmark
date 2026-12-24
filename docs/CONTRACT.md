@@ -511,11 +511,22 @@ INSERT INTO runner_control (id, paused) VALUES (1, false) ON CONFLICT (id) DO NO
   (`desired_runner_version_source`, see "Following the server version" below). Skew =
   `desired_runner_version` set and ≠ `runner_version`. The runner reads the
   desired version every poll cycle and, **between jobs** (no claimed job) and not
-  in `analyze` phase, fetches `runner/runner.py` at that ref (a release tag, or a
-  full commit SHA — the ref must match `[A-Za-z0-9._-]+`) from
-  `raw.githubusercontent.com` (mirroring the ansible `get_url`), runs it with
+  in `analyze` phase, fetches `runner/runner.py` for that ref (a release tag, or a
+  full commit SHA — the ref must match `[A-Za-z0-9._-]+`) **from the earmark
+  server**: `GET /api/v1/asr/runner-source?version=<ref>` with the runner token
+  (§2.12.3) returns the `runner.py` embedded in the server's own build, and the
+  runner refuses a body whose SHA-256 differs from the `X-Runner-Source-SHA256`
+  header. The server serves only its own build (its `vX.Y.Z` tag, with or
+  without the `v`, or its full commit SHA); for any other ref it answers `404`
+  and the runner falls back to `raw.githubusercontent.com/<RUNNER_SOURCE_REPO>/<ref>/runner/runner.py`
+  without a token, which works only while the repository is public. Only a `404`
+  falls back: a `401`/`403`, a `5xx`, a transport error or a digest mismatch fails
+  the attempt (`failed`, with the reason). It then runs the file with
   `--self-check` (parse/import, no model load), atomically swaps it in (keeping a
-  `.backup`), writes the `VERSION` file, and re-execs. Updating while `paused` is
+  `.backup`), writes the `VERSION` file, and re-execs. A runner older than the
+  route fetches from GitHub raw only, so the first update **into** a release
+  with the route still needs GitHub; every update after that is served by the
+  earmark server. Updating while `paused` is
   allowed (idle is the safe time); the model reload on the re-exec'd startup goes
   through the normal park gate, so it yields to a game/eval.
 - **`runner_update_state`** — the update state machine, written by the runner
@@ -3245,7 +3256,7 @@ a runner token is a `401` on the control mutations and a control token a `401`
 on the runner routes.
 
 **Machine-readable contract**: `docs/openapi.yaml` (OpenAPI 3.1) specifies the
-ten control `/api/v1` operations above plus the thirteen ASR runner
+ten control `/api/v1` operations above plus the fourteen ASR runner
 operations of §2.12.3 (security scheme `runnerBearer`), and is embedded in the binary, served at
 `GET /api/v1/openapi.yaml`. It covers **only** this JSON API — the htmx
 dashboard routes below return HTML fragments and are deliberately out of scope.
@@ -3268,7 +3279,10 @@ that at its own release tag; an operator request overrides it until cleared.
 
 Try a pull request's runner on the GPU host — pin the PR head's **full 40-character
 commit SHA** (a branch name has a `/`, which the runner's ref check refuses; the commit
-must be pushed to the repository the runner fetches from, `RUNNER_SOURCE_REPO`):
+must be pushed to the repository the runner fetches from, `RUNNER_SOURCE_REPO`). The
+earmark server serves only its own build's `runner.py`, so a SHA that is not the deployed
+server's commit comes from GitHub raw — which works only while the repository is public;
+for a private repository, deploy that commit's server image instead (§1.4):
 
 ```bash
 curl -fsS -X POST https://<host>/api/v1/runner/update \
@@ -3629,7 +3643,7 @@ the status code alone, never the body (see Auth):
 
 | Method | Path | Body | Success |
 |---|---|---|---|
-| `GET` | `/api/v1/asr/info` | — | `200 {"apiVersion":1,"serverVersion":"<build>","schemaVersion":<goose version>,"features":[…]}` — discovery; `features` names the supported route groups: `control`, `heartbeat`, `gpu-parked`, `update-state`, `claim`, `jobs`, `arbiter-resume`. |
+| `GET` | `/api/v1/asr/info` | — | `200 {"apiVersion":1,"serverVersion":"<build>","schemaVersion":<goose version>,"features":[…]}` — discovery; `features` names the supported route groups: `control`, `heartbeat`, `gpu-parked`, `update-state`, `claim`, `jobs`, `arbiter-resume`, `runner-source`. |
 | `GET` | `/api/v1/asr/control` | — | `200 {"paused","runLimit","phase","pendingWork","desiredRunnerVersion","runnerUpdateState","runnerVersion","gpuParked","heartbeatAgeSeconds","desiredRunnerVersionSource"}` — one unlocked read of `runner_control` (missing row → not paused, `runLimit` null, `phase` `"idle"`, versions null; NULL phase → `"idle"`) plus `EXISTS (pending AND attempts < 3)`. `gpuParked` is `runner_gpu_parked` (only a definite `true` means parked); `heartbeatAgeSeconds` is `now() - runner_heartbeat_at` (null = never stamped); `desiredRunnerVersionSource` (added with migration 00021) is `operator`, `follow` or null — who set `desiredRunnerVersion` (§1.4 "Following the server version"), informational. Advisory, like the runner's own reads. |
 | `POST` | `/api/v1/asr/heartbeat` | `{"version":string}` + the optional self-report `{"runner","host","pid","startedAt","gpu","lastError","logTail","appliesLexicons"}` (§1.12) | `204` — `runner_heartbeat_at = now()`, plus `runner_version` when `version` is non-empty (empty/absent = liveness only). That UPDATE alone decides the response. With `runner` set, the self-report is then upserted into `runner_reports` best-effort: a malformed report is skipped and a failed upsert logged, never turning the `204` into an error (§1.12). |
 | `PUT` | `/api/v1/asr/gpu-parked` | `{"parked":bool}` (required) | `204` — `runner_gpu_parked = parked` (§1.4 "Acknowledgement"). |
@@ -3642,6 +3656,7 @@ the status code alone, never the body (see Auth):
 | `POST` | `/api/v1/asr/jobs/{id}/release-transient` | `{"runner","error"}` | `200 {"status":"pending"\|"failed"\|null}` — §1.3 "Transient vs permanent failures" (attempt kept; `failed` with `max attempts reached; last transient error: …` at 3 attempts; error NUL-stripped and truncated to 2000); `null` = not this runner's claim. |
 | `POST` | `/api/v1/asr/jobs/{id}/fail` | `{"runner","error"}` | `200 {"failed":bool}` — §1.3 "Mark failed" (error NUL-stripped and truncated to 2000 — a NUL, which Postgres text rejects, must not turn a fail into a `422` that leaves the job claimed), guarded on the claim. |
 | `POST` | `/api/v1/asr/arbiter/resume` | `{}` (optional `{"actor":string}`, ignored; empty body allowed) | `200 {"rowMissing":false,"yieldCleared":false,"legacyReleased":false}` — a compatibility no-op, see "gpu-arbiter resume" below. |
+| `GET` | `/api/v1/asr/runner-source?version=<ref>` | — | `200` — the `runner.py` embedded in this server's build (package `runner`, `go:embed`), byte for byte, as `text/x-python; charset=utf-8` with `X-Runner-Source-SHA256` (lowercase hex SHA-256 of the body), `X-Runner-Source-Version` (the ref served) and `Cache-Control: no-store`; no database access. Served only when `<ref>` **is** this build: a release build's tag with or without the `v` (`0.63.0` and `v0.63.0` both match a server stamped `0.63.0`; the follower and the runner use `vX.Y.Z`), or the build's full 40-character commit SHA, case-insensitive. Any other ref (and every ref on a `dev` build) → `404 {"error":"runner <ref> is not served by this server (it serves <tag> or <sha>)"}`, the runner's cue to fall back to GitHub raw (§1.4). A missing ref, or one outside `[A-Za-z0-9._-]{1,128}`, → `400`. The self-update's source (§1.4); the runner checks the digest and never falls back on anything but a `404`. |
 
 **complete.** Body `{"runner", "language" (required, non-empty), "modelName" (required,
 non-empty), "durationSeconds" (required),

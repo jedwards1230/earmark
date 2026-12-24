@@ -1044,29 +1044,66 @@ class _ApiConn:
         raises _ApiError otherwise. The body is serialized with allow_nan=False,
         so a NaN raises ValueError here (permanent): it can never become valid.
         """
-        url = self.base_url + _API_PREFIX + path
-        headers = {
-            "Authorization": f"Bearer {self._token}",
-            "User-Agent": _API_USER_AGENT,
-            "Accept": "application/json",
-        }
+        headers = {"Accept": "application/json"}
         data = None
         if body is not None:
             data = json.dumps(
                 body, allow_nan=False, ensure_ascii=False, separators=(",", ":")
             ).encode("utf-8")
             headers["Content-Type"] = "application/json"
-        req = urllib.request.Request(url, data=data, method=method, headers=headers)
         what = f"{method} {_API_PREFIX}{path}"
+        status, raw, _ = self._send(method, path, data, headers, timeout, what)
+        if 200 <= status < 300 or status in allow:
+            return status, self._decode(what, status, raw)
+        raise self._status_error(what, status, raw)
+
+    def get_raw(
+        self, path: str, *, timeout: float = API_TIMEOUT_SECONDS, accept: str = "*/*"
+    ) -> tuple[int, bytes, Any]:
+        """One authenticated GET whose body is not JSON (the runner source):
+        returns (status, body bytes, response headers) for a 2xx or a 404 — the
+        caller decides what a 404 means — and raises _ApiError otherwise, with
+        the same classification as request()."""
+        what = f"GET {_API_PREFIX}{path}"
+        status, raw, resp_headers = self._send(
+            "GET", path, None, {"Accept": accept}, timeout, what
+        )
+        if 200 <= status < 300 or status == 404:
+            return status, raw, resp_headers
+        raise self._status_error(what, status, raw)
+
+    def _send(
+        self,
+        method: str,
+        path: str,
+        data: bytes | None,
+        extra_headers: dict[str, str],
+        timeout: float,
+        what: str,
+    ) -> tuple[int, bytes, Any]:
+        """Send one authenticated request and return (status, body, headers)
+        for ANY HTTP status; a transport failure raises a transient _ApiError.
+        The token goes in the Authorization header only and never into an
+        error message."""
+        url = self.base_url + _API_PREFIX + path
+        headers = {
+            "Authorization": f"Bearer {self._token}",
+            "User-Agent": _API_USER_AGENT,
+            **extra_headers,
+        }
+        req = urllib.request.Request(url, data=data, method=method, headers=headers)
         status: int
         raw: bytes
+        resp_headers: Any = None
         refused: str | None = None
         try:
             with self._opener.open(req, timeout=timeout) as resp:
                 status = int(resp.status)
                 raw = resp.read()
+                resp_headers = resp.headers
         except urllib.error.HTTPError as exc:
             status = int(exc.code)
+            resp_headers = exc.headers
             try:
                 raw = exc.read() or b""
             except Exception:  # noqa: BLE001 — the status is what matters
@@ -1089,9 +1126,7 @@ class _ApiConn:
             # Transient: never let it discard a finished job (the startup
             # config check already rejects such a token).
             raise _ApiError(f"{what}: request refused by the HTTP client ({refused})", None, True)
-        if 200 <= status < 300 or status in allow:
-            return status, self._decode(what, status, raw)
-        raise self._status_error(what, status, raw)
+        return status, raw, resp_headers
 
     def _decode(self, what: str, status: int, raw: bytes) -> Any:
         if not raw.strip():
@@ -2030,8 +2065,9 @@ def _runner_heartbeat(conn: _ApiConn) -> None:
 # The dashboard writes runner_control.desired_runner_version + update state
 # 'requested'. Each poll cycle, BETWEEN jobs, the runner compares it to its own
 # RUNNER_VERSION and — when behind and not in the eval (analyze) phase — fetches
-# runner.py at the desired tag from raw.githubusercontent.com (mirroring the
-# ansible get_url), self-checks the fetched file in a subprocess, atomically
+# runner.py for the desired tag from the earmark server itself (the copy
+# embedded in its build, GET /api/v1/asr/runner-source; GitHub raw only when the
+# server answers 404), self-checks the fetched file in a subprocess, atomically
 # swaps it in (keeping a .backup), writes the VERSION file, and re-execs. The Go
 # side marks the update 'success' only once it sees a heartbeat carrying the new
 # version; the runner itself stamps that success on its first post-re-exec cycle.
@@ -2092,15 +2128,77 @@ def _set_update_state(
         log.debug("update-state write failed (non-fatal): %s", exc)
 
 
-def _fetch_runner_source(version: str) -> bytes:
-    """Fetch runner/runner.py at the given tag from GitHub raw (outbound-only,
-    public repo, no token — same provenance as the ansible get_url)."""
-    # `version` originates from the dashboard/API; a git tag or sha is the only
-    # legitimate value. Whitelist it before it reaches the URL — defence-in-depth
-    # against path traversal / URL injection even though desired_runner_version is
-    # operator-controlled behind the CONTROL_API_TOKEN gate.
-    if not re.fullmatch(r"[A-Za-z0-9._-]+", version):
+# The response header carrying the served file's SHA-256 (lowercase hex); the
+# runner refuses a body that does not match it.
+RUNNER_SOURCE_SHA256_HEADER = "X-Runner-Source-SHA256"
+_SHA256_HEX_RE = re.compile(r"[0-9a-f]{64}")
+_VERSION_REF_RE = re.compile(r"[A-Za-z0-9._-]+")
+
+
+def _validate_version_ref(version: str) -> None:
+    """`version` originates from the dashboard/API; a git tag or sha is the only
+    legitimate value. Whitelist it before it reaches a URL — defence-in-depth
+    against path traversal / URL injection even though desired_runner_version
+    is operator-controlled behind the CONTROL_API_TOKEN gate."""
+    if not _VERSION_REF_RE.fullmatch(version):
         raise RuntimeError(f"refusing to fetch invalid version string: {version!r}")
+
+
+def _fetch_runner_source(version: str, conn: _ApiConn) -> bytes:
+    """Fetch runner.py for `version` from the earmark server
+    (GET /api/v1/asr/runner-source, CONTRACT §2.12.3): the file embedded in the
+    server's own build, sent with the runner token and checked against the
+    X-Runner-Source-SHA256 header.
+
+    Falls back to GitHub raw ONLY when the server answers 404: a server older
+    than the route, or one that does not serve this version (it serves only
+    its own build). Any other failure — 401/403 (a token problem), 5xx, a
+    transport error, a digest mismatch — raises, with no fallback."""
+    _validate_version_ref(version)
+    path = "/runner-source?" + urllib.parse.urlencode({"version": version})
+    status, data, headers = conn.get_raw(
+        path, timeout=RUNNER_SELF_UPDATE_TIMEOUT, accept="text/x-python"
+    )
+    if status == 404:
+        detail = _api_error_text(data)
+        log.info(
+            "earmark server does not serve runner %s (HTTP 404%s); falling back "
+            "to GitHub raw",
+            version,
+            f": {detail}" if detail else "",
+        )
+        try:
+            return _fetch_runner_source_github(version)
+        except Exception as exc:
+            raise RuntimeError(
+                f"earmark server answered 404 for runner {version} and the GitHub "
+                f"fallback failed: {exc}"
+            ) from exc
+    if status != 200:
+        raise RuntimeError(f"runner source {version}: unexpected HTTP {status}")
+    want = ((headers.get(RUNNER_SOURCE_SHA256_HEADER) if headers is not None else None)
+            or "").strip().lower()
+    if not _SHA256_HEX_RE.fullmatch(want):
+        raise RuntimeError(
+            f"runner source {version}: response has no valid "
+            f"{RUNNER_SOURCE_SHA256_HEADER} header; refusing it"
+        )
+    if not data:
+        raise RuntimeError(f"runner source {version}: the server sent an empty body")
+    got = hashlib.sha256(data).hexdigest()
+    if got != want:
+        raise RuntimeError(
+            f"runner source {version}: sha256 mismatch (header {want}, body {got}); "
+            f"refusing it"
+        )
+    return data
+
+
+def _fetch_runner_source_github(version: str) -> bytes:
+    """Fetch runner/runner.py at the given tag from GitHub raw (outbound-only,
+    no token). The fallback for a server that does not serve the version; it
+    works only while the repository is public."""
+    _validate_version_ref(version)
     url = (
         f"https://raw.githubusercontent.com/{RUNNER_SOURCE_REPO}/"
         f"{version}/runner/runner.py"
@@ -2164,7 +2262,7 @@ def _process_user() -> str:
     return f"user={os.environ.get('USERNAME', 'unknown')}"
 
 
-def _perform_self_update(desired: str) -> None:
+def _perform_self_update(desired: str, conn: _ApiConn) -> None:
     """Fetch → temp-write → self-check → atomic swap (keep .backup) → write
     VERSION. Raises on any failure WITHOUT having replaced the running file
     (the swap is the last, atomic step; a half-fetch leaves the original intact).
@@ -2182,9 +2280,10 @@ def _perform_self_update(desired: str) -> None:
             f"({_process_user()}): self-update needs the install dir + runner.py "
             f"owned by the runner user (see the asr-runner role / earmark#92)"
         )
-    data = _fetch_runner_source(desired)
+    data = _fetch_runner_source(desired, conn)
     # Log the integrity digest so it can be matched against the ansible role's
     # asr_runner_source_checksum for the same tag (provenance audit trail).
+    # A server-sourced file was already checked against the server's digest.
     log.info(
         "fetched runner %s (%d bytes) sha256=%s",
         desired,
@@ -2309,7 +2408,7 @@ def _maybe_self_update(conn: _ApiConn) -> bool:
     )
     _set_update_state(conn, UPDATE_STATE_UPDATING, None, desired)
     try:
-        _perform_self_update(desired)  # type: ignore[arg-type]
+        _perform_self_update(desired, conn)  # type: ignore[arg-type]
     except Exception as exc:
         log.exception("self-update to %s failed", desired)
         _set_update_state(
