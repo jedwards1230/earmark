@@ -1,0 +1,64 @@
+# Gate 0 books: in-copyright fantasy/SF with the most applied judge corrections
+# (2026-12-05). `match` is a substring of the book's directory under /books/.
+# Catalogue descriptions for lexicon generation are not kept here; fetch them
+# from Audiobookshelf into <work>/lexin/<key>.desc.
+
+[books.brisingr]
+match = "Brisingr: The Inheritance Cycle"
+title = "Brisingr"
+author = "Christopher Paolini"
+series = "The Inheritance Cycle #3"
+
+[books.eragon]
+match = "Eragon: Inheritance, Book 1"
+title = "Eragon"
+author = "Christopher Paolini"
+series = "The Inheritance Cycle #1"
+
+[books.chapterhouse]
+match = "Chapterhouse Dune"
+title = "Chapterhouse Dune"
+author = "Frank Herbert"
+series = "Dune #6"
+
+[books.dcc]
+match = "Dungeon Crawler Carl: A LitRPG"
+title = "Dungeon Crawler Carl"
+author = "Matt Dinniman"
+series = "Dungeon Crawler Carl #1"
+
+[books.alien-clay]
+match = "Alien Clay"
+title = "Alien Clay"
+author = "Adrian Tchaikovsky"
+series = ""
+
+[books.xenocide]
+match = "Xenocide"
+title = "Xenocide"
+author = "Orson Scott Card"
+series = "The Ender Saga #3"
+
+[books.fifth-season]
+match = "The Fifth Season"
+title = "The Fifth Season"
+author = "N. K. Jemisin"
+series = "The Broken Earth #1"
+
+[books.hp-azkaban]
+match = "Prisoner of Azkaban"
+title = "Harry Potter and the Prisoner of Azkaban"
+author = "J.K. Rowling"
+series = "Harry Potter #3"
+
+[books.foundation-earth]
+match = "Foundation and Earth"
+title = "Foundation and Earth"
+author = "Isaac Asimov"
+series = "Foundation #7"
+
+[books.deaths-end]
+match = "Death's End"
+title = "Death's End"
+author = "Cixin Liu"
+series = "The Remembrance of Earth's Past #3"

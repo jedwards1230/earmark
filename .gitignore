@@ -16,3 +16,6 @@ coverage.html
 
 # Playwright MCP screenshot/output dir (AI-agent visual verification)
 .playwright-mcp/
+
+# Python bytecode (bench/asr, runner)
+__pycache__/

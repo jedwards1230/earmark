@@ -1,0 +1,415 @@
+{
+  "id": null,
+  "stored": false,
+  "title": "The Picture of Dorian Gray",
+  "recipe_id": "1134ee111c30999862050773cff353683f7ef6a910366736f6a79954d72d1c47",
+  "created_at": null,
+  "created_by": null,
+  "terms": [
+    {
+      "term": "Dorian Gray",
+      "kind": "character",
+      "aliases": [
+        "Gray",
+        "Prince Charming"
+      ],
+      "sounds_like": [
+        "Dorian Grey"
+      ],
+      "confidence": 0.98,
+      "source": "web"
+    },
+    {
+      "term": "Lord Henry Wotton",
+      "kind": "character",
+      "aliases": [
+        "Harry",
+        "Lord Henry"
+      ],
+      "sounds_like": [
+        "Wot-ton"
+      ],
+      "confidence": 0.97,
+      "source": "web"
+    },
+    {
+      "term": "Basil Hallward",
+      "kind": "character",
+      "aliases": [
+        "Basil"
+      ],
+      "sounds_like": [
+        "Hall-ward"
+      ],
+      "confidence": 0.97,
+      "source": "web"
+    },
+    {
+      "term": "Sibyl Vane",
+      "kind": "character",
+      "aliases": [
+        "Sybil"
+      ],
+      "sounds_like": [
+        "Sib-il Vane"
+      ],
+      "confidence": 0.96,
+      "source": "web"
+    },
+    {
+      "term": "James Vane",
+      "kind": "character",
+      "aliases": [
+        "Jim",
+        "Jim Vane"
+      ],
+      "sounds_like": [
+        "James Vain"
+      ],
+      "confidence": 0.93,
+      "source": "web"
+    },
+    {
+      "term": "Mrs. Vane",
+      "kind": "character",
+      "aliases": [],
+      "sounds_like": [
+        "Mrs Vane"
+      ],
+      "confidence": 0.9,
+      "source": "web"
+    },
+    {
+      "term": "Alan Campbell",
+      "kind": "character",
+      "aliases": [
+        "Campbell"
+      ],
+      "sounds_like": [
+        "Alan Cambell"
+      ],
+      "confidence": 0.9,
+      "source": "web"
+    },
+    {
+      "term": "Adrian Singleton",
+      "kind": "character",
+      "aliases": [
+        "Adrian"
+      ],
+      "sounds_like": [
+        "Adrian Sing-gle-ton"
+      ],
+      "confidence": 0.85,
+      "source": "web"
+    },
+    {
+      "term": "Duchess of Monmouth",
+      "kind": "character",
+      "aliases": [
+        "Duchess"
+      ],
+      "sounds_like": [
+        "Duchess of Mon-muth"
+      ],
+      "confidence": 0.85,
+      "source": "web"
+    },
+    {
+      "term": "Lady Agatha",
+      "kind": "character",
+      "aliases": [],
+      "sounds_like": [
+        "Ay-gatha"
+      ],
+      "confidence": 0.8,
+      "source": "web"
+    },
+    {
+      "term": "Lady Brandon",
+      "kind": "character",
+      "aliases": [],
+      "sounds_like": [
+        "Lady Brand-un"
+      ],
+      "confidence": 0.8,
+      "source": "web"
+    },
+    {
+      "term": "Lord George Fermor",
+      "kind": "character",
+      "aliases": [
+        "Lord Fermor"
+      ],
+      "sounds_like": [
+        "Lord Fur-mor"
+      ],
+      "confidence": 0.75,
+      "source": "web"
+    },
+    {
+      "term": "Lady Margaret Devereux",
+      "kind": "character",
+      "aliases": [
+        "Lady Margaret"
+      ],
+      "sounds_like": [
+        "Dev-er-oo"
+      ],
+      "confidence": 0.7,
+      "source": "web"
+    },
+    {
+      "term": "Lord Kelso",
+      "kind": "character",
+      "aliases": [],
+      "sounds_like": [
+        "Lord Kel-so"
+      ],
+      "confidence": 0.7,
+      "source": "web"
+    },
+    {
+      "term": "Victor",
+      "kind": "character",
+      "aliases": [],
+      "sounds_like": [],
+      "confidence": 0.75,
+      "source": "web"
+    },
+    {
+      "term": "Hetty Merton",
+      "kind": "character",
+      "aliases": [],
+      "sounds_like": [
+        "Het-ty Mer-ton"
+      ],
+      "confidence": 0.7,
+      "source": "web"
+    },
+    {
+      "term": "Mr. Erskine",
+      "kind": "character",
+      "aliases": [],
+      "sounds_like": [
+        "Mister Er-skin"
+      ],
+      "confidence": 0.7,
+      "source": "web"
+    },
+    {
+      "term": "Sir Thomas Burdon",
+      "kind": "character",
+      "aliases": [],
+      "sounds_like": [
+        "Sir Thomas Bur-dun"
+      ],
+      "confidence": 0.65,
+      "source": "web"
+    },
+    {
+      "term": "Madame de Ferrol",
+      "kind": "character",
+      "aliases": [],
+      "sounds_like": [
+        "Mad-am duh Fer-ol"
+      ],
+      "confidence": 0.6,
+      "source": "web"
+    },
+    {
+      "term": "Gladys Harley",
+      "kind": "character",
+      "aliases": [
+        "Gladys",
+        "Duchess of Harley"
+      ],
+      "sounds_like": [
+        "Gladys Har-lee"
+      ],
+      "confidence": 0.6,
+      "source": "web"
+    },
+    {
+      "term": "Lord Faudel-Phillips",
+      "kind": "character",
+      "aliases": [],
+      "sounds_like": [
+        "Lord Fawdel Fil-ips"
+      ],
+      "confidence": 0.6,
+      "source": "web"
+    },
+    {
+      "term": "Lady Narborough",
+      "kind": "character",
+      "aliases": [],
+      "sounds_like": [
+        "Lady Nar-bruh"
+      ],
+      "confidence": 0.6,
+      "source": "web"
+    },
+    {
+      "term": "Victoria Wotton",
+      "kind": "character",
+      "aliases": [],
+      "sounds_like": [
+        "Victoria Wot-ton"
+      ],
+      "confidence": 0.6,
+      "source": "web"
+    },
+    {
+      "term": "Parker",
+      "kind": "character",
+      "aliases": [],
+      "sounds_like": [
+        "Par-ker"
+      ],
+      "confidence": 0.55,
+      "source": "web"
+    },
+    {
+      "term": "Francis",
+      "kind": "character",
+      "aliases": [],
+      "sounds_like": [
+        "Fran-sis"
+      ],
+      "confidence": 0.5,
+      "source": "knowledge"
+    },
+    {
+      "term": "Leaf",
+      "kind": "character",
+      "aliases": [],
+      "sounds_like": [
+        "Leef"
+      ],
+      "confidence": 0.5,
+      "source": "web"
+    },
+    {
+      "term": "Blue Gate Fields",
+      "kind": "place",
+      "aliases": [],
+      "sounds_like": [
+        "Blue Gayt Feelds"
+      ],
+      "confidence": 0.6,
+      "source": "web"
+    },
+    {
+      "term": "Selby Royal",
+      "kind": "place",
+      "aliases": [],
+      "sounds_like": [
+        "Sel-bee Roy-al"
+      ],
+      "confidence": 0.55,
+      "source": "knowledge"
+    },
+    {
+      "term": "Treadley",
+      "kind": "place",
+      "aliases": [],
+      "sounds_like": [
+        "Tred-lee"
+      ],
+      "confidence": 0.5,
+      "source": "knowledge"
+    },
+    {
+      "term": "Holborn",
+      "kind": "place",
+      "aliases": [],
+      "sounds_like": [
+        "Hole-bun"
+      ],
+      "confidence": 0.5,
+      "source": "knowledge"
+    },
+    {
+      "term": "Covent Garden",
+      "kind": "place",
+      "aliases": [],
+      "sounds_like": [
+        "Cov-ent Gar-den"
+      ],
+      "confidence": 0.4,
+      "source": "knowledge"
+    },
+    {
+      "term": "Whitechapel",
+      "kind": "place",
+      "aliases": [],
+      "sounds_like": [
+        "Whit-chap-el"
+      ],
+      "confidence": 0.35,
+      "source": "knowledge"
+    },
+    {
+      "term": "Algiers",
+      "kind": "place",
+      "aliases": [],
+      "sounds_like": [
+        "Al-jeers"
+      ],
+      "confidence": 0.35,
+      "source": "knowledge"
+    },
+    {
+      "term": "Mademoiselle de Maupin",
+      "kind": "thing",
+      "aliases": [],
+      "sounds_like": [
+        "Mad-mwah-zel duh Mo-pan"
+      ],
+      "confidence": 0.5,
+      "source": "knowledge"
+    },
+    {
+      "term": "Émaux et Camées",
+      "kind": "thing",
+      "aliases": [],
+      "sounds_like": [
+        "Ay-mo ay Cam-ay"
+      ],
+      "confidence": 0.4,
+      "source": "knowledge"
+    },
+    {
+      "term": "Carlington",
+      "kind": "organization",
+      "aliases": [],
+      "sounds_like": [
+        "Car-ling-ton"
+      ],
+      "confidence": 0.35,
+      "source": "knowledge"
+    },
+    {
+      "term": "Dartmoor",
+      "kind": "organization",
+      "aliases": [],
+      "sounds_like": [
+        "Dart-moor"
+      ],
+      "confidence": 0.3,
+      "source": "knowledge"
+    }
+  ],
+  "provider": "litellm",
+  "model_alias": "anthropic/claude-haiku-5-5",
+  "model_resolved": "anthropic/claude-haiku-5-5",
+  "web_search": true,
+  "prompt_version": "lexicon@v1",
+  "prompt_sha256": "43d038a0c567d435afb412a3d391929221eb9df94ae2cb2da311696c03ba4a03",
+  "usage": {
+    "input_tokens": 15936,
+    "output_tokens": 6416,
+    "cost_usd": 0.01450436
+  }
+}
