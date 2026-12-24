@@ -539,7 +539,6 @@ func TestBuildOverlay(t *testing.T) {
 // TestGetCorrectionOverlay_ScansRows drives the real query + scan path against a
 // mock pool (no live Postgres): the bound state filter and every scanned column.
 func TestGetCorrectionOverlay_ScansRows(t *testing.T) {
-	database := newTestDB()
 	mock, err := pgxmock.NewPool()
 	if err != nil {
 		t.Fatalf("new mock pool: %v", err)
@@ -567,9 +566,9 @@ func TestGetCorrectionOverlay_ScansRows(t *testing.T) {
 		WillReturnRows(rows)
 	mock.ExpectRollback()
 
-	got, readAt, err := database.getCorrectionOverlay(context.Background(), mock, "t-1")
+	got, readAt, err := ReadCorrectionOverlay(context.Background(), mock, "t-1")
 	if err != nil {
-		t.Fatalf("getCorrectionOverlay: %v", err)
+		t.Fatalf("ReadCorrectionOverlay: %v", err)
 	}
 	// The watermark comes from the SERVER, in the same transaction as the read.
 	// The worker and the reviewer's decision may be written by different pods, so

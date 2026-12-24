@@ -137,7 +137,7 @@ var overlayWatermarkSQL = `SELECT now()`
 // leaves it flagged embedding_stale, so the rebuild still has to run and still
 // has to clear the flag safely.
 func (db *DB) GetCorrectionOverlay(ctx context.Context, transcriptID string) ([]CorrectionRow, time.Time, error) {
-	return db.getCorrectionOverlay(ctx, db.pool, transcriptID)
+	return ReadCorrectionOverlay(ctx, db.pool, transcriptID)
 }
 
 // ReadCorrectionOverlay is GetCorrectionOverlay over a caller's connection
@@ -145,18 +145,12 @@ func (db *DB) GetCorrectionOverlay(ctx context.Context, transcriptID string) ([]
 // It exists for tools that read a database they must not open with New, which
 // migrates it — the quality bench (bench/quality) reads production this way,
 // on a read-only connection, so its "final" text replays exactly the findings
-// the worker would.
-func ReadCorrectionOverlay(ctx context.Context, b txBeginner, transcriptID string) ([]CorrectionRow, time.Time, error) {
-	return (*DB)(nil).getCorrectionOverlay(ctx, b, transcriptID)
-}
-
-// getCorrectionOverlay is the pool-parameterized core of GetCorrectionOverlay
-// so the query + scan path is testable against a mock pool. It reads nothing
-// from db (ReadCorrectionOverlay calls it on a nil *DB).
+// the worker would. Taking the connection as a parameter also makes the query
+// + scan path testable against a mock pool.
 //
 // It runs in a transaction purely to make the watermark and the rows come from
 // one snapshot; it writes nothing and is rolled back rather than committed.
-func (db *DB) getCorrectionOverlay(ctx context.Context, b txBeginner, transcriptID string) ([]CorrectionRow, time.Time, error) {
+func ReadCorrectionOverlay(ctx context.Context, b txBeginner, transcriptID string) ([]CorrectionRow, time.Time, error) {
 	var readAt time.Time
 
 	tx, err := b.Begin(ctx)
