@@ -1,6 +1,6 @@
 {
- "measured": "2026-12-24T03:41:58+00:00",
- "code_version": "c3ab48b3b9a8-dirty",
+ "measured": "2026-12-24T04:03:05+00:00",
+ "code_version": "4ac29cf4aa7e",
  "note": "public-domain set; aggregates only (no text). Rewrite with run.py --write-baseline.",
  "metrics": {
   "text": {

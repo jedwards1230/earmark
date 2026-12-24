@@ -28,7 +28,7 @@ is skipped with a message.
 
 ## Baseline (`pd`)
 
-Measured 2026-12-24 on `main` at `c3ab48b`, after the 2026-12-23 decide run
+Measured 2026-12-24 at `4ac29cf` (`main` at `c3ab48b` plus this bench), after the 2026-12-23 decide run
 (the library on Nemotron, the recasing fix of jedwards1230/earmark#272 applied).
 These are the numbers in `baseline-pd.json`.
 
