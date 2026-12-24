@@ -140,8 +140,19 @@ func (db *DB) GetCorrectionOverlay(ctx context.Context, transcriptID string) ([]
 	return db.getCorrectionOverlay(ctx, db.pool, transcriptID)
 }
 
+// ReadCorrectionOverlay is GetCorrectionOverlay over a caller's connection
+// (a *pgx.Conn, a pool) instead of a *DB: the same statement, states and scan.
+// It exists for tools that read a database they must not open with New, which
+// migrates it — the quality bench (bench/quality) reads production this way,
+// on a read-only connection, so its "final" text replays exactly the findings
+// the worker would.
+func ReadCorrectionOverlay(ctx context.Context, b txBeginner, transcriptID string) ([]CorrectionRow, time.Time, error) {
+	return (*DB)(nil).getCorrectionOverlay(ctx, b, transcriptID)
+}
+
 // getCorrectionOverlay is the pool-parameterized core of GetCorrectionOverlay
-// so the query + scan path is testable against a mock pool.
+// so the query + scan path is testable against a mock pool. It reads nothing
+// from db (ReadCorrectionOverlay calls it on a nil *DB).
 //
 // It runs in a transaction purely to make the watermark and the rows come from
 // one snapshot; it writes nothing and is rolled back rather than committed.

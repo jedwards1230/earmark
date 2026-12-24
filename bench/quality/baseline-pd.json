@@ -1,0 +1,152 @@
+{
+ "measured": "2026-12-24T03:41:58+00:00",
+ "code_version": "c3ab48b3b9a8-dirty",
+ "note": "public-domain set; aggregates only (no text). Rewrite with run.py --write-baseline.",
+ "metrics": {
+  "text": {
+   "dorian-gray": {
+    "ref_words": 79692,
+    "wer": 0.0144,
+    "cer": 0.006,
+    "names": 1927,
+    "name_recall": 0.9886,
+    "casing_f1": 0.9537,
+    "sentence_end_f1": 0.9193
+   },
+   "dracula": {
+    "ref_words": 161867,
+    "wer": 0.0188,
+    "cer": 0.0077,
+    "names": 3012,
+    "name_recall": 0.9734,
+    "casing_f1": 0.9228,
+    "sentence_end_f1": 0.8296
+   },
+   "frankenstein": {
+    "ref_words": 75170,
+    "wer": 0.0079,
+    "cer": 0.0032,
+    "names": 720,
+    "name_recall": 0.9931,
+    "casing_f1": 0.9317,
+    "sentence_end_f1": 0.8414
+   },
+   "worm-ouroboros": {
+    "ref_words": 168825,
+    "wer": 0.0346,
+    "cer": 0.0106,
+    "names": 6911,
+    "name_recall": 0.8194,
+    "casing_f1": 0.8131,
+    "sentence_end_f1": 0.8257
+   },
+   "all": {
+    "ref_words": 485554,
+    "wer": 0.0219,
+    "cer": 0.0077,
+    "names": 12570,
+    "name_recall": 0.8922,
+    "casing_f1": 0.8941,
+    "sentence_end_f1": 0.8529
+   }
+  },
+  "search": {
+   "semantic": {
+    "all": {
+     "n": 104,
+     "hit1": 0.3558,
+     "hit5": 0.6058,
+     "mrr": 0.458
+    },
+    "name": {
+     "n": 34,
+     "hit1": 0.5,
+     "hit5": 0.7647,
+     "mrr": 0.5963
+    },
+    "quote": {
+     "n": 33,
+     "hit1": 0.3636,
+     "hit5": 0.5152,
+     "mrr": 0.4313
+    },
+    "paraphrase": {
+     "n": 37,
+     "hit1": 0.2162,
+     "hit5": 0.5405,
+     "mrr": 0.3547
+    }
+   },
+   "semantic_book": {
+    "all": {
+     "n": 104,
+     "hit1": 0.375,
+     "hit5": 0.6442,
+     "mrr": 0.4885
+    },
+    "name": {
+     "n": 34,
+     "hit1": 0.5294,
+     "hit5": 0.7941,
+     "mrr": 0.6257
+    },
+    "quote": {
+     "n": 33,
+     "hit1": 0.3939,
+     "hit5": 0.5758,
+     "mrr": 0.4909
+    },
+    "paraphrase": {
+     "n": 37,
+     "hit1": 0.2162,
+     "hit5": 0.5676,
+     "mrr": 0.3601
+    }
+   },
+   "text": {
+    "all": {
+     "n": 67,
+     "hit1": 0.6269,
+     "hit5": 0.8209,
+     "mrr": 0.7012
+    },
+    "name": {
+     "n": 34,
+     "hit1": 0.2647,
+     "hit5": 0.6471,
+     "mrr": 0.4111
+    },
+    "quote": {
+     "n": 33,
+     "hit1": 1.0,
+     "hit5": 1.0,
+     "mrr": 1.0
+    }
+   },
+   "text_book": {
+    "all": {
+     "n": 67,
+     "hit1": 0.6269,
+     "hit5": 0.8209,
+     "mrr": 0.7012
+    },
+    "name": {
+     "n": 34,
+     "hit1": 0.2647,
+     "hit5": 0.6471,
+     "mrr": 0.4111
+    },
+    "quote": {
+     "n": 33,
+     "hit1": 1.0,
+     "hit5": 1.0,
+     "mrr": 1.0
+    }
+   }
+  },
+  "queries": {
+   "total": 104,
+   "unresolved": {}
+  }
+ }
+}

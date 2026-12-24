@@ -12,6 +12,7 @@ docs/
 !docs/openapi.yaml
 scripts/
 runner/
+bench/
 worktrees/
 compose.yaml
 Makefile

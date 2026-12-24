@@ -1582,6 +1582,7 @@ there is no other schema code. The version is recorded in `goose_db_version`.
 | 28 | `00028_runner_reports_applies_lexicons.sql` | The lexicon gate (§1.12, §2.21 "Coverage"): `runner_reports.applies_lexicons BOOLEAN`, nullable, no default (NULL = an older runner that did not say; read as false). Catalogue-only ADD COLUMN under ACCESS EXCLUSIVE on a ≤ 20-row table written only by the best-effort heartbeat upsert, `lock_timeout` 5s. Down drops it without a guard (every row is re-sent by the next heartbeat, 22's reasoning). |
 | 29 | `00029_run_metrics_asr_guard.sql` | The Nemotron drop guard's outcome (§1.5, §2.22): `run_metrics.asr_guard JSONB`, nullable, no default, `CHECK (asr_guard IS NULL OR jsonb_typeof(asr_guard) = 'object')` added `NOT VALID` (every existing row is NULL; no validating scan under the lock). Catalogue-only, ACCESS EXCLUSIVE on `run_metrics` for a moment, `lock_timeout` 5s. Down refuses while any row has one unless `earmark.allow_data_loss = 'on'`. |
 | 30 | `00030_text_search_fold.sql` | Punctuation-insensitive text search (§2.2.1 `text_search_audiobooks`): the `search_fold(TEXT)` function — apostrophes (`'` `’` `‘` `ʼ`) deleted, lowercased, every run of other non-alphanumerics one space, trimmed; folded under `COLLATE "und-x-icu"` (the ICU root collation, as `correction_key` in migration 13) so `lower()` and `[:alnum:]` are Unicode's on a `LC_CTYPE=C` cluster too, matching the Go copy `db.SearchFoldRunes`; `LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE` with a SQL-standard body, so its calls are bound at creation — and the trigram expression index `transcript_chunks_text_fold_trgm_idx` on `search_fold(text)`. An expression index, not a stored generated column: adding a stored column rewrites `transcript_chunks` under ACCESS EXCLUSIVE and rebuilds every index on it, HNSW included (13–24 s plus 10 s for its GIN index on a 43,912-row, 443 MB copy on a local disk; at production's ~3× slower NFS that is at or past `migrateDeadline`). This index takes SHARE only (search keeps reading; the embed worker's chunk writes and requeues wait), measured ~14 s on that copy, so roughly 30–45 s at production size. `lock_timeout` 5s. No column, no rewrite, no backfill. Down drops the index and the function; `DEBUG_DB_RESET` drops the function. |
+| 31 | `00031_bench.sql` | The quality bench's database query sets and run history (§1.13): `bench_queries` (primary key `(query_set, id)`) and `bench_runs` (`bench_runs_query_set_idx (query_set, id DESC)`, partial `bench_runs_baseline_idx … WHERE baseline`). Two new tables only: no ALTER, no foreign key, no backfill, nothing else locked; `lock_timeout` 5s. Down refuses while either table has a row unless the session sets `earmark.allow_data_loss = 'on'` (the in-copyright queries exist nowhere else); `DEBUG_DB_RESET` drops both. |
 
 **Rules.** Schema changes are new numbered files; a migration that has shipped
 is never edited. **Migrations are merged and deployed strictly in version
@@ -2496,6 +2497,57 @@ else `nvidia-smi --query-gpu=utilization.gpu,memory.used,memory.total,name
 --format=csv,noheader,nounits` with a 5 s timeout; at most once per 60 s, the
 result cached in between. Any failure is `gpu: null`; it never breaks the
 heartbeat.
+
+### 1.13 Quality bench — `bench_queries`, `bench_runs` (migration 31)
+
+The quality bench (`bench/quality`, docs/QUALITY_BENCH.md) measures the final
+transcript text and search on fixed query sets. The public-domain set is in
+the repository; a set that quotes in-copyright books is kept in the database
+instead, since the repository is public. No earmark process reads or writes
+these tables: only the bench's own `load-queries` and `record-run` commands
+write them (each a dry run unless `--yes`), and its export reads them.
+
+```sql
+CREATE TABLE bench_queries (
+    query_set  TEXT NOT NULL,   -- ^[a-z][a-z0-9_-]{0,31}$ (pd is the repository's; ic the in-copyright set)
+    id         TEXT NOT NULL,   -- 1..128 chars
+    book       TEXT NOT NULL,   -- 1..128: a short label for reports
+    book_dir   TEXT NOT NULL,   -- non-empty: the transcripts.file_path directory the answer is in
+    type       TEXT NOT NULL,   -- name | quote | paraphrase
+    query      TEXT NOT NULL,   -- 1..1000: what semantic search is run with
+    text_query TEXT,            -- 1..1000, or NULL: not run through text search
+    anchor     TEXT NOT NULL,   -- 1..500: verbatim fragment of the book's transcript pinning the answer
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (query_set, id)
+);
+
+CREATE TABLE bench_runs (
+    id           BIGSERIAL   PRIMARY KEY,
+    query_set    TEXT        NOT NULL,              -- as above
+    started_at   TIMESTAMPTZ NOT NULL,
+    finished_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    code_version TEXT        NOT NULL,              -- 1..128: the commit measured (git describe, -dirty if so)
+    verdict      TEXT        NOT NULL,              -- pass | regression | no_baseline
+    baseline     BOOLEAN     NOT NULL DEFAULT false,
+    metrics      JSONB       NOT NULL,              -- object: aggregate scores only, no text from any book
+    regressions  JSONB       NOT NULL DEFAULT '[]', -- array: the metrics past their threshold
+    note         TEXT                               -- 1..1000, or NULL
+);
+-- indexes: bench_runs_query_set_idx (query_set, id DESC),
+--          bench_runs_baseline_idx (query_set, id DESC) WHERE baseline
+```
+
+- **Loading** (`db.UpsertBenchQueries`) upserts a whole set in one
+  transaction, by `(query_set, id)`; a row whose fields are unchanged is left
+  alone (its `updated_at` too). `--replace` also deletes the set's rows the
+  file lacks. The loader connects without migrating.
+- **Reading** (`db.ListBenchQueries`) pages through a set by `id`, 100 rows a
+  page.
+- **Runs** are append-only by convention: a new baseline is a new row with
+  `baseline = true`, and the set's newest such row (`db.LatestBenchBaseline`)
+  is what later runs are compared with. A scheduled run appends its row the
+  same way.
 
 ---
 
