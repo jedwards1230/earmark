@@ -89,6 +89,8 @@ var apiRoutes = []apiRoute{
 	{Method: "POST", Pattern: "/api/v1/asr/jobs/{id}/release-transient", auth: authRunner, handler: (*MCPServer).handleASRReleaseTransient},
 	{Method: "POST", Pattern: "/api/v1/asr/jobs/{id}/fail", auth: authRunner, handler: (*MCPServer).handleASRFail},
 	{Method: "POST", Pattern: "/api/v1/asr/arbiter/resume", auth: authRunner, handler: (*MCPServer).handleASRArbiterResume},
+	// The runner.py embedded in this build, for the runner's self-update.
+	{Method: "GET", Pattern: "/api/v1/asr/runner-source", auth: authRunner, handler: (*MCPServer).handleASRRunnerSource},
 }
 
 // registerAPIRoutes registers every route in apiRoutes on mux, wrapped in

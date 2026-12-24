@@ -212,9 +212,15 @@ self-update check and GPU gate keep running every poll.
 Each poll, between jobs and outside the `analyze` phase, the runner compares the
 version it runs (`VERSION` file, else `RUNNER_VERSION`) with
 `runner_control.desired_runner_version`. When they differ and the update state is
-`requested`, it fetches `runner/runner.py` at that ref from
-`raw.githubusercontent.com/<RUNNER_SOURCE_REPO>/<ref>/`, runs the candidate's
-`--self-check`, swaps it in atomically (keeping `runner.py.backup`), writes
+`requested`, it fetches `runner/runner.py` for that ref from the earmark server
+(`GET /api/v1/asr/runner-source?version=<ref>`, with `EARMARK_RUNNER_TOKEN`): the
+file built into the server, checked against its `X-Runner-Source-SHA256` header,
+so the runner host needs no GitHub access. The server serves only its own build
+(its `vX.Y.Z` tag or full commit SHA); for any other ref it answers `404` and the
+runner falls back to `raw.githubusercontent.com/<RUNNER_SOURCE_REPO>/<ref>/`, which
+works only while the repository is public. Nothing but a `404` falls back: a
+`401`/`403` (token), a server error or a digest mismatch fails the update. It then
+runs the candidate's `--self-check`, swaps it in atomically (keeping `runner.py.backup`), writes
 `VERSION` and restarts, reporting `updating` → `success` | `failed` (CONTRACT
 §1.4). `RUNNER_SELF_UPDATE_ENABLED=false`
 pins a host to its deployment tooling.
@@ -235,7 +241,10 @@ once that attempt is past the 15-minute in-flight bound (CONTRACT §1.4
 "Following the server version").
 
 **Try a pull request's runner** — pin the PR head's full 40-character commit
-SHA (branch names contain `/`, which the runner's ref check refuses):
+SHA (branch names contain `/`, which the runner's ref check refuses). The
+earmark server serves only its own build, so a SHA that is not the deployed
+server's commit comes from GitHub raw: that works only while the repository is
+public. With a private repository, deploy that commit's server image instead.
 
 ```bash
 curl -fsS -X POST https://earmark.example/api/v1/runner/update \
