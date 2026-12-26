@@ -63,7 +63,7 @@ The temporary container stops when the check exits.
 
 ## Documentation
 
-Keep documentation current as part of the change, not as a follow-up — update the README and any affected docs in the same PR. `docs/CONTRACT.md` is authoritative: changes to environment variable names, database column names, or the MCP URL path must update it first.
+Keep documentation current as part of the change, not as a follow-up — update the README and any affected docs in the same PR. `docs/CONTRACT.md` is authoritative: changes to environment variable names, database column names, or the MCP URL path must update it first. How each `internal/` package works is in [`docs/PACKAGES.md`](docs/PACKAGES.md): update the entry of a package you change.
 
 ## Before you open a PR
 
