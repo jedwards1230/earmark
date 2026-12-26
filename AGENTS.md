@@ -1,6 +1,6 @@
 # earmark
 
-@CONTRIBUTING.md
+See [CONTRIBUTING](CONTRIBUTING.md) for checks and PR preparation.
 
 This file provides guidance to coding agents working in the earmark repository.
 
@@ -29,12 +29,14 @@ Key facts:
 - **No local transcription** — the Go service only enqueues jobs and processes results.
 - **Embeddings**: Ollama (`nomic-embed-text`, 768-dim) via OpenAI-compatible API.
 - **MCP transport**: `stdio` (default); set `MCP_TRANSPORT=http` for HTTP (e.g. in K8s).
-- **Database schema**: Three tables — `transcription_jobs`, `transcripts`,
-  `transcript_chunks`. See `docs/DATABASE_SCHEMA.md` and `docs/CONTRACT.md`.
+- **Schema or migration changes** → [Database schema guide](docs/DATABASE_SCHEMA.md).
+- **Runner or claim/complete changes** → [Runner guide](runner/README.md),
+  [HTTP/MCP API reference](docs/API_REFERENCE.md), and the
+  [Postgres regression](CONTRIBUTING.md#postgres-integration).
 
 ## Contract
 
-`docs/CONTRACT.md` is **authoritative**. Do not change env var names, column
+[The contract](docs/CONTRACT.md) is **authoritative**. Do not change env var names, column
 names, or the MCP URL path without updating it first.
 
 ## Commands
