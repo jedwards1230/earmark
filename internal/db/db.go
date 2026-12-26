@@ -4698,6 +4698,8 @@ var resetSQL = `
 	DROP VIEW     IF EXISTS decide_scorecard;
 	DROP VIEW     IF EXISTS recipe_scorecard;
 	DROP VIEW     IF EXISTS finding_label_current;
+	DROP TABLE    IF EXISTS bench_runs          CASCADE;
+	DROP TABLE    IF EXISTS bench_queries       CASCADE;
 	DROP TABLE    IF EXISTS book_lexicons       CASCADE;
 	DROP TABLE    IF EXISTS runner_reports      CASCADE;
 	DROP TABLE    IF EXISTS finding_asr_votes   CASCADE;

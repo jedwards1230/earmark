@@ -1,0 +1,15 @@
+{
+  "note": "How far a metric may move the wrong way before run.py calls it a regression (exit 1). Fractions, absolute: 0.0003 = 0.03 points. Text: final text, per book and over all books. Search: per mode, over all of that mode's queries. Rationale in docs/QUALITY_BENCH.md.",
+  "text": {
+    "wer": {"max_increase": 0.0003},
+    "cer": {"max_increase": 0.0003},
+    "name_recall": {"max_decrease": 0.003},
+    "casing_f1": {"max_decrease": 0.005},
+    "sentence_end_f1": {"max_decrease": 0.005}
+  },
+  "search": {
+    "hit1": {"max_decrease": 0.03},
+    "hit5": {"max_decrease": 0.03},
+    "mrr": {"max_decrease": 0.03}
+  }
+}

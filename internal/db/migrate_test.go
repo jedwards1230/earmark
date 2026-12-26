@@ -1218,3 +1218,48 @@ func TestTextSearchFoldMigration(t *testing.T) {
 		t.Error("resetSQL must drop search_fold, or the re-migration's CREATE FUNCTION fails")
 	}
 }
+
+// TestBenchMigration pins 00031 (docs/QUALITY_BENCH.md): two new tables under
+// the 5s lock timeout — no ALTER, no foreign key, no backfill — a guarded
+// Down, and DEBUG_DB_RESET drops both.
+func TestBenchMigration(t *testing.T) {
+	b, err := migrationFiles.ReadFile("migrations/00031_bench.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawUp, rawDown, ok := strings.Cut(string(b), "-- +goose Down")
+	if !ok {
+		t.Fatal("no Down section")
+	}
+	up, down := norm(stripSQLComments(rawUp)), norm(stripSQLComments(rawDown))
+	for name, part := range map[string]string{"Up": up, "Down": down} {
+		if !strings.HasPrefix(part, "SET LOCAL lock_timeout = '5s';") {
+			t.Errorf("%s: want SET LOCAL lock_timeout first; got %q", name, part)
+		}
+	}
+	for _, want := range []string{
+		"CREATE TABLE bench_queries (",
+		"PRIMARY KEY (query_set, id)",
+		"CHECK (type IN ('name', 'quote', 'paraphrase'))",
+		"CREATE TABLE bench_runs (",
+		"CHECK (verdict IN ('pass', 'regression', 'no_baseline'))",
+		"CREATE INDEX bench_runs_baseline_idx ON bench_runs (query_set, id DESC) WHERE baseline;",
+	} {
+		if !strings.Contains(up, want) {
+			t.Errorf("Up lacks %q", want)
+		}
+	}
+	for _, banned := range []string{"ALTER ", "UPDATE ", "DELETE ", "INSERT ", "REFERENCES", "TRIGGER", "DROP "} {
+		if strings.Contains(up, banned) {
+			t.Errorf("Up must only create the new tables; found %q", banned)
+		}
+	}
+	if !strings.Contains(down, "earmark.allow_data_loss") || !strings.Contains(down, "DROP TABLE IF EXISTS bench_queries;") {
+		t.Errorf("Down lacks the guard or the DROP: %q", down)
+	}
+	for _, tbl := range []string{"bench_runs", "bench_queries"} {
+		if !strings.Contains(resetSQL, "DROP TABLE    IF EXISTS "+tbl) {
+			t.Errorf("resetSQL must drop %s", tbl)
+		}
+	}
+}

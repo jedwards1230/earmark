@@ -1,6 +1,6 @@
 # Database Schema Reference
 
-> **See CONTRACT.md §§1.1, 1.2, 1.4, 1.5, 1.6, 1.8, 1.9, 1.11, 1.12, 2.15, 2.17, 2.20 and 3 for authoritative definitions.**
+> **See CONTRACT.md §§1.1, 1.2, 1.4, 1.5, 1.6, 1.8, 1.9, 1.11, 1.12, 1.13, 2.15, 2.17, 2.20 and 3 for authoritative definitions.**
 > This document summarises the current schema; CONTRACT.md wins on any discrepancy.
 
 ## Migrations
@@ -35,6 +35,7 @@ version is in `goose_db_version`.
 | 27 | `00027_transcripts_lexicon_coverage_idx.sql` | `transcripts_lexicon_coverage_idx (file_path COLLATE "C", lexicon_id)` for the coverage read, built under SHARE (reads continue) |
 | 28 | `00028_runner_reports_applies_lexicons.sql` | `runner_reports.applies_lexicons` (BOOLEAN, nullable: the runner's self-reported "applies lexicons" capability, the gate of the coverage `redo` state, CONTRACT §2.21). Catalogue-only ADD COLUMN; Down drops it unguarded (the next heartbeat re-sends every row) |
 | 30 | `00030_text_search_fold.sql` | `search_fold(TEXT)` (IMMUTABLE, under the ICU root collation: apostrophes deleted, lowercased, other non-alphanumeric runs → one space, trimmed) and the trigram expression index `transcript_chunks_text_fold_trgm_idx` on `search_fold(text)` for text search's folded substring match. Built under SHARE, no table rewrite (CONTRACT §1.8 has the cost); Down drops both |
+| 31 | `00031_bench.sql` | `bench_queries` and `bench_runs`, the quality bench's database query sets and run history (§19). New tables only, no lock on any other; Down refuses while either has a row unless `earmark.allow_data_loss = 'on'` |
 
 Versions not listed here (16, 18–21, 24, 29) are in CONTRACT §1.8's table.
 
@@ -1034,6 +1035,46 @@ per book with `transcripts.lexicon_id` and those failure events to classify
 each book `failed` / `no_lexicon` / `redo` / `ok` — aggregates only, every
 side through an index.
 
+### 19. `bench_queries` / `bench_runs` — Quality bench (CONTRACT §1.13)
+
+The quality bench's query sets that cannot be public (they quote in-copyright
+books) and the bench's scored runs ([QUALITY_BENCH.md](QUALITY_BENCH.md)).
+Written only by `go run ./bench/quality load-queries` / `record-run` (dry runs
+unless `--yes`); no earmark process touches them.
+
+```sql
+CREATE TABLE bench_queries (
+    query_set  TEXT NOT NULL,   -- ^[a-z][a-z0-9_-]{0,31}$
+    id         TEXT NOT NULL,   -- 1..128
+    book       TEXT NOT NULL,   -- 1..128, a report label
+    book_dir   TEXT NOT NULL,   -- non-empty; the answer's book directory
+    type       TEXT NOT NULL,   -- name | quote | paraphrase
+    query      TEXT NOT NULL,   -- 1..1000
+    text_query TEXT,            -- 1..1000; NULL = semantic only
+    anchor     TEXT NOT NULL,   -- 1..500; verbatim transcript fragment
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (query_set, id)
+);
+
+CREATE TABLE bench_runs (
+    id           BIGSERIAL   PRIMARY KEY,
+    query_set    TEXT        NOT NULL,
+    started_at   TIMESTAMPTZ NOT NULL,
+    finished_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    code_version TEXT        NOT NULL,              -- 1..128
+    verdict      TEXT        NOT NULL,              -- pass | regression | no_baseline
+    baseline     BOOLEAN     NOT NULL DEFAULT false,
+    metrics      JSONB       NOT NULL,              -- object, aggregates only
+    regressions  JSONB       NOT NULL DEFAULT '[]', -- array
+    note         TEXT                               -- 1..1000
+);
+-- indexes: bench_runs_query_set_idx (query_set, id DESC),
+--          bench_runs_baseline_idx (query_set, id DESC) WHERE baseline
+```
+
+A set's reference is its newest `baseline` run.
+
 ## Relationships
 
 ```
@@ -1055,6 +1096,7 @@ transcripts (1) ←── pilot_texts (N, ON DELETE CASCADE) (1) ←── findi
 transcript_findings (1) ←── finding_asr_votes (N, ON DELETE CASCADE)
 recipes (1) ←── chunk_scan (N);  fn_calls (1) ←── chunk_scan (N, nullable fn_call_id)
 recipes (1) ←── book_lexicons (N, recipe_id NOT NULL); book_metadata ··· book_lexicons (by book_dir / asin, no FK)
+bench_queries, bench_runs (standalone: keyed by query_set, no FK)
 ```
 
 Cascade deletes propagate: deleting a job removes its transcript, all chunks,

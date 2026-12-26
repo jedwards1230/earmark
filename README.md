@@ -247,6 +247,7 @@ The ASR runner is **not** deployed by this chart — it runs natively on a GPU h
 - [`docs/DATABASE_SCHEMA.md`](docs/DATABASE_SCHEMA.md) — tables and indexes
 - [`docs/STARTUP_PROCESS.md`](docs/STARTUP_PROCESS.md) — what each process does at boot
 - [`docs/MAKEFILE_GUIDE.md`](docs/MAKEFILE_GUIDE.md) — the make targets
+- [`docs/QUALITY_BENCH.md`](docs/QUALITY_BENCH.md) — the quality bench: final-text and search baselines, regression thresholds ([`bench/quality/`](bench/quality/README.md) to run it)
 - [`docs/design/`](docs/design) — design notes for the ASR backend interface and the eval layer
 - [`runner/README.md`](runner/README.md) — the Python ASR runner
 

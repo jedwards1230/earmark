@@ -1587,14 +1587,7 @@ func (w *Worker) correctedChunks(t *db.Transcript, chunks []db.Chunk) ([]db.Chun
 		return chunks, outcome, nil
 	}
 
-	overlay, unplaceable := db.BuildOverlay(rows)
-	out, applied, stale := applyOverlay(chunks, overlay)
-
-	// A finding with no chunk_index has no chunk to replay onto; retire it
-	// rather than leaving it accepted-but-invisible forever.
-	for _, id := range unplaceable {
-		stale = append(stale, patch.StaleRef{ID: id, Reason: patch.StaleReasonChunkChanged})
-	}
+	out, applied, stale := ReplayCorrections(chunks, rows)
 
 	w.log.Info("correction overlay replayed",
 		"transcript_id", t.ID, "file", t.FilePath,
@@ -1654,6 +1647,24 @@ func (w *Worker) persistReplay(t *db.Transcript, o replayOutcome) {
 		w.log.Warn("clearing embedding_stale failed (chunk stays flagged; rebuilt again next cycle)",
 			"transcript_id", t.ID, "error", err)
 	}
+}
+
+// ReplayCorrections is the embed pass's replay step, pure: it builds the
+// overlay from persisted correction rows (db.BuildOverlay) and replays it onto
+// the pristine chunks (applyOverlay). Rows with no chunk_index have no chunk to
+// replay onto and come back stale (chunk_changed), for the caller to retire
+// rather than leave accepted-but-invisible forever.
+//
+// correctedChunks calls it, and so does the quality bench (bench/quality), so a
+// change to the overlay, recasing or replay is measured by the bench through
+// this one code path.
+func ReplayCorrections(chunks []db.Chunk, rows []db.CorrectionRow) ([]db.Chunk, []patch.AppliedPatch, []patch.StaleRef) {
+	overlay, unplaceable := db.BuildOverlay(rows)
+	out, applied, stale := applyOverlay(chunks, overlay)
+	for _, id := range unplaceable {
+		stale = append(stale, patch.StaleRef{ID: id, Reason: patch.StaleReasonChunkChanged})
+	}
+	return out, applied, stale
 }
 
 // applyOverlay replays an overlay onto regenerated chunks.

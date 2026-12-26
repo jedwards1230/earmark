@@ -1,0 +1,9 @@
+{
+  "note": "The public-domain set's books: Project Gutenberg id and the book's directory under BOOKS_DIR (as bench/asr/clips.toml). Editions match the narration; see that file's notes.",
+  "books": {
+    "frankenstein": {"gutenberg": 84, "dir": "audio-libation/Mary Shelley/Frankenstein"},
+    "dracula": {"gutenberg": 345, "dir": "audio-libation/Bram Stoker/Dracula"},
+    "dorian-gray": {"gutenberg": 174, "dir": "audio-libation/Oscar Wilde/The Picture of Dorian Gray [B075VF1R27]"},
+    "worm-ouroboros": {"gutenberg": 67090, "dir": "audio-libation/E. R. Eddison/The Worm Ouroboros [B07CMCG4RL]"}
+  }
+}
