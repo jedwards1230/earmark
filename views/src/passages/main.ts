@@ -187,7 +187,7 @@ function openPassage(book: Book, passage: Passage, host: Host, close: () => void
   const note = el("p", { class: "muted sm note", role: "status" });
   const moreButton = el("button", { type: "button", onclick: showWhole }, "Show more");
   const aroundButton = el("button", { type: "button", onclick: toggleAround }, "Read around it");
-  const ask = askButton(host, "Ask about this", askMessage(book, passage));
+  const ask = askButton(host, "Ask about this", () => askMessage(book, passage));
   const node = el(
     "div",
     {},
