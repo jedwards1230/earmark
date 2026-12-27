@@ -58,7 +58,7 @@ function parsePassage(p: unknown): Passage[] {
   ];
 }
 
-/** The text on either side of a passage. */
+/** The text next to a passage, marked where it is cut. */
 export interface Around {
   before: string;
   after: string;
@@ -74,7 +74,23 @@ export function parseAround(data: unknown, chunkID: string): Around | undefined 
   const at = rows.findIndex((r) => r.id === chunkID);
   if (at < 0) return undefined;
   const join = (part: Record<string, unknown>[]) => part.flatMap((r) => str(r.content) ?? []).join(" ");
-  return { before: join(rows.slice(0, at)), after: join(rows.slice(at + 1)) };
+  return { before: ending(join(rows.slice(0, at))), after: beginning(join(rows.slice(at + 1))) };
+}
+
+/** How much of a neighbouring passage is shown: enough to see what led here. */
+const AROUND = 200;
+
+function beginning(text: string): string {
+  return text && (text.length > AROUND ? shorten(text, AROUND) : `${text} …`);
+}
+
+function ending(text: string): string {
+  return text && `… ${text.length > AROUND ? text.slice(-AROUND).replace(/^\S*\s+/, "") : text}`;
+}
+
+/** The part of a passage shown at first; the whole of it when little is left out. */
+export function opening(text: string): string {
+  return text.length > 460 ? shorten(text, 340) : text;
 }
 
 /** Percent through the book. */
@@ -103,12 +119,14 @@ export function emptyText(p: Passages): { headline: string; hint: string } {
   };
 }
 
-/** The message "Ask about this" puts into the chat. */
+/**
+ * The message "Ask about this" puts into the chat. The person reads it too, so
+ * it has the quote to find the passage by, not its id.
+ */
 export function askMessage(book: Book, p: Passage): string {
   const source = book.author ? `${book.title} by ${book.author}` : book.title;
   return [
     `Let's talk about this passage from ${source}${p.place ? ` (${p.place})` : ""}:`,
     `“${shorten(p.text, 280)}”`,
-    ...(p.chunkID ? [`Chunk ID: ${p.chunkID}`] : []),
   ].join("\n\n");
 }

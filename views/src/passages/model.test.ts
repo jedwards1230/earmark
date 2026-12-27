@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { askMessage, emptyText, loadingText, parseAround, parsePassages, percent } from "./model.ts";
+import { askMessage, emptyText, loadingText, opening, parseAround, parsePassages, percent } from "./model.ts";
 
 const passage = { chunkID: "c1", text: "Call me Ishmael.", place: "Loomings at 0:04", position: 0.01, similarity: 0.7 };
 const reply = (over: object = {}) => ({
@@ -47,10 +47,24 @@ test("the text around a passage is split at the passage", () => {
     { id: "c1", content: "Call me Ishmael." },
     { id: "c2", content: "After." },
   ];
-  assert.deepEqual(parseAround({ results }, "c1"), { before: "Before.", after: "After." });
-  assert.deepEqual(parseAround({ results: results.slice(1) }, "c1"), { before: "", after: "After." });
+  assert.deepEqual(parseAround({ results }, "c1"), { before: "… Before.", after: "After. …" });
+  assert.deepEqual(parseAround({ results: results.slice(1) }, "c1"), { before: "", after: "After. …" });
   assert.equal(parseAround({ results }, "c9"), undefined);
   assert.equal(parseAround({ results: null }, "c1"), undefined);
+});
+
+test("long neighbours are cut to what is next to the passage", () => {
+  const long = (word: string) => Array.from({ length: 200 }, (_, i) => `${word}${i}`).join(" ");
+  const a = parseAround({ results: [{ id: "c0", content: long("b") }, { id: "c1", content: "x" }, { id: "c2", content: long("a") }] }, "c1")!;
+  assert.match(a.before, /^… b\d+ .* b199$/);
+  assert.match(a.after, /^a0 .* a\d+…$/);
+  assert.ok(a.before.length <= 203 && a.after.length <= 203);
+});
+
+test("a long passage opens cut, one just over the limit doesn't", () => {
+  assert.ok(opening("word ".repeat(400)).length <= 341);
+  const near = "word ".repeat(90);
+  assert.equal(opening(near), near);
 });
 
 test("the loading line says what is being looked for, and where", () => {
@@ -66,11 +80,11 @@ test("the empty state suggests the other kind of search", () => {
   assert.match(emptyText({ ...empty, by: "words", book: "Dracula" }).headline, /in Dracula/);
 });
 
-test("the chat message names the source, quotes the start and carries the chunk id", () => {
+test("the chat message names the source and quotes the start, without an id", () => {
   const [book] = parsePassages(reply({ text: "word ".repeat(200) }))!.books;
   const text = askMessage(book!, book!.passages[0]!);
   assert.match(text, /Moby-Dick by Herman Melville \(Loomings at 0:04\)/);
-  assert.match(text, /Chunk ID: c1$/);
+  assert.doesNotMatch(text, /c1|chunk/i);
   assert.ok(text.length < 450, `message is ${text.length} characters`);
 });
 

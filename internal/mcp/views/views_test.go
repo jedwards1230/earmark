@@ -60,6 +60,10 @@ func TestBuiltPages(t *testing.T) {
 			if got := viewportHeight.FindAllString(css.String(), -1); len(got) > 0 {
 				t.Errorf("CSS uses viewport units %q", got)
 			}
+			// It stops the chat from scrolling while the pointer is over the app.
+			if strings.Contains(css.String(), "overscroll-behavior") {
+				t.Error("CSS sets overscroll-behavior")
+			}
 			// What light-dark() turns into for old browsers. It follows the
 			// system's theme, so a dark host on a light system gets light colours.
 			if strings.Contains(css.String(), "--lightningcss-light") {
