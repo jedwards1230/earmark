@@ -1,0 +1,646 @@
+{
+  "id": null,
+  "stored": false,
+  "title": "The Worm Ouroboros",
+  "recipe_id": "1134ee111c30999862050773cff353683f7ef6a910366736f6a79954d72d1c47",
+  "created_at": null,
+  "created_by": null,
+  "terms": [
+    {
+      "term": "Gorice",
+      "kind": "character",
+      "aliases": [
+        "Gorice XII",
+        "King Gorice",
+        "Gorice XI",
+        "Gorice II"
+      ],
+      "sounds_like": [
+        "Gor-iss",
+        "Gor-ees"
+      ],
+      "confidence": 0.95,
+      "source": "web"
+    },
+    {
+      "term": "Juss",
+      "kind": "character",
+      "aliases": [
+        "Lord Juss"
+      ],
+      "sounds_like": [],
+      "confidence": 0.95,
+      "source": "web"
+    },
+    {
+      "term": "Brandoch Daha",
+      "kind": "character",
+      "aliases": [
+        "Brandoch",
+        "Daha"
+      ],
+      "sounds_like": [
+        "Bran-dock Dah-ha"
+      ],
+      "confidence": 0.95,
+      "source": "web"
+    },
+    {
+      "term": "Spitfire",
+      "kind": "character",
+      "aliases": [
+        "Lord Spitfire"
+      ],
+      "sounds_like": [
+        "Spit-fire"
+      ],
+      "confidence": 0.9,
+      "source": "web"
+    },
+    {
+      "term": "Goldry Bluszco",
+      "kind": "character",
+      "aliases": [
+        "Goldy Blusoe"
+      ],
+      "sounds_like": [
+        "Goldry Bloosko",
+        "Gold-ree Bloo-skoh"
+      ],
+      "confidence": 0.9,
+      "source": "web"
+    },
+    {
+      "term": "Corinius",
+      "kind": "character",
+      "aliases": [],
+      "sounds_like": [
+        "Kor-in-ee-us",
+        "Ko-rin-ius"
+      ],
+      "confidence": 0.9,
+      "source": "web"
+    },
+    {
+      "term": "Gro",
+      "kind": "character",
+      "aliases": [
+        "Lord Gro"
+      ],
+      "sounds_like": [
+        "Groh"
+      ],
+      "confidence": 0.9,
+      "source": "web"
+    },
+    {
+      "term": "Corund",
+      "kind": "character",
+      "aliases": [
+        "Lord Corund"
+      ],
+      "sounds_like": [
+        "Ko-rund",
+        "Kor-und"
+      ],
+      "confidence": 0.85,
+      "source": "web"
+    },
+    {
+      "term": "Prezmyra",
+      "kind": "character",
+      "aliases": [
+        "Queen Prezmyra",
+        "Lady Prezmyra"
+      ],
+      "sounds_like": [
+        "Prez-my-ra",
+        "Prez-mee-ra"
+      ],
+      "confidence": 0.85,
+      "source": "web"
+    },
+    {
+      "term": "Mivarsh",
+      "kind": "character",
+      "aliases": [],
+      "sounds_like": [
+        "Mi-varsh"
+      ],
+      "confidence": 0.7,
+      "source": "web"
+    },
+    {
+      "term": "Mevrian",
+      "kind": "character",
+      "aliases": [
+        "Lady Mevrian"
+      ],
+      "sounds_like": [
+        "Mev-ree-an",
+        "Mev-ree-un"
+      ],
+      "confidence": 0.85,
+      "source": "web"
+    },
+    {
+      "term": "Sriva",
+      "kind": "character",
+      "aliases": [
+        "Lady Sriva"
+      ],
+      "sounds_like": [
+        "Sree-va",
+        "Sree-vah"
+      ],
+      "confidence": 0.8,
+      "source": "web"
+    },
+    {
+      "term": "Corsus",
+      "kind": "character",
+      "aliases": [
+        "Lord Corsus"
+      ],
+      "sounds_like": [
+        "Kor-sus"
+      ],
+      "confidence": 0.75,
+      "source": "web"
+    },
+    {
+      "term": "Gaslark",
+      "kind": "character",
+      "aliases": [
+        "Lord Gaslark"
+      ],
+      "sounds_like": [
+        "Gas-lark"
+      ],
+      "confidence": 0.7,
+      "source": "web"
+    },
+    {
+      "term": "Fax Fay Faz",
+      "kind": "character",
+      "aliases": [],
+      "sounds_like": [
+        "Faks Fay Faz"
+      ],
+      "confidence": 0.7,
+      "source": "web"
+    },
+    {
+      "term": "Lessingham",
+      "kind": "character",
+      "aliases": [],
+      "sounds_like": [
+        "Less-ing-um"
+      ],
+      "confidence": 0.9,
+      "source": "web"
+    },
+    {
+      "term": "La Fireez",
+      "kind": "character",
+      "aliases": [],
+      "sounds_like": [
+        "La Fy-reez",
+        "La Fi-reez"
+      ],
+      "confidence": 0.6,
+      "source": "web"
+    },
+    {
+      "term": "Lord Nightfire",
+      "kind": "character",
+      "aliases": [],
+      "sounds_like": [
+        "Ko-rund"
+      ],
+      "confidence": 0.5,
+      "source": "knowledge"
+    },
+    {
+      "term": "Dalla",
+      "kind": "character",
+      "aliases": [],
+      "sounds_like": [
+        "Dal-ah"
+      ],
+      "confidence": 0.3,
+      "source": "knowledge"
+    },
+    {
+      "term": "Demonland",
+      "kind": "place",
+      "aliases": [
+        "Demonlands"
+      ],
+      "sounds_like": [
+        "Dee-mon-land"
+      ],
+      "confidence": 0.9,
+      "source": "web"
+    },
+    {
+      "term": "Witchland",
+      "kind": "place",
+      "aliases": [],
+      "sounds_like": [
+        "Wich-land"
+      ],
+      "confidence": 0.9,
+      "source": "web"
+    },
+    {
+      "term": "Goblinland",
+      "kind": "place",
+      "aliases": [],
+      "sounds_like": [
+        "Gob-lin-land"
+      ],
+      "confidence": 0.85,
+      "source": "web"
+    },
+    {
+      "term": "Impland",
+      "kind": "place",
+      "aliases": [
+        "Upper Impland",
+        "Outer Impland"
+      ],
+      "sounds_like": [
+        "Imp-land"
+      ],
+      "confidence": 0.8,
+      "source": "web"
+    },
+    {
+      "term": "Pixyland",
+      "kind": "place",
+      "aliases": [
+        "Pixieland"
+      ],
+      "sounds_like": [
+        "Pix-ee-land"
+      ],
+      "confidence": 0.75,
+      "source": "web"
+    },
+    {
+      "term": "Zimiamvia",
+      "kind": "place",
+      "aliases": [
+        "Zimiamvian Mountains"
+      ],
+      "sounds_like": [
+        "Zim-ee-am-vee-an"
+      ],
+      "confidence": 0.7,
+      "source": "web"
+    },
+    {
+      "term": "Mercury",
+      "kind": "place",
+      "aliases": [
+        "the planet Mercury"
+      ],
+      "sounds_like": [
+        "Mer-kyoo-ree"
+      ],
+      "confidence": 0.85,
+      "source": "web"
+    },
+    {
+      "term": "Carcë",
+      "kind": "place",
+      "aliases": [
+        "Carce"
+      ],
+      "sounds_like": [
+        "Kar-say"
+      ],
+      "confidence": 0.9,
+      "source": "web"
+    },
+    {
+      "term": "Iron Tower",
+      "kind": "place",
+      "aliases": [
+        "the Iron Tower"
+      ],
+      "sounds_like": [],
+      "confidence": 0.85,
+      "source": "web"
+    },
+    {
+      "term": "Krothering",
+      "kind": "place",
+      "aliases": [
+        "Krothering Wood"
+      ],
+      "sounds_like": [
+        "Kroth-ering"
+      ],
+      "confidence": 0.6,
+      "source": "web"
+    },
+    {
+      "term": "Wastdale",
+      "kind": "place",
+      "aliases": [
+        "Wasdale"
+      ],
+      "sounds_like": [
+        "Wast-dale"
+      ],
+      "confidence": 0.8,
+      "source": "web"
+    },
+    {
+      "term": "Galing",
+      "kind": "place",
+      "aliases": [],
+      "sounds_like": [
+        "Gal-ing"
+      ],
+      "confidence": 0.6,
+      "source": "web"
+    },
+    {
+      "term": "Owlswick",
+      "kind": "place",
+      "aliases": [],
+      "sounds_like": [
+        "Owls-wick"
+      ],
+      "confidence": 0.55,
+      "source": "web"
+    },
+    {
+      "term": "Foliot Isles",
+      "kind": "place",
+      "aliases": [],
+      "sounds_like": [
+        "Fol-ee-ot Isles"
+      ],
+      "confidence": 0.5,
+      "source": "web"
+    },
+    {
+      "term": "Tenemos",
+      "kind": "place",
+      "aliases": [],
+      "sounds_like": [
+        "Ten-em-ohs"
+      ],
+      "confidence": 0.5,
+      "source": "web"
+    },
+    {
+      "term": "Zaculo",
+      "kind": "place",
+      "aliases": [],
+      "sounds_like": [
+        "Zah-koo-loh"
+      ],
+      "confidence": 0.45,
+      "source": "web"
+    },
+    {
+      "term": "Zarjë",
+      "kind": "place",
+      "aliases": [],
+      "sounds_like": [
+        "Zar-yay"
+      ],
+      "confidence": 0.45,
+      "source": "web"
+    },
+    {
+      "term": "Orpish",
+      "kind": "place",
+      "aliases": [],
+      "sounds_like": [
+        "Or-pish"
+      ],
+      "confidence": 0.45,
+      "source": "web"
+    },
+    {
+      "term": "Tormerish",
+      "kind": "place",
+      "aliases": [],
+      "sounds_like": [
+        "Tor-mer-ish"
+      ],
+      "confidence": 0.45,
+      "source": "web"
+    },
+    {
+      "term": "Ishnain",
+      "kind": "place",
+      "aliases": [],
+      "sounds_like": [
+        "Ish-nine"
+      ],
+      "confidence": 0.45,
+      "source": "web"
+    },
+    {
+      "term": "Nemartra",
+      "kind": "place",
+      "aliases": [],
+      "sounds_like": [
+        "Nem-ar-tra"
+      ],
+      "confidence": 0.4,
+      "source": "web"
+    },
+    {
+      "term": "Eshgrar",
+      "kind": "place",
+      "aliases": [],
+      "sounds_like": [
+        "Esh-grar"
+      ],
+      "confidence": 0.4,
+      "source": "web"
+    },
+    {
+      "term": "Morveo",
+      "kind": "place",
+      "aliases": [],
+      "sounds_like": [
+        "Mor-vay-oh"
+      ],
+      "confidence": 0.4,
+      "source": "web"
+    },
+    {
+      "term": "Morna Moruna",
+      "kind": "place",
+      "aliases": [],
+      "sounds_like": [
+        "Mor-na Mor-oo-na"
+      ],
+      "confidence": 0.4,
+      "source": "web"
+    },
+    {
+      "term": "Koshtra Pivrarcha",
+      "kind": "place",
+      "aliases": [],
+      "sounds_like": [
+        "Koe-sh-tra Piv-ar-ka"
+      ],
+      "confidence": 0.45,
+      "source": "web"
+    },
+    {
+      "term": "Koshtra Belorn",
+      "kind": "place",
+      "aliases": [],
+      "sounds_like": [
+        "Kosh-tra Bel-orn"
+      ],
+      "confidence": 0.4,
+      "source": "web"
+    },
+    {
+      "term": "Kartadza",
+      "kind": "place",
+      "aliases": [],
+      "sounds_like": [
+        "Kar-tad-za"
+      ],
+      "confidence": 0.4,
+      "source": "web"
+    },
+    {
+      "term": "Melikaphkhaz",
+      "kind": "place",
+      "aliases": [],
+      "sounds_like": [
+        "Mel-ee-kaf-kaz"
+      ],
+      "confidence": 0.4,
+      "source": "web"
+    },
+    {
+      "term": "Thremnir's Heugh",
+      "kind": "place",
+      "aliases": [],
+      "sounds_like": [
+        "Threm-neers Hyoo"
+      ],
+      "confidence": 0.4,
+      "source": "web"
+    },
+    {
+      "term": "Lookinghaven-ness",
+      "kind": "place",
+      "aliases": [],
+      "sounds_like": [
+        "Look-ing-hay-ven-ness"
+      ],
+      "confidence": 0.35,
+      "source": "web"
+    },
+    {
+      "term": "Lotus Room",
+      "kind": "place",
+      "aliases": [],
+      "sounds_like": [],
+      "confidence": 0.35,
+      "source": "knowledge"
+    },
+    {
+      "term": "Lords of Demonland",
+      "kind": "organization",
+      "aliases": [],
+      "sounds_like": [
+        "Dem-on-land Lords"
+      ],
+      "confidence": 0.7,
+      "source": "knowledge"
+    },
+    {
+      "term": "Alliance of Demonland and Goblinland",
+      "kind": "organization",
+      "aliases": [],
+      "sounds_like": [
+        "Alliance"
+      ],
+      "confidence": 0.4,
+      "source": "knowledge"
+    },
+    {
+      "term": "Worm Ouroboros",
+      "kind": "thing",
+      "aliases": [
+        "Ouroboros",
+        "Worm"
+      ],
+      "sounds_like": [
+        "Oo-roh-bor-os",
+        "Oor-oh-boros"
+      ],
+      "confidence": 0.9,
+      "source": "web"
+    },
+    {
+      "term": "Hippogriff",
+      "kind": "thing",
+      "aliases": [],
+      "sounds_like": [
+        "Hip-oh-grif"
+      ],
+      "confidence": 0.75,
+      "source": "knowledge"
+    },
+    {
+      "term": "Njáls Saga",
+      "kind": "thing",
+      "aliases": [],
+      "sounds_like": [
+        "Nyals Sahga",
+        "Nyal Saga"
+      ],
+      "confidence": 0.5,
+      "source": "knowledge"
+    },
+    {
+      "term": "Caudimordax",
+      "kind": "thing",
+      "aliases": [],
+      "sounds_like": [
+        "Tailbiter"
+      ],
+      "confidence": 0.4,
+      "source": "knowledge"
+    },
+    {
+      "term": "Zora Rach Nam Psarrion",
+      "kind": "other",
+      "aliases": [],
+      "sounds_like": [
+        "Zor-a Rak Nam Sar-ee-on"
+      ],
+      "confidence": 0.45,
+      "source": "web"
+    }
+  ],
+  "provider": "litellm",
+  "model_alias": "anthropic/claude-haiku-5-5",
+  "model_resolved": "anthropic/claude-haiku-5-5",
+  "web_search": true,
+  "prompt_version": "lexicon@v1",
+  "prompt_sha256": "43d038a0c567d435afb412a3d391929221eb9df94ae2cb2da311696c03ba4a03",
+  "usage": {
+    "input_tokens": 14699,
+    "output_tokens": 6451,
+    "cost_usd": 0.014369585
+  }
+}

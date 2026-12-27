@@ -1,0 +1,676 @@
+{
+  "id": null,
+  "stored": false,
+  "title": "Dracula",
+  "recipe_id": "1134ee111c30999862050773cff353683f7ef6a910366736f6a79954d72d1c47",
+  "created_at": null,
+  "created_by": null,
+  "terms": [
+    {
+      "term": "Dracula",
+      "kind": "character",
+      "aliases": [
+        "Count Dracula",
+        "Count",
+        "Dracula's"
+      ],
+      "sounds_like": [
+        "Drah-KOO-lah",
+        "Drack-yoola"
+      ],
+      "confidence": 0.98,
+      "source": "web"
+    },
+    {
+      "term": "Jonathan Harker",
+      "kind": "character",
+      "aliases": [
+        "Jonathan",
+        "Harker's"
+      ],
+      "sounds_like": [
+        "Jonathan Hark-er"
+      ],
+      "confidence": 0.98,
+      "source": "web"
+    },
+    {
+      "term": "Mina",
+      "kind": "character",
+      "aliases": [
+        "Mina Harker",
+        "Mina Murray",
+        "Wilhelmina Murray"
+      ],
+      "sounds_like": [
+        "Meena Murray"
+      ],
+      "confidence": 0.97,
+      "source": "web"
+    },
+    {
+      "term": "Abraham Van Helsing",
+      "kind": "character",
+      "aliases": [
+        "Van Helsing",
+        "Professor Van Helsing",
+        "Doctor Van Helsing"
+      ],
+      "sounds_like": [
+        "Van Hell-sing",
+        "Van Helzing"
+      ],
+      "confidence": 0.98,
+      "source": "web"
+    },
+    {
+      "term": "Lucy Westenra",
+      "kind": "character",
+      "aliases": [
+        "Lucy",
+        "Miss Westenra"
+      ],
+      "sounds_like": [
+        "West-en-ra",
+        "Wes-ten-rah"
+      ],
+      "confidence": 0.97,
+      "source": "web"
+    },
+    {
+      "term": "John Seward",
+      "kind": "character",
+      "aliases": [
+        "Dr Seward",
+        "Jack Seward",
+        "Dr. Seward"
+      ],
+      "sounds_like": [
+        "Sew-ard",
+        "Soo-ard"
+      ],
+      "confidence": 0.96,
+      "source": "web"
+    },
+    {
+      "term": "Arthur Holmwood",
+      "kind": "character",
+      "aliases": [
+        "Lord Godalming",
+        "Arthur"
+      ],
+      "sounds_like": [
+        "Hol-mood",
+        "Godalming"
+      ],
+      "confidence": 0.94,
+      "source": "web"
+    },
+    {
+      "term": "Quincey Morris",
+      "kind": "character",
+      "aliases": [
+        "Quincey",
+        "Mr. Morris"
+      ],
+      "sounds_like": [
+        "Quincy Morris",
+        "Quinsy Morris"
+      ],
+      "confidence": 0.94,
+      "source": "web"
+    },
+    {
+      "term": "Renfield",
+      "kind": "character",
+      "aliases": [
+        "R. M. Renfield",
+        "Patient Renfield"
+      ],
+      "sounds_like": [
+        "Ren-field"
+      ],
+      "confidence": 0.93,
+      "source": "web"
+    },
+    {
+      "term": "Mrs Westenra",
+      "kind": "character",
+      "aliases": [],
+      "sounds_like": [
+        "West-en-ra"
+      ],
+      "confidence": 0.85,
+      "source": "web"
+    },
+    {
+      "term": "Quincey P. Morris",
+      "kind": "character",
+      "aliases": [
+        "Quincey Harker"
+      ],
+      "sounds_like": [
+        "Quinsy Harker"
+      ],
+      "confidence": 0.4,
+      "source": "knowledge"
+    },
+    {
+      "term": "Sister Agatha",
+      "kind": "character",
+      "aliases": [],
+      "sounds_like": [
+        "Agatha"
+      ],
+      "confidence": 0.7,
+      "source": "web"
+    },
+    {
+      "term": "Hennessey",
+      "kind": "character",
+      "aliases": [
+        "Patrick Hennessey",
+        "Dr Hennessey"
+      ],
+      "sounds_like": [
+        "Hen-ess-ee"
+      ],
+      "confidence": 0.7,
+      "source": "web"
+    },
+    {
+      "term": "Hawkins",
+      "kind": "character",
+      "aliases": [
+        "Peter Hawkins",
+        "Mr Hawkins"
+      ],
+      "sounds_like": [],
+      "confidence": 0.7,
+      "source": "knowledge"
+    },
+    {
+      "term": "Swales",
+      "kind": "character",
+      "aliases": [],
+      "sounds_like": [
+        "Swayles"
+      ],
+      "confidence": 0.55,
+      "source": "knowledge"
+    },
+    {
+      "term": "Transylvania",
+      "kind": "place",
+      "aliases": [
+        "Transylvanian Alps",
+        "Carpathian Mountains"
+      ],
+      "sounds_like": [
+        "Tran-sil-VAY-nee-ah"
+      ],
+      "confidence": 0.9,
+      "source": "web"
+    },
+    {
+      "term": "Carfax",
+      "kind": "place",
+      "aliases": [
+        "Carfax Abbey",
+        "Carfax estate"
+      ],
+      "sounds_like": [
+        "Car-faks"
+      ],
+      "confidence": 0.93,
+      "source": "web"
+    },
+    {
+      "term": "Castle Dracula",
+      "kind": "place",
+      "aliases": [
+        "Dracula's Castle",
+        "the Castle"
+      ],
+      "sounds_like": [
+        "Castle Drah-KOO-lah"
+      ],
+      "confidence": 0.85,
+      "source": "knowledge"
+    },
+    {
+      "term": "Whitby",
+      "kind": "place",
+      "aliases": [],
+      "sounds_like": [
+        "Whit-bee"
+      ],
+      "confidence": 0.85,
+      "source": "knowledge"
+    },
+    {
+      "term": "Purfleet",
+      "kind": "place",
+      "aliases": [],
+      "sounds_like": [
+        "Pur-fleet"
+      ],
+      "confidence": 0.85,
+      "source": "knowledge"
+    },
+    {
+      "term": "Bistritz",
+      "kind": "place",
+      "aliases": [],
+      "sounds_like": [
+        "Bis-trits",
+        "Bis-trit-zah"
+      ],
+      "confidence": 0.8,
+      "source": "knowledge"
+    },
+    {
+      "term": "Varna",
+      "kind": "place",
+      "aliases": [],
+      "sounds_like": [
+        "Var-na"
+      ],
+      "confidence": 0.8,
+      "source": "web"
+    },
+    {
+      "term": "Borgo Pass",
+      "kind": "place",
+      "aliases": [
+        "Borgo"
+      ],
+      "sounds_like": [
+        "Bor-go"
+      ],
+      "confidence": 0.8,
+      "source": "knowledge"
+    },
+    {
+      "term": "Exeter",
+      "kind": "place",
+      "aliases": [],
+      "sounds_like": [
+        "Ex-ter"
+      ],
+      "confidence": 0.7,
+      "source": "knowledge"
+    },
+    {
+      "term": "Hillingham",
+      "kind": "place",
+      "aliases": [],
+      "sounds_like": [
+        "Hill-ing-ham"
+      ],
+      "confidence": 0.7,
+      "source": "knowledge"
+    },
+    {
+      "term": "Hampstead",
+      "kind": "place",
+      "aliases": [],
+      "sounds_like": [
+        "Hamp-sted"
+      ],
+      "confidence": 0.7,
+      "source": "knowledge"
+    },
+    {
+      "term": "Bukovina",
+      "kind": "place",
+      "aliases": [],
+      "sounds_like": [
+        "Bo-vina",
+        "Bu-ko-vee-nah"
+      ],
+      "confidence": 0.65,
+      "source": "knowledge"
+    },
+    {
+      "term": "Klausenburg",
+      "kind": "place",
+      "aliases": [],
+      "sounds_like": [
+        "Clowzen-burg",
+        "Klow-zen-burg"
+      ],
+      "confidence": 0.6,
+      "source": "knowledge"
+    },
+    {
+      "term": "Galatz",
+      "kind": "place",
+      "aliases": [],
+      "sounds_like": [
+        "Gah-latz"
+      ],
+      "confidence": 0.6,
+      "source": "knowledge"
+    },
+    {
+      "term": "Veresti",
+      "kind": "place",
+      "aliases": [],
+      "sounds_like": [
+        "Vay-resh-tee"
+      ],
+      "confidence": 0.6,
+      "source": "knowledge"
+    },
+    {
+      "term": "Pesth",
+      "kind": "place",
+      "aliases": [],
+      "sounds_like": [
+        "Pesht"
+      ],
+      "confidence": 0.6,
+      "source": "knowledge"
+    },
+    {
+      "term": "Visegrad",
+      "kind": "place",
+      "aliases": [],
+      "sounds_like": [
+        "Vee-sheh-grad"
+      ],
+      "confidence": 0.55,
+      "source": "knowledge"
+    },
+    {
+      "term": "Amsterdam",
+      "kind": "place",
+      "aliases": [],
+      "sounds_like": [
+        "Am-ster-dam"
+      ],
+      "confidence": 0.5,
+      "source": "knowledge"
+    },
+    {
+      "term": "Kingstead",
+      "kind": "place",
+      "aliases": [],
+      "sounds_like": [
+        "Kings-tead"
+      ],
+      "confidence": 0.5,
+      "source": "knowledge"
+    },
+    {
+      "term": "Sighisoara",
+      "kind": "place",
+      "aliases": [],
+      "sounds_like": [
+        "Sigh-shwah-ra",
+        "Seegh-ishwara"
+      ],
+      "confidence": 0.55,
+      "source": "knowledge"
+    },
+    {
+      "term": "Tarkov",
+      "kind": "place",
+      "aliases": [],
+      "sounds_like": [
+        "Tar-kov"
+      ],
+      "confidence": 0.5,
+      "source": "knowledge"
+    },
+    {
+      "term": "Szekelys",
+      "kind": "organization",
+      "aliases": [
+        "Szekely",
+        "Székely"
+      ],
+      "sounds_like": [
+        "Seh-kay"
+      ],
+      "confidence": 0.6,
+      "source": "knowledge"
+    },
+    {
+      "term": "Szgany",
+      "kind": "organization",
+      "aliases": [
+        "Zigany",
+        "gypsies"
+      ],
+      "sounds_like": [
+        "Zig-ah-nee",
+        "Sigh-gahn-ee"
+      ],
+      "confidence": 0.7,
+      "source": "knowledge"
+    },
+    {
+      "term": "Slovaks",
+      "kind": "organization",
+      "aliases": [],
+      "sounds_like": [
+        "Slo-vaks"
+      ],
+      "confidence": 0.5,
+      "source": "knowledge"
+    },
+    {
+      "term": "Walachians",
+      "kind": "organization",
+      "aliases": [],
+      "sounds_like": [
+        "Wal-a-kee-an",
+        "Vah-lak-ee-an"
+      ],
+      "confidence": 0.5,
+      "source": "knowledge"
+    },
+    {
+      "term": "Dailygraph",
+      "kind": "organization",
+      "aliases": [
+        "Daily Graph"
+      ],
+      "sounds_like": [
+        "Dai-lee Graf"
+      ],
+      "confidence": 0.75,
+      "source": "web"
+    },
+    {
+      "term": "Pall Mall Gazette",
+      "kind": "organization",
+      "aliases": [
+        "Pall Mall"
+      ],
+      "sounds_like": [],
+      "confidence": 0.55,
+      "source": "knowledge"
+    },
+    {
+      "term": "Westminster Gazette",
+      "kind": "organization",
+      "aliases": [
+        "Westminster"
+      ],
+      "sounds_like": [],
+      "confidence": 0.45,
+      "source": "knowledge"
+    },
+    {
+      "term": "Czarina Catherine",
+      "kind": "thing",
+      "aliases": [
+        "Tzarina Catherine"
+      ],
+      "sounds_like": [
+        "Tsah-ree-na Kath-er-in"
+      ],
+      "confidence": 0.8,
+      "source": "knowledge"
+    },
+    {
+      "term": "Demeter",
+      "kind": "thing",
+      "aliases": [],
+      "sounds_like": [
+        "Dih-mee-ter",
+        "Dem-eter"
+      ],
+      "confidence": 0.75,
+      "source": "knowledge"
+    },
+    {
+      "term": "Bowie knife",
+      "kind": "thing",
+      "aliases": [],
+      "sounds_like": [
+        "Bow-ie"
+      ],
+      "confidence": 0.45,
+      "source": "knowledge"
+    },
+    {
+      "term": "Winchester",
+      "kind": "thing",
+      "aliases": [],
+      "sounds_like": [],
+      "confidence": 0.4,
+      "source": "knowledge"
+    },
+    {
+      "term": "Kukri",
+      "kind": "thing",
+      "aliases": [],
+      "sounds_like": [
+        "Kook-ree"
+      ],
+      "confidence": 0.45,
+      "source": "knowledge"
+    },
+    {
+      "term": "nosferatu",
+      "kind": "term",
+      "aliases": [],
+      "sounds_like": [
+        "Nos-fer-AH-too"
+      ],
+      "confidence": 0.8,
+      "source": "knowledge"
+    },
+    {
+      "term": "vrykolakas",
+      "kind": "term",
+      "aliases": [],
+      "sounds_like": [
+        "Vree-ko-lah-kas"
+      ],
+      "confidence": 0.6,
+      "source": "knowledge"
+    },
+    {
+      "term": "Vrolok",
+      "kind": "term",
+      "aliases": [
+        "vrolock"
+      ],
+      "sounds_like": [
+        "Vro-lok"
+      ],
+      "confidence": 0.55,
+      "source": "knowledge"
+    },
+    {
+      "term": "zoophagous",
+      "kind": "term",
+      "aliases": [
+        "zoophagous patient"
+      ],
+      "sounds_like": [
+        "Zoh-of-ah-gus"
+      ],
+      "confidence": 0.75,
+      "source": "knowledge"
+    },
+    {
+      "term": "voivode",
+      "kind": "term",
+      "aliases": [
+        "Voyvode"
+      ],
+      "sounds_like": [
+        "Voy-vohd"
+      ],
+      "confidence": 0.7,
+      "source": "knowledge"
+    },
+    {
+      "term": "Mizpah",
+      "kind": "term",
+      "aliases": [],
+      "sounds_like": [
+        "Miz-pah"
+      ],
+      "confidence": 0.5,
+      "source": "knowledge"
+    },
+    {
+      "term": "Kapitan",
+      "kind": "term",
+      "aliases": [],
+      "sounds_like": [
+        "Ka-pit-an"
+      ],
+      "confidence": 0.5,
+      "source": "knowledge"
+    },
+    {
+      "term": "vurdalak",
+      "kind": "term",
+      "aliases": [],
+      "sounds_like": [
+        "Vur-dah-lak"
+      ],
+      "confidence": 0.4,
+      "source": "knowledge"
+    },
+    {
+      "term": "Walpurgis",
+      "kind": "term",
+      "aliases": [],
+      "sounds_like": [
+        "Vahl-pur-gis"
+      ],
+      "confidence": 0.45,
+      "source": "knowledge"
+    },
+    {
+      "term": "Sacred Host",
+      "kind": "thing",
+      "aliases": [],
+      "sounds_like": [
+        "Host"
+      ],
+      "confidence": 0.5,
+      "source": "knowledge"
+    }
+  ],
+  "provider": "litellm",
+  "model_alias": "anthropic/claude-haiku-5-5",
+  "model_resolved": "anthropic/claude-haiku-5-5",
+  "web_search": true,
+  "prompt_version": "lexicon@v1",
+  "prompt_sha256": "43d038a0c567d435afb412a3d391929221eb9df94ae2cb2da311696c03ba4a03",
+  "usage": {
+    "input_tokens": 22728,
+    "output_tokens": 7138,
+    "cost_usd": 0.02571316
+  }
+}

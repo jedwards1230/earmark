@@ -87,12 +87,12 @@ jobs:
           python-version: "3.12"
 
       - name: Install test dependencies
-        # test_runner.py imports only the stdlib (no psycopg2,
-        # torch/NeMo/transformers), so only pytest is needed.
+        # test_runner.py and bench/asr/test_bench.py import only the stdlib (no
+        # psycopg2, torch/NeMo/transformers), so only pytest is needed.
         run: pip install pytest
 
       - name: Run runner unit tests
-        run: python -m pytest runner/test_runner.py -v
+        run: python -m pytest runner/test_runner.py bench/asr/test_bench.py -v
 
   lint:
     name: Lint
