@@ -1,0 +1,121 @@
+.fixes {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-height: 0;
+  padding: var(--pad);
+  overflow-wrap: anywhere;
+}
+
+.top {
+  display: flex;
+  gap: 10px;
+  justify-content: space-between;
+}
+
+.left {
+  flex: none;
+}
+
+/* Tall enough for most passages, so the buttons stay where they are. */
+.line {
+  max-width: 62ch;
+  min-height: 8.2em;
+  font-size: 17px;
+  line-height: 1.65;
+}
+
+.line:focus,
+p[tabindex="-1"]:focus {
+  outline: none;
+}
+
+del {
+  color: light-dark(#b3261e, #f2a29b);
+  text-decoration-thickness: 2px;
+}
+
+ins {
+  padding: 0 0.15em;
+  border-radius: 2px;
+  background: light-dark(#ffdf6b, #6b5410);
+  color: light-dark(#1f1f1d, #fff3c4);
+  font-weight: 600;
+  text-decoration: none;
+}
+
+.warn {
+  max-width: 72ch;
+  color: light-dark(#8a4b00, #f0bd6f);
+}
+
+.fixes .row button {
+  min-height: 44px;
+}
+
+button.primary {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: light-dark(#fff, #10222c);
+  font-weight: 600;
+}
+
+.grow {
+  flex: 1;
+  min-width: 0;
+}
+
+.said,
+.problem {
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
+}
+
+.fixes ul {
+  max-height: 480px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.fixes li {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  padding: 8px 0;
+  border-top: 1px solid var(--line);
+}
+
+.fixes li button {
+  flex: none;
+  min-height: 44px;
+}
+
+/* For screen readers only. */
+.sr {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+@media (max-width: 520px) {
+  .line {
+    min-height: 11em;
+  }
+
+  /* Keeps the three buttons on one line at phone width. */
+  .fixes .row {
+    gap: 6px;
+  }
+
+  .fixes .row button {
+    padding-inline: 0.55em;
+  }
+
+  .fixes .row button.plain {
+    padding-inline: 0.2em;
+  }
+}

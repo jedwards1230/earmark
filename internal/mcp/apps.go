@@ -32,9 +32,18 @@ var passagesApp = app{
 	description: "Search hits grouped by book, with marks showing where in each book they fall.",
 }
 
+// fixesApp goes through proposed corrections one at a time (opened by
+// list_transcript_corrections). It is on that tool rather than on a show tool of
+// its own so that whoever may not list corrections can't reach them this way.
+var fixesApp = app{
+	id:          "fixes",
+	title:       "Settle misheard words",
+	description: "Proposed transcript corrections one at a time, each in its sentence, to accept or refuse.",
+}
+
 // apps lists every app the server offers. A new app is an entry here, a page in
 // views/, and app.meta() on the tool that opens it.
-var apps = []app{passagesApp}
+var apps = []app{passagesApp, fixesApp}
 
 func (a app) uri() string { return "ui://earmark/" + a.id }
 

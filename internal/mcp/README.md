@@ -69,7 +69,8 @@ each book to its `#book-findings` section.
   `_meta` that links a tool to one (CONTRACT §2.2.2)
 - `views/` — the built pages, embedded; the source is `views/` at the repo root
 - `demo.go` — in-memory fixture for `--demo` mode; `demo_passages.go` is its
-  public-domain search library
+  public-domain search library, `demo_fixes.go` the correction queue of the
+  `fixes` scenarios
 - `*_test.go` — test coverage
 
 ## Tools
@@ -178,7 +179,12 @@ Read-only. The correction-review worklist (CONTRACT §2.17): each row is a
 finding with the surrounding **pristine** chunk context, an anchor-resolution
 status (does the correction still locate in the chunk's current text?), and
 which actions are legal from its current state (`allowedActions`). Defaults to
-the undecided (`proposed`) queue.
+the undecided (`proposed`) queue. Rows also carry `bookTitle` and `place`, the
+words a person reads.
+
+Opens the `fixes` app: one correction at a time, accepted or kept as heard through
+`decide_transcript_correction`. It is on this tool, not on a show tool of its own,
+so that access rules for the list cover the app too (CONTRACT §2.2.2).
 
 | Param | Default | Notes |
 |-------|---------|-------|

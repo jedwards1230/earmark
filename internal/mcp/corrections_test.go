@@ -2,6 +2,7 @@ package mcp
 
 import (
 	"context"
+	"encoding/json"
 	"strings"
 	"testing"
 	"time"
@@ -550,4 +551,79 @@ func TestMCPCannotAttributeJev(t *testing.T) {
 		assert.False(t, db.ValidAutomatedDecider(got), "MCP attribution %q must not pass as an automated decider", got)
 	}
 	assert.True(t, db.ValidAutomatedDecider("jev:"+recipe), "sanity: the bare recipe decider is valid")
+}
+
+// ─── labels for the fixes app ─────────────────────────────────────────────
+
+// TestListCorrections_SaysWhereInWords checks the title and place a person
+// reads: no catalogue id, and the audio file named only when it isn't simply
+// the book.
+func TestListCorrections_SaysWhereInWords(t *testing.T) {
+	for _, tc := range []struct{ name, file, title, place string }{
+		{"a file per chapter", "/books/Herman Melville/Moby-Dick [B000000001]/012 - Biographical.mp3", "Moby-Dick", "1:13 into 012 - Biographical"},
+		{"one file named like the book", "/books/Jane Austen/Emma [B000000006]/Emma [B000000006].m4b", "Emma", "At 1:13"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			row := baseCorrectionRow("f1", patch.StateProposed)
+			row.FilePath, row.StartSec = tc.file, 73
+			mockDB := &MockDBInterface{}
+			mockDB.On("ListCorrections", mock.Anything, mock.Anything).Return([]db.CorrectionDetail{row}, nil)
+
+			res, err := NewToolHandlers(mockDB, nil).handleListCorrections(context.Background(),
+				req("list_transcript_corrections", map[string]interface{}{"min_confidence": 0.5}))
+			require.NoError(t, err)
+			out := res.StructuredContent.(ListCorrectionsOutput)
+			assert.Equal(t, tc.title, out.Corrections[0].BookTitle)
+			assert.Equal(t, tc.place, out.Corrections[0].Place)
+			assert.InDelta(t, 0.5, out.MinConfidence, 1e-9, "the app asks for the next page with the same filter")
+		})
+	}
+}
+
+// TestDemoFixes drives the fixes scenarios the app is developed against: one
+// correction can't be placed, and in fixes-flaky undoing an accept stops half
+// way, once.
+func TestDemoFixes(t *testing.T) {
+	session := connectCapabilitiesInMemory(t, newDemoServer(":0", "fixes-flaky").server)
+	call := func(name string, args map[string]any, into any) bool {
+		t.Helper()
+		res, err := session.CallTool(context.Background(), &mcp.CallToolParams{Name: name, Arguments: args})
+		require.NoError(t, err)
+		if res.IsError {
+			return false
+		}
+		raw, err := json.Marshal(res.StructuredContent)
+		require.NoError(t, err)
+		require.NoError(t, json.Unmarshal(raw, into))
+		return true
+	}
+
+	var list ListCorrectionsOutput
+	require.True(t, call("list_transcript_corrections", nil, &list))
+	unplaced := 0
+	for _, c := range list.Corrections {
+		if c.Anchor.Status != anchorStatusOK {
+			unplaced++
+			assert.Equal(t, patch.StaleReasonAnchorAmbiguous, c.Anchor.Status, c.OriginalText)
+		}
+	}
+	assert.Len(t, list.Corrections, len(demoFixes))
+	assert.Equal(t, 1, unplaced)
+
+	id := list.Corrections[0].ID
+	for _, step := range []struct {
+		action, state string
+		ok            bool
+	}{
+		{"accept", patch.StateAccepted, true},
+		{"reject", patch.StateRejected, true},
+		{"reconsider", patch.StateRejected, false},
+		{"reconsider", patch.StateProposed, true},
+	} {
+		var out DecideCorrectionOutput
+		assert.Equal(t, step.ok, call("decide_transcript_correction", map[string]any{"id": id, "action": step.action}, &out), step.action)
+		var now ListCorrectionsOutput
+		require.True(t, call("list_transcript_corrections", map[string]any{"id": id}, &now))
+		assert.Equal(t, step.state, now.Corrections[0].State, "after "+step.action)
+	}
 }

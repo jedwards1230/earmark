@@ -2,6 +2,7 @@ package mcp
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -24,10 +25,9 @@ import (
 // resolved by the real patch.Locate/Replay. A span that does not occur in the
 // demo chunk text is refused here exactly as it would be in production.
 //
-// Mutations are held in a process-global store because demoDB is a value type
-// (its production fields use the same heap-backed trick) and `--demo` is a
-// single process serving one fixture. They are lost on restart, which is the
-// correct lifetime for a fixture.
+// Mutations are held in process-global stores, one per scenario, because demoDB
+// is a value type (its production fields use the same heap-backed trick). They
+// are lost on restart, which is the correct lifetime for a fixture.
 
 // demoChunk is one fixture chunk: the pristine text a correction anchors to.
 type demoChunk struct {
@@ -45,12 +45,12 @@ type demoCorrectionStore struct {
 	mu   sync.Mutex
 	rows []db.CorrectionDetail
 	next int
+	// failReopen makes the next move back to proposed fail, once. Undoing an
+	// accept takes two moves, so this leaves it half done (fixes-flaky).
+	failReopen bool
 }
 
-var (
-	demoCorrectionsOnce sync.Once
-	demoCorrectionState *demoCorrectionStore
-)
+var demoCorrectionStores sync.Map // scenario → *demoCorrectionStore
 
 // demoChunks are the fixture chunks the demo corrections anchor into. The text
 // contains the flagged spans verbatim ("auto sebo" twice, so the ambiguous-
@@ -85,15 +85,27 @@ func demoChunkByID(id string) *demoChunk {
 			return &demoChunks[i]
 		}
 	}
+	for _, f := range demoFixes {
+		if c := f.chunk(); c.id == id {
+			return &c
+		}
+	}
 	return nil
 }
 
-// demoCorrections returns the process-wide fixture store, seeding it once.
-func demoCorrections() *demoCorrectionStore {
-	demoCorrectionsOnce.Do(func() {
-		demoCorrectionState = &demoCorrectionStore{rows: seedDemoCorrections()}
-	})
-	return demoCorrectionState
+// corrections returns the scenario's fixture store, seeding it once.
+func (d demoDB) corrections() *demoCorrectionStore {
+	if s, ok := demoCorrectionStores.Load(d.scenario); ok {
+		return s.(*demoCorrectionStore)
+	}
+	seed := &demoCorrectionStore{failReopen: d.scenario == "fixes-flaky"}
+	if strings.HasPrefix(d.scenario, "fixes") {
+		seed.rows = seedDemoFixes()
+	} else {
+		seed.rows = seedDemoCorrections()
+	}
+	s, _ := demoCorrectionStores.LoadOrStore(d.scenario, seed)
+	return s.(*demoCorrectionStore)
 }
 
 // seedDemoCorrections builds the starting rows: one clean proposal, one already
@@ -163,7 +175,7 @@ func (d demoDB) ListCorrections(_ context.Context, f db.CorrectionFilter) ([]db.
 	if d.scenario == "empty" {
 		return nil, nil
 	}
-	s := demoCorrections()
+	s := d.corrections()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -207,7 +219,7 @@ func (d demoDB) ListCorrections(_ context.Context, f db.CorrectionFilter) ([]db.
 // GetCorrectionOverlay returns the demo transcript's replayable corrections —
 // the accepted/applied rows, exactly the set the real query selects.
 func (d demoDB) GetCorrectionOverlay(_ context.Context, transcriptID string) ([]db.CorrectionRow, time.Time, error) {
-	s := demoCorrections()
+	s := d.corrections()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -250,7 +262,7 @@ func (d demoDB) SetPatchState(_ context.Context, id, from, to, decidedBy string)
 	if !patch.CanTransition(from, to) || patch.IsMachineTransition(from, to) {
 		return fmt.Errorf("%w: %s -> %s (finding %s)", db.ErrIllegalTransition, from, to, id)
 	}
-	s := demoCorrections()
+	s := d.corrections()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -260,6 +272,10 @@ func (d demoDB) SetPatchState(_ context.Context, id, from, to, decidedBy string)
 		}
 		if s.rows[i].PatchState != from {
 			return fmt.Errorf("%w: finding %s is not in state %q", db.ErrPatchStateConflict, id, from)
+		}
+		if to == patch.StateProposed && s.failReopen {
+			s.failReopen = false
+			return errors.New("the database went away for a moment (demo)")
 		}
 		s.rows[i].PatchState = to
 		switch to {
@@ -282,7 +298,7 @@ func (d demoDB) InsertManualCorrection(_ context.Context, m db.ManualCorrection)
 		return "", fmt.Errorf("%w: chunk %s moved under the edit", patch.ErrChunkChanged, m.ChunkID)
 	}
 
-	s := demoCorrections()
+	s := d.corrections()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -99,6 +100,8 @@ type CorrectionAnchor struct {
 }
 
 // CorrectionEntry is one correction as an agent needs to see it to decide.
+// BookTitle and Place say where it is in words a person reads: "Dune" and
+// "1:13 into Chapter 4", a time in the audio file, not in the book.
 type CorrectionEntry struct {
 	ID                  string            `json:"id"`
 	State               string            `json:"state"`
@@ -108,6 +111,8 @@ type CorrectionEntry struct {
 	Model               string            `json:"model"`
 	OriginalText        string            `json:"originalText"`
 	SuggestedCorrection string            `json:"suggestedCorrection,omitempty"`
+	BookTitle           string            `json:"bookTitle"`
+	Place               string            `json:"place"`
 	FilePath            string            `json:"filePath"`
 	BookDir             string            `json:"bookDir"`
 	TranscriptID        string            `json:"transcriptId"`
@@ -127,12 +132,15 @@ type CorrectionEntry struct {
 
 // ListCorrectionsOutput is the structured payload for list_transcript_corrections.
 type ListCorrectionsOutput struct {
-	Count       int               `json:"count"`
-	States      []string          `json:"states,omitempty"`
-	Path        string            `json:"path,omitempty"`
-	Offset      int               `json:"offset"`
-	NextOffset  *int              `json:"nextOffset,omitempty"`
-	Corrections []CorrectionEntry `json:"corrections"`
+	Count  int      `json:"count"`
+	States []string `json:"states,omitempty"`
+	Path   string   `json:"path,omitempty"`
+	// MinConfidence echoes the filter, so the next page can be asked for with
+	// the same one.
+	MinConfidence float64           `json:"minConfidence,omitempty"`
+	Offset        int               `json:"offset"`
+	NextOffset    *int              `json:"nextOffset,omitempty"`
+	Corrections   []CorrectionEntry `json:"corrections"`
 }
 
 // DecideCorrectionOutput is the structured payload for decide_transcript_correction.
@@ -218,15 +226,16 @@ func (h *ToolHandlers) handleListCorrections(ctx context.Context, req *mcp.CallT
 
 	entries := make([]CorrectionEntry, 0, len(rows))
 	for _, r := range rows {
-		entries = append(entries, buildCorrectionEntry(r))
+		entries = append(entries, h.correctionEntry(ctx, r))
 	}
 
 	out := ListCorrectionsOutput{
-		Count:       len(entries),
-		States:      states,
-		Path:        filter.Path,
-		Offset:      filter.Offset,
-		Corrections: entries,
+		Count:         len(entries),
+		States:        states,
+		Path:          filter.Path,
+		MinConfidence: filter.MinConfidence,
+		Offset:        filter.Offset,
+		Corrections:   entries,
 	}
 	// A full page means there is probably another one. Same convention as
 	// list_books: nextOffset is advisory, not a promise of more rows.
@@ -324,7 +333,7 @@ func (h *ToolHandlers) handleDecideCorrection(ctx context.Context, req *mcp.Call
 	}
 	// Re-read so the caller sees the decided row, not its pre-decision self.
 	if after, err := h.db.ListCorrections(ctx, db.CorrectionFilter{ID: id, Limit: 1}); err == nil && len(after) == 1 {
-		e := buildCorrectionEntry(after[0])
+		e := h.correctionEntry(ctx, after[0])
 		out.Correction = &e
 	}
 
@@ -469,6 +478,23 @@ func (h *ToolHandlers) handleCreateCorrection(ctx context.Context, req *mcp.Call
 		"id", id, "chunk_id", target.ID, "file", target.FilePath, "decided_by", by)
 
 	return structuredResult(out, formatCreate(out)), nil
+}
+
+// correctionEntry is buildCorrectionEntry plus the labels a person reads, which
+// need the handler's metadata lookup. The place is a time in the audio file:
+// placing it in the book would take the lengths of the files before it.
+func (h *ToolHandlers) correctionEntry(ctx context.Context, c db.CorrectionDetail) CorrectionEntry {
+	e := buildCorrectionEntry(c)
+	key, _ := h.labels(ctx, c.FilePath)
+	e.BookTitle = bookTitle(key.title)
+	name := filepath.Base(c.FilePath)
+	name = bookTitle(strings.TrimSuffix(name, filepath.Ext(name)))
+	if name == e.BookTitle {
+		e.Place = "At " + clock(c.StartSec)
+	} else {
+		e.Place = clock(c.StartSec) + " into " + name
+	}
+	return e
 }
 
 // buildCorrectionEntry projects a stored correction into the review view,

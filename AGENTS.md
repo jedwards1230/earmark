@@ -152,9 +152,10 @@ earmark's LiteLLM key allowlist — Judge DEGRADED, "every call 403s") or
 `recipe-changed` (the judge model was switched after its newest answer — "no
 calls since the model changed", not DEGRADED), or `model-settings` (runtime
 model settings, CONTRACT §2.20: Judge on a db-set model with "source db · set
-by cli:justin", Decide ✗ FAILING on an invalid row whose endpoint is gone), or
+by cli:justin", Decide ✗ FAILING on an invalid row whose endpoint is gone),
 `search-flaky` (the first MCP search after the start fails, later ones work: an
-app's error and retry). On the
+app's error and retry), or `fixes` / `fixes-flaky` (a queue of transcript
+corrections; in the second, undoing an accept stops half way once). On the
 Models page (`/servers`) the scenarios cover every role state: `active`
 HEALTHY (Decide with 1,169 decided by jev-1.13.0 and 20 by clef:27b, Scan), `failed` Judge and Decide
 FAILING, `stale` DEGRADED (Decide answered by a fallback), `idle` Judge/Embeddings HEALTHY · idle
@@ -198,7 +199,8 @@ Then verify with the **Playwright MCP** server (declared in both `.mcp.json` and
 **MCP Apps** ([`views/`](views/README.md)): the demo server also answers
 `show_passages` from a small public-domain library
 (`internal/mcp/demo_passages.go`), with `empty` and `search-flaky` for the other
-states. Open it in an MCP Apps host, e.g. `basic-host` from the ext-apps
+states, and `list_transcript_corrections` opens the fixes app: use the `fixes`
+scenarios (`demo_fixes.go`) for it. Decisions last until the server stops. Open it in an MCP Apps host, e.g. `basic-host` from the ext-apps
 repository, pointed at `http://localhost:9876/mcp`. After any change under
 `views/`, run `npm run build` there and commit the rebuilt page.
 

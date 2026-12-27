@@ -377,6 +377,7 @@ func NewMCPServer(database DBInterface, cfg *config.Config) *MCPServer {
 		Annotations:  annotations,
 		InputSchema:  listCorrectionsSchema(),
 		OutputSchema: outputSchemaFor[ListCorrectionsOutput](),
+		Meta:         fixesApp.meta(),
 	}, handlers.handleListCorrections)
 
 	// Add correction decision tool (writes transcript_findings.patch_state).

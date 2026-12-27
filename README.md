@@ -149,7 +149,7 @@ gate on proposed transcript corrections:
 | `show_passages` | Show search hits to the user, grouped by book, in an [MCP App](docs/CONTRACT.md#222-mcp-apps) |
 | `get_transcript` | Read a track's full transcript (paginated): the corrected text when it has reviewed corrections (chunks, no word timestamps), else timestamped ASR segments |
 | `get_chunk_context` | Expand the chunks surrounding a search hit |
-| `list_transcript_corrections` | Worklist of proposed/decided transcript corrections |
+| `list_transcript_corrections` | Worklist of proposed/decided transcript corrections, one at a time in an MCP App |
 | `decide_transcript_correction` | **Writes.** Accept, reject, revert, or reconsider a correction |
 | `create_transcript_correction` | **Writes.** Record a correction no model proposed |
 

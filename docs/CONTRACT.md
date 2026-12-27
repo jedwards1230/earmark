@@ -2591,7 +2591,7 @@ for a track with reviewed corrections, **chunks** of the corrected text.
 | `show_passages` | The same search shown to a **person**: hits grouped by book, for the passages app (§2.2.2). `by=meaning` runs the semantic search (threshold 0.3), `by=words` the trigram one. Read-only. Its own tool, not an app on the search tools, because those are called many times while a model looks around and would open the app each time. Stops itself after 25 s with an error that suggests naming one book, so an app gets an answer before its host gives up on the call. | `query` (required), `by?` (`meaning` default, `words`), `book?`, `limit?` (10, at most 20) |
 | `get_transcript` | Read a track's full transcript (paginated — `raw_text` can be 600k+ chars). When the track has reviewed corrections it serves the **corrected** text — the chunk projection search returns — as **chunks** with their time ranges and no word timestamps (`corrected: true`); otherwise the ASR record as timestamped **segments** (`corrected: false`). Multi-track book → returns a track chooser to pick a `trackID`. Per-word timestamps are **hidden by default**; `includeWordTimestamps=true` returns the ASR segments with each segment's `words[]` (word/start/end, plus score/speaker when present) for "exactly when was X said" queries — always the uncorrected text, flagged in `note` when corrections exist. | `book?` or `trackID?` (one required), `offset?` (0), `limit?` (50 segments; 10 chunks, max 25, in corrected mode), `includeWordTimestamps?` (false) |
 | `get_chunk_context` | Surrounding **chunks** around a chunk. `chunkID` is the **UUID** in a search hit's `ID` field. | `chunkID` (required, the search-hit UUID), `contextWindow?` (**default 1** → ~3 chunks; clamped to 0–50 to bound the response size) |
-| `list_transcript_corrections` | Read-only review **worklist** (§2.17): each row is a finding with pristine chunk context, an anchor-resolution status, and its legal next actions (`allowedActions`). Defaults to the undecided (`proposed`) queue. | `state?` (comma-separated patch states, or `all`/`any`; default `proposed`), `book?`, `path?`, `id?` (a single finding), `min_confidence?` (0), `limit?` (20, capped 200), `offset?` (0) |
+| `list_transcript_corrections` | Read-only review **worklist** (§2.17): each row is a finding with pristine chunk context, an anchor-resolution status, and its legal next actions (`allowedActions`). Defaults to the undecided (`proposed`) queue. Opens the fixes app (§2.2.2). | `state?` (comma-separated patch states, or `all`/`any`; default `proposed`), `book?`, `path?`, `id?` (a single finding), `min_confidence?` (0), `limit?` (20, capped 200), `offset?` (0) |
 | `decide_transcript_correction` | **Writes.** Accept / reject / revert / reconsider one finding — drives `db.SetPatchState`, validated against `patch.CanTransition` and compare-and-swapped on the expected current state. Accept/revert flag the chunk `embedding_stale`; reject changes no text. An `unanchorable` finding offers no action (only `earmark reanchor` moves it, §2.17). | `id` (required), `action` (required: `accept`\|`reject`\|`revert`\|`reconsider`), `decided_by?` (default `"agent"`, stored `mcp:`-prefixed), `expected_state?` (optional CAS guard) |
 | `create_transcript_correction` | **Writes.** The direct-edit escape hatch: records a correction no model proposed, after passing the same gates an accepted judge patch passes (anchor resolution, chunk-hash verification, overlap refusal). Writes no transcript text; flags the chunk `embedding_stale`. | `chunk_id` (required), `original_text` (required, verbatim span), `correction` (required, non-empty), `occurrence?`, `offset?` (hint only — the stored anchor is always the resolved position), `issue_type?` (default `other`), `decided_by?` (default `"agent"`), `expected_chunk_sha256?`, `dry_run?` (default `false`) |
 
@@ -2635,6 +2635,9 @@ time in the audio file when an earlier file of the book has no known length.
 `position` (0–1 through the book) is omitted until every file's length is known.
 `similarity` is set for `by=meaning` only: a word hit's rank is a trigram score.
 `preview` is an excerpt around the matched words (`by=words`).
+`list_transcript_corrections` rows carry `bookTitle` (no catalogue id) and
+`place` ("1:13 into Chapter 4", a time in the audio file), both to show a person,
+and the result echoes `minConfidence` when that filter is set.
 Bad user input (missing/unmatched `book`, bad `chunkID`, etc.) returns a
 tool-execution error (`isError`), never a protocol error.
 
@@ -2733,6 +2736,19 @@ extension ignore both; the tool's text and structured content stand alone.
 | App | Opened by | Calls |
 |-----|-----------|-------|
 | `ui://earmark/passages` | `show_passages` | `show_passages` (try again), `get_chunk_context` (read around a passage) |
+| `ui://earmark/fixes` | `list_transcript_corrections` | `list_transcript_corrections` (try again, more pages, reading one correction again), `decide_transcript_correction` (accept, keep as heard, undo) |
+
+**The fixes app decides nothing by itself.** Every decision is one press of a
+button on one correction, sent with the `expected_state` it was shown in; there is
+no "accept all". `decide_transcript_correction` stays marked as a write, so a host
+may ask before each one. Undoing an accept takes two calls (`accepted` →
+`rejected` → `proposed`, or `applied` → `reverted` → `proposed`, §2.17). When a
+call fails, the app reads the correction again and shows the state the server
+reports, so an undo that stops half way shows as "kept as heard", not as undone.
+Where the write is refused, by a gateway or by the user, it says so and only
+lists. The app sits on `list_transcript_corrections` instead of a show tool of its
+own, so a rule that blocks that tool blocks the app with it. The price is that
+every listing opens the app.
 
 The pages are built from `views/` and embedded in the binary. They load nothing
 from the network, and they work without forms, storage or pop-ups, which hosts

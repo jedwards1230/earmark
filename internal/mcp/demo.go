@@ -45,6 +45,10 @@ func doneRatio(b db.BookSummary) float64 {
 //	batch-analyze    — `earmark batch` Phase B: phase=analyze, run_limit=0,
 //	                   tracks held pending for the next batch, eval on the GPU
 //	                   → "ANALYZING" state line + "held" run budget
+//	fixes            — like active, with proposed corrections in public-domain
+//	                   books (demo_fixes.go), for the fixes app
+//	fixes-flaky      — the same, but the first move back to the queue fails, so
+//	                   undoing an accept stops half way
 //	snapshot-error   — like active, but the Models page's aggregate snapshot
 //	                   fails → "counts unavailable" (the fragment stays 200)
 //
@@ -1244,7 +1248,7 @@ func renumber(p string, n int) string {
 // StartDemoDashboard starts the HTTP transport (status dashboard + /mcp +
 // /health + /readyz) backed by synthetic data, with no database connection.
 // Intended for local UI iteration and AI-agent visual verification only.
-// Set DEMO_SCENARIO=empty|stale|failed|active|multibackend|winddown|idle|batch-analyze|snapshot-error|gateway-allowlist|gateway-keyinfo|recipe-changed|model-settings|search-flaky
+// Set DEMO_SCENARIO=empty|stale|failed|active|multibackend|winddown|idle|batch-analyze|snapshot-error|gateway-allowlist|gateway-keyinfo|recipe-changed|model-settings|search-flaky|fixes|fixes-flaky
 // to render a state.
 func StartDemoDashboard(addr string) error {
 	if addr == "" {
