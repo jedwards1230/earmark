@@ -1,6 +1,6 @@
 # MCP Server
 
-Streamable-HTTP MCP server for earmark. Serves 10 tools on `:8081/mcp` — 8
+Streamable-HTTP MCP server for earmark. Serves 11 tools on `:8081/mcp` — 9
 read-only plus 2 that write (the correction-review human gate, CONTRACT §2.17)
 — plus an htmx dashboard. **Home (`/`) is the Library page**; the **Pipeline ops
 page** (`/pipeline`) carries the auto-refreshing status fragment — counts,
@@ -67,6 +67,7 @@ each book to its `#book-findings` section.
   book's own clock; `bookTitle` is the one title cleaner for the apps
 - `reader.go` — `show_transcript`: chunks of one book to read on through, across
   its audio files
+- `shelf.go` — `show_library`: pages of the library for the `library` app
 - `apps.go` — the MCP Apps list, their `ui://earmark/<app>` resources and the
   `_meta` that links a tool to one (CONTRACT §2.2.2)
 - `views/` — the built pages, embedded; the source is `views/` at the repo root
@@ -77,7 +78,7 @@ each book to its `#book-findings` section.
 
 ## Tools
 
-There are **10 tools** — **8 read-only** and **2 write** (`decide_transcript_correction`,
+There are **11 tools** — **9 read-only** and **2 write** (`decide_transcript_correction`,
 `create_transcript_correction`; CONTRACT §2.17). The legacy `browse_audiobook_library`
 tool has been removed — `list_books format=tree` covers that use case.
 
@@ -97,6 +98,18 @@ fully transcribed, Q with pending tracks.`).
 | `offset` | 0 | |
 
 Each structured book carries `series[]` — see [Series on results](#series-on-results).
+
+### `show_library`
+
+The library for a person, by series, opened in the `library` app. A tool of its
+own because `list_books` is how a model resolves titles, often mid-task. The
+first page is small, since the model reads it too; the app loads the rest.
+
+| Param | Default | Notes |
+|-------|---------|-------|
+| `author`, `series` | — | the filters of `list_books` |
+| `limit` | 100 | at most 500 |
+| `offset` | 0 | |
 
 ### `semantic_search_audiobooks`
 

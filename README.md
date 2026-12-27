@@ -138,12 +138,13 @@ Point your client at the server over stdio:
 Or run it over HTTP (`MCP_TRANSPORT=http earmark mcp`) and connect to
 `http://<host>:8081/mcp`.
 
-It exposes ten tools — eight read-only, and two that write, which together form the human
+It exposes eleven tools — nine read-only, and two that write, which together form the human
 gate on proposed transcript corrections:
 
 | Tool | Purpose |
 |------|---------|
 | `list_books` | Library inventory: author, title, series, track progress, duration, word count |
+| `show_library` | Show the library to the user, by series, in an MCP App |
 | `semantic_search_audiobooks` | Vector-similarity search; hits carry a cosine similarity score |
 | `text_search_audiobooks` | Trigram literal/keyword search |
 | `show_passages` | Show search hits to the user, grouped by book, in an [MCP App](docs/CONTRACT.md#222-mcp-apps) |

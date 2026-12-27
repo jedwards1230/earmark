@@ -44,6 +44,19 @@ Each structured book carries `series[]` — `{ name, sequence? }` entries — om
 
 `sequence` is a **string**, not a number — novellas are commonly `#1.5` and non-numeric positions exist, so a numeric type would truncate or reject real values. `sequence` is absent when the membership declares no position, and the whole `series` key is **omitted** for books with no series metadata. This is an **additive** response-shape change: no existing field changed.
 
+### Tool: `show_library`
+
+Shows the user their library by series, in the **library** app on hosts that support [MCP Apps](CONTRACT.md#222-mcp-apps) and as a text list elsewhere. To look up a title, use `list_books`, which shows nothing.
+
+| Parameter | Type | Default | Notes |
+|-----------|------|---------|-------|
+| `author` | string | — | Case-insensitive substring filter, as in `list_books` |
+| `series` | string | — | Case-insensitive substring filter, as in `list_books` |
+| `limit` | integer | 100 | Books per page, at most 500; the app reads the whole library itself, page by page |
+| `offset` | integer | 0 | Pagination offset |
+
+Structured output: `total`, `offset` and `books[]`, each with `title` (no catalogue id), `author`, `ref` (pass it as another tool's `book`), `series[]`, `seconds` (what is transcribed so far), `files`, `done` and `failed`.
+
 ### Tool: `semantic_search_audiobooks`
 
 Vector-similarity (meaning) search. Hits show a real cosine `similarity: NN%`. Each structured hit carries the book's `series[]` (see [Series on results](#series-on-results)).

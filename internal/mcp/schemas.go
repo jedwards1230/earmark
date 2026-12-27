@@ -129,6 +129,16 @@ func listBooksSchema() *jsonschema.Schema {
 	})
 }
 
+// showLibrarySchema: nothing required; limit defaults to defaultShelfBooks.
+func showLibrarySchema() *jsonschema.Schema {
+	return objectSchema(nil, map[string]*jsonschema.Schema{
+		"author": stringProp("Optional: only books whose path or author contains this text (case-insensitive)."),
+		"series": stringProp("Optional: only books in a series whose name contains this text (case-insensitive)."),
+		"limit":  numberProp(fmt.Sprintf("Books per page (default: %d, at most %d). The app loads the other pages itself.", defaultShelfBooks, maxShelfBooks), defaultShelfBooks),
+		"offset": numberProp("Pagination offset into the book list (default: 0)", 0),
+	})
+}
+
 // getTranscriptSchema: no required fields; book, trackID, offset (default 0),
 // limit (default 50), includeWordTimestamps (default false).
 func getTranscriptSchema() *jsonschema.Schema {

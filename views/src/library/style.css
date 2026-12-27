@@ -1,0 +1,104 @@
+.find {
+  padding: 12px var(--pad) 10px;
+  border-bottom: 1px solid var(--line);
+}
+
+.find input {
+  width: 100%;
+  min-height: 44px;
+  padding: 0.35em 0.6em;
+  border: 1px solid var(--line);
+  border-radius: var(--r);
+  background: var(--raised);
+  color: inherit;
+  /* Below 16px, phones zoom the page in on focus. */
+  font: inherit;
+  font-size: max(16px, var(--fs));
+}
+
+.find input::placeholder {
+  color: var(--muted);
+  opacity: 1;
+}
+
+.find p {
+  margin-top: 6px;
+}
+
+.group + .group {
+  border-top: 1px solid var(--line);
+}
+
+/* A series or a book: name on the left, length on the right. */
+.line {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+  min-height: 44px;
+  padding: 8px var(--pad);
+  border: 0;
+  border-radius: 0;
+  background: none;
+  overflow-wrap: anywhere;
+  text-align: left;
+}
+
+button.line:hover > :first-child {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.line b {
+  font-weight: 600;
+}
+
+.line > :last-child {
+  flex: none;
+}
+
+/* The list clips what sticks out, so the focus ring goes inside. */
+.line:focus-visible {
+  outline-offset: -2px;
+}
+
+.books .line,
+.books > button.more,
+.details {
+  padding-left: calc(var(--pad) + 14px);
+}
+
+.num {
+  font-variant-numeric: tabular-nums;
+}
+
+.details {
+  padding-right: var(--pad);
+  padding-bottom: 12px;
+}
+
+.details p + .row {
+  margin-top: 8px;
+}
+
+/* Each button with its own answer under it. */
+.asks {
+  align-items: flex-start;
+}
+
+.books > button.more {
+  width: 100%;
+  border: 0;
+  border-radius: 0;
+  text-align: left;
+}
+
+.none {
+  padding: var(--pad);
+}
+
+.rest {
+  padding: 9px var(--pad);
+  border-top: 1px solid var(--line);
+}

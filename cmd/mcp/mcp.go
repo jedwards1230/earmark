@@ -135,6 +135,7 @@ func runMCP(cmd *cobra.Command, args []string) {
 	diag("  - show_passages: Show search hits to the user, grouped by book (MCP App)")
 	diag("  - show_transcript: Open a transcript at a passage for the user to read (MCP App)")
 	diag("  - list_books: Library inventory (flat or author tree)")
+	diag("  - show_library: Show the library to the user, by series (MCP App)")
 	diag("  - get_transcript: Read a track's full transcript (corrected chunks when reviewed corrections exist, else ASR segments; paginated)")
 	diag("  - get_chunk_context: Surrounding chunks around a search hit")
 	diag("")
