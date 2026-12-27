@@ -35,7 +35,8 @@ export function explain(reason: string, otherwise: string): Problem {
   if (/unknown tool|not allowed|not permitted|denied|forbidden|unauthori[sz]ed/i.test(reason)) {
     return { text: "You don’t have access to this here.", retry: false };
   }
-  if (/^(missing or invalid|unknown `|invalid arguments)/i.test(reason)) {
+  if (/^That passage isn't there any more/.test(reason)) return { text: "The book’s text was rebuilt, so search for this passage again.", retry: false };
+  if (/^(missing or invalid|unknown `|invalid arguments|say where to open|give either)/i.test(reason)) {
     return { text: "This can’t be shown the way it was asked for. Ask for it again in the chat.", retry: false };
   }
   return { text: otherwise, retry: true };
