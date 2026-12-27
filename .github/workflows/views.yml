@@ -1,0 +1,47 @@
+# Fails when the committed MCP Apps pages (internal/mcp/views/*.html) are not what
+# a fresh build of views/ produces. The committed pages are what ships.
+name: Views
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "views/**"
+      - "internal/mcp/views/**"
+      - ".github/workflows/views.yml"
+  pull_request:
+    branches: [main]
+    paths:
+      - "views/**"
+      - "internal/mcp/views/**"
+      - ".github/workflows/views.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  views:
+    name: Built pages are fresh
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: views/package-lock.json
+
+      - name: Build and test
+        working-directory: views
+        run: |
+          npm ci
+          npm run build
+          npm test
+
+      - name: Check the committed pages match the build
+        run: |
+          if [ -n "$(git status --porcelain internal/mcp/views)" ]; then
+            git status --short internal/mcp/views
+            echo "::error::internal/mcp/views is stale: run 'cd views && npm ci && npm run build' and commit the output"
+            exit 1
+          fi

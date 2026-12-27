@@ -524,6 +524,11 @@ type Config struct {
 	// be positive (CONTRACT §2.4).
 	MCPToolTimeout time.Duration
 
+	// MCP_VIEWS_DIR — development override for the MCP Apps pages: a directory
+	// with <app>.html files served instead of the ones built into the binary
+	// (CONTRACT §2.2.2). Empty (default) serves the built-in pages.
+	MCPViewsDir string
+
 	// SCAN_INTERVAL — how often the monitor re-walks BOOKS_DIR looking for new
 	// audio files, in addition to the startup scan. fsnotify only sees writes
 	// made through this host's kernel, so a book written directly on the NFS
@@ -721,6 +726,8 @@ func LoadConfig() (*Config, error) {
 	if cfg.MCPToolTimeout <= 0 {
 		return nil, fmt.Errorf("MCP_TOOL_TIMEOUT %q: must be a positive duration", toolStr)
 	}
+
+	cfg.MCPViewsDir = os.Getenv("MCP_VIEWS_DIR")
 
 	// SCAN_INTERVAL: cadence of the monitor's recurring BOOKS_DIR walk, the
 	// backstop for NFS writes fsnotify cannot see. `0` (or negative) is a valid

@@ -138,7 +138,7 @@ Point your client at the server over stdio:
 Or run it over HTTP (`MCP_TRANSPORT=http earmark mcp`) and connect to
 `http://<host>:8081/mcp`.
 
-It exposes eight tools — six read-only, and two that write, which together form the human
+It exposes nine tools — seven read-only, and two that write, which together form the human
 gate on proposed transcript corrections:
 
 | Tool | Purpose |
@@ -146,6 +146,7 @@ gate on proposed transcript corrections:
 | `list_books` | Library inventory: author, title, series, track progress, duration, word count |
 | `semantic_search_audiobooks` | Vector-similarity search; hits carry a cosine similarity score |
 | `text_search_audiobooks` | Trigram literal/keyword search |
+| `show_passages` | Show search hits to the user, grouped by book, in an [MCP App](docs/CONTRACT.md#222-mcp-apps) |
 | `get_transcript` | Read a track's full transcript (paginated): the corrected text when it has reviewed corrections (chunks, no word timestamps), else timestamped ASR segments |
 | `get_chunk_context` | Expand the chunks surrounding a search hit |
 | `list_transcript_corrections` | Worklist of proposed/decided transcript corrections |

@@ -37,14 +37,12 @@ func connectCapabilitiesInMemory(t *testing.T, srv *mcp.Server) *mcp.ClientSessi
 // capabilities carry the parity contract this migration must preserve
 // (see docs/projects/mcp-official-sdk-migration-plan.md, parity rule 3):
 //
-//   - `tools` MUST be present and truthy — earmark registers 8 tools, and the
-//     SDK auto-derives {"listChanged":true} from them since
-//     ServerOptions.Capabilities is left nil in NewMCPServer.
-//   - `resources` MUST be ABSENT — earmark registers no MCP resources today,
-//     and the SDK correctly omits the key entirely rather than stamping a
-//     falsy `resources: {}` (which ContextForge's federation gate,
-//     `if capabilities.get("resources")`, would treat as "no resources" —
-//     the exact trap a hand-set Capabilities could reintroduce).
+//   - `tools` and `resources` MUST be present and truthy. The SDK auto-derives
+//     {"listChanged":true} for each from what is registered (the tools, and the
+//     MCP Apps pages) since ServerOptions.Capabilities is left nil in
+//     NewMCPServer. A falsy `resources: {}` would be read as "no resources" by
+//     ContextForge's federation gate (`if capabilities.get("resources")`) — the
+//     exact trap a hand-set Capabilities could reintroduce.
 //
 // The full capabilities JSON is logged (via -v) so the owner can quote it in
 // the migration digest.
@@ -68,19 +66,18 @@ func TestInitializeCapabilities(t *testing.T) {
 		t.Fatalf("unmarshal capabilities: %v", err)
 	}
 
-	toolsRaw, ok := m["tools"]
-	if !ok {
-		t.Fatal("capabilities.tools is absent — want present (8 tools registered)")
-	}
-	var toolsObj map[string]any
-	if err := json.Unmarshal(toolsRaw, &toolsObj); err != nil {
-		t.Fatalf("unmarshal capabilities.tools: %v", err)
-	}
-	if len(toolsObj) == 0 {
-		t.Errorf("capabilities.tools is an empty object %s — want a truthy object (e.g. {\"listChanged\":true}); a bare {} is Python-falsy and would break ContextForge federation", toolsRaw)
-	}
-
-	if resourcesRaw, ok := m["resources"]; ok {
-		t.Errorf("capabilities.resources is present (%s) — want ABSENT (earmark registers no resources); a falsy `resources: {}` breaks ContextForge's `if capabilities.get(\"resources\")` federation gate", resourcesRaw)
+	for _, name := range []string{"tools", "resources"} {
+		capRaw, ok := m[name]
+		if !ok {
+			t.Errorf("capabilities.%s is absent, want present", name)
+			continue
+		}
+		var obj map[string]any
+		if err := json.Unmarshal(capRaw, &obj); err != nil {
+			t.Fatalf("unmarshal capabilities.%s: %v", name, err)
+		}
+		if len(obj) == 0 {
+			t.Errorf("capabilities.%s is an empty object %s — want a truthy object (e.g. {\"listChanged\":true}); a bare {} is Python-falsy and would break ContextForge federation", name, capRaw)
+		}
 	}
 }

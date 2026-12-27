@@ -9,7 +9,7 @@ earmark exposes two interfaces: an **MCP server** for AI assistants and a **JSON
 **Transport**: `streamable-http` (production) or `stdio` (local testing).
 **Base URL**: `:8081/mcp` (in-cluster: `http://<release>.<namespace>:8081/mcp`) — point any MCP client or gateway at it.
 
-All tools are **read-only**. The two search tools default to the whole library; pass `book` to scope to a single title.
+The tools below are **read-only** (the correction-review tools that write are in CONTRACT §2.17). The search tools default to the whole library; pass `book` to scope to a single title.
 
 ### Chunks vs segments
 
@@ -71,6 +71,19 @@ Matching ignores case, punctuation and apostrophes on both sides: a chunk matche
 | `limit` | integer | 10 | Max hits |
 | `snippet` | integer | — | Returns an excerpt centred on the match (found the same folded way), in the text output **and** in `structuredContent.results[].content` |
 
+### Tool: `show_passages`
+
+Shows the user passages grouped by book, in the **passages** app on hosts that support [MCP Apps](CONTRACT.md#222-mcp-apps) and as a short text list elsewhere. For one final query, not for exploring: use the two search tools for that.
+
+| Parameter | Type | Default | Notes |
+|-----------|------|---------|-------|
+| `query` | string | **required** | What to look for |
+| `by` | `meaning`\|`words` | `meaning` | Semantic search, or an exact phrase or name |
+| `book` | string | — | Scope to one title |
+| `limit` | integer | 10 | Max passages, at most 20 |
+
+Structured output: `books[]` (best hit first), each with `title`, `author` and `passages[]` in story order: `chunkID`, `text`, `place` ("Letter 2 at 20:15"), `position` (0–1 through the book, omitted while its length isn't known), `similarity` (`by=meaning` only) and `preview` (`by=words`: an excerpt around the match).
+
 ### Tool: `get_transcript`
 
 Full transcript for a track, paginated (`raw_text` can be 600 k+ chars). Multi-track book → returns a track chooser first.
@@ -94,7 +107,7 @@ Surrounding chunks around a chunk. `chunkID` is the **UUID** in a search hit's `
 | `chunkID` | string | **required** | UUID from a search hit |
 | `contextWindow` | integer | 1 | Chunks on each side; clamped to 0–50 |
 
-### `book` parameter resolution (search tools + `get_transcript`)
+### `book` parameter resolution (search tools, `show_passages` + `get_transcript`)
 
 - A **bracketed catalogue id** (`[B0…]` or `[<digits>]`) is matched against each book's ASIN exactly.
 - Otherwise: substring match against title + author with any bracketed ASIN stripped — so `book="1984"` finds the Orwell title without matching books whose ASIN contains `1984`.

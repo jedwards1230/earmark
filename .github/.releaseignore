@@ -27,6 +27,10 @@ CLAUDE.md
 /docs/*.md
 /docs/design/
 
+# Source of the MCP Apps pages. What ships is the committed build in
+# internal/mcp/views/, which .github/workflows/views.yml keeps in step.
+/views/
+
 # Tests
 *_test.go
 /runner/test_*.py

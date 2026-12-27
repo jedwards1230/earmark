@@ -2531,12 +2531,12 @@ also rejects, with `-32022`, any call whose `_meta` carries
 `io.modelcontextprotocol/protocolVersion`, even at a legacy version, and
 ContextForge forwards that key from its clients. Nothing in this server needs a
 session: there are no server-to-client requests, no progress or logging
-notifications, no resources, and the tool set is fixed at startup. The stdio
+notifications, and the tools and resources (§2.2.2) are fixed at startup. The stdio
 transport is unaffected.
 
 #### 2.2.1 MCP Tools
 
-The MCP server exposes **8 tools**: **6 are read-only** (no side-effects) and
+The MCP server exposes **9 tools**: **7 are read-only** (no side-effects) and
 **2 write** — `decide_transcript_correction` and `create_transcript_correction`,
 the human gate on the correction overlay (§2.17). `list_transcript_corrections`,
 the third correction tool, is itself read-only — it is a worklist query, not a
@@ -2588,6 +2588,7 @@ for a track with reviewed corrections, **chunks** of the corrected text.
 | `list_books` | Library **inventory**: per book → author, title, track progress (done/total), total duration, word count, embedded-chunk count. Em dash / 0 for books with no `run_metrics` yet. Ordered **transcribed-first** (fully-done books, then partial, then fully-pending). Leads with a one-line whole-library summary (`Library: T books — P fully transcribed, Q with pending tracks.` — TRUE totals across the library, not just the page). `format=flat` (default) **omits each book's `dir:` line** to keep the payload small; `format=tree` groups rows under their authors **and** keeps the `dir:` line; `format=series` groups rows under their **series name**, ordered by sequence within each group, with a trailing **"No series"** group so no book disappears (a book in several series is listed under each — by design). | `author?` (substring filter), `series?` (case-insensitive substring on `book_metadata.series`, §1.6 — so `Dune` matches both `Dune #2` and `The Dune Sequence #13`; books with no series row are excluded), `format?` (`flat` default \| `tree` \| `series`), `limit?` (default 50), `offset?` |
 | `semantic_search_audiobooks` | Vector-similarity (meaning) search; hits show a real cosine `similarity: NN%`. Whole library by default; `book` scopes it. `snippet?` caps each hit's quoted text (leading **preview** — no sub-chunk match position). | `query` (required), `book?`, `threshold?` (0.3), `limit?` (10), `snippet?` (max chars; floored to 80) |
 | `text_search_audiobooks` | Trigram literal/keyword search; hits are labelled **"ranked by trigram match"** (NOT a similarity %, which would mislead on a literal hit). A chunk matches when it is trigram-similar to the query (pg_trgm `%`) **or** contains it as a substring once both are folded by `search_fold` (migration 30): case, punctuation and apostrophes are ignored, so `blood as I was saying` finds `blood, as I was saying.` and `OBrien` finds `O’Brien`; letters and digits are Unicode's whatever the cluster locale (`ZOË` finds `zoë`); a query that folds to nothing (punctuation only) matches nothing, and `%`, `_` and `\` are punctuation like any other (word separators, never wildcards: `bl__d` finds `bl-d`). Ranked by `similarity(text, query)`; the returned text is the stored chunk text, never the folded form. Whole library by default; `book` scopes it. `snippet?` returns an excerpt **centred on the match**, located the same folded way. | `query` (required), `book?`, `limit?` (10), `snippet?` (max chars; floored to 80) |
+| `show_passages` | The same search shown to a **person**: hits grouped by book, for the passages app (§2.2.2). `by=meaning` runs the semantic search (threshold 0.3), `by=words` the trigram one. Read-only. Its own tool, not an app on the search tools, because those are called many times while a model looks around and would open the app each time. Stops itself after 25 s with an error that suggests naming one book, so an app gets an answer before its host gives up on the call. | `query` (required), `by?` (`meaning` default, `words`), `book?`, `limit?` (10, at most 20) |
 | `get_transcript` | Read a track's full transcript (paginated — `raw_text` can be 600k+ chars). When the track has reviewed corrections it serves the **corrected** text — the chunk projection search returns — as **chunks** with their time ranges and no word timestamps (`corrected: true`); otherwise the ASR record as timestamped **segments** (`corrected: false`). Multi-track book → returns a track chooser to pick a `trackID`. Per-word timestamps are **hidden by default**; `includeWordTimestamps=true` returns the ASR segments with each segment's `words[]` (word/start/end, plus score/speaker when present) for "exactly when was X said" queries — always the uncorrected text, flagged in `note` when corrections exist. | `book?` or `trackID?` (one required), `offset?` (0), `limit?` (50 segments; 10 chunks, max 25, in corrected mode), `includeWordTimestamps?` (false) |
 | `get_chunk_context` | Surrounding **chunks** around a chunk. `chunkID` is the **UUID** in a search hit's `ID` field. | `chunkID` (required, the search-hit UUID), `contextWindow?` (**default 1** → ~3 chunks; clamped to 0–50 to bound the response size) |
 | `list_transcript_corrections` | Read-only review **worklist** (§2.17): each row is a finding with pristine chunk context, an anchor-resolution status, and its legal next actions (`allowedActions`). Defaults to the undecided (`proposed`) queue. | `state?` (comma-separated patch states, or `all`/`any`; default `proposed`), `book?`, `path?`, `id?` (a single finding), `min_confidence?` (0), `limit?` (20, capped 200), `offset?` (0) |
@@ -2626,6 +2627,14 @@ ASR backend supplied them). The `words` field is **omitted entirely** by
 default. (**Additive response-shape change**: `corrected`/`unit` are new on every
 transcript page; a track with no corrections returns the same `segments[]` page
 as before, and a track *with* corrections now returns `chunks[]` instead.)
+`show_passages` → `{ query, by, book?, count, books[] }`, each book `{ title,
+author?, passages[] }` (best hit first; titles without their catalogue id), each
+passage `{ chunkID, text, preview?, place, position?, similarity? }` in story
+order. `place` is ready to show: the chapter and the time in the book, or the
+time in the audio file when an earlier file of the book has no known length.
+`position` (0–1 through the book) is omitted until every file's length is known.
+`similarity` is set for `by=meaning` only: a word hit's rank is a trigram score.
+`preview` is an excerpt around the matched words (`by=words`).
 Bad user input (missing/unmatched `book`, bad `chunkID`, etc.) returns a
 tool-execution error (`isError`), never a protocol error.
 
@@ -2714,6 +2723,21 @@ prefix || '%'` prefix) narrows to that book's few-hundred chunks first, then an
 exact `ORDER BY embedding <=> $vec LIMIT $k` orders them — fast AND recall-perfect.
 Unscoped semantic search keeps using the HNSW index.
 
+#### 2.2.2 MCP Apps
+
+An MCP App is an HTML page a host shows next to a tool's result. Each app is one
+resource, `ui://earmark/<app>` with MIME type `text/html;profile=mcp-app`, and
+the tool that opens it names it in `_meta.ui.resourceUri`. Hosts without the
+extension ignore both; the tool's text and structured content stand alone.
+
+| App | Opened by | Calls |
+|-----|-----------|-------|
+| `ui://earmark/passages` | `show_passages` | `show_passages` (try again), `get_chunk_context` (read around a passage) |
+
+The pages are built from `views/` and embedded in the binary. They load nothing
+from the network, and they work without forms, storage or pop-ups, which hosts
+may block. `MCP_VIEWS_DIR` (§2.4) serves them from disk during development.
+
 ### 2.3 Embeddings
 
 | Property | Value |
@@ -2781,6 +2805,7 @@ All env var names are fixed. No synonyms, no alternatives.
 | `OTEL_SERVICE_NAME` / `OTEL_RESOURCE_ATTRIBUTES` | no | Resource attributes; `service.name` defaults to `earmark`. Other standard `OTEL_*` exporter variables (headers, insecure, timeout, export interval) are read by the exporters. |
 | `STALE_JOB_TIMEOUT` | no | `30m` (Go duration string) |
 | `MCP_TOOL_TIMEOUT` | no | `60s` (Go duration string). Deadline on **every MCP tool call** (`tools/call`, both transports): the handler's context is cancelled when it passes, so a call waiting on the database pool or the embeddings endpoint (the query embed honors it) fails with `context deadline exceeded` and releases what it holds, instead of waiting forever. Other MCP methods (`initialize`, `tools/list`, …) are not bounded by it. A call that fails because this deadline expired is logged at Warn with its tool name (not one that succeeded as it passed, nor one that ran out of a shorter deadline its caller set). Must be **positive** — zero, negative or unparseable is fatal at startup (an unbounded tool call is what kept the pool drained on 2026-11-01). |
+| `MCP_VIEWS_DIR` | no | Development only: a directory whose `<app>.html` files are served as the MCP Apps pages (§2.2.2), read on every request, instead of the ones built into the binary. A file that can't be read falls back to the built-in page with a warning. Default: unset. |
 | `SCAN_INTERVAL` | no | `1h` (Go duration string). How often the monitor **re-walks `BOOKS_DIR`** looking for new audio files, in addition to the walk it does at startup. Required for correctness on NFS: fsnotify/inotify only reports writes that pass through the monitor pod's own kernel, so a book written directly on the file server — or by any other NFS client — raises **no** watch event and would otherwise stay undiscovered until the pod restarted. The recurring walk is the backstop; fsnotify remains the low-latency path for local writes. The walk is metadata-only for known paths (already-queued `file_path`s are skipped without re-hashing, §1.1), so it is cheap over a multi-TB library. Per-entry errors (e.g. a transient NFS `EIO` on one subdirectory) are logged, counted, and skipped — one bad directory must never abort, and thereby silently disable, every subsequent scan. **`0` (or a negative value) disables periodic scanning**, leaving only the startup walk and fsnotify. |
 | `CHUNK_SIZE` | no | `512` (target tokens per chunk; overlap is 64 tokens) |
 | `EMBED_BATCH_SIZE` | no | `32`. Max transcripts the embed worker selects **per poll cycle** for BOTH gated-flow (`EVAL_GATES_EMBED`) passes — the eval pass and the embed pass each `… ORDER BY t.created_at ASC LIMIT $1`. Bounds the worker's per-cycle memory: an unbounded selection loads every matching transcript's `segments` JSONB into one slice, which OOM-kills the pod on a large backlog (e.g. a full re-embed after re-segmentation). The worker drains a backlog across cycles — a transcript that gets eval'd/embedded drops out of the next cycle's selection — and **loops immediately (no `pollInterval` sleep) whenever a pass returns a full batch**, so a multi-thousand-item backlog drains in back-to-back cycles rather than one batch per poll interval. Must be a **positive integer** — a non-positive or non-numeric value is fatal at startup (the OOM guard must never silently round-trip to unbounded). The ungated single-pass selection (`GetCompletedTranscripts`) is bounded by the same value but **keyset-paged** (`ORDER BY created_at, id`, `(created_at, id) > cursor`, `LIMIT`): each cycle walks every page, embedding one page before loading the next, so memory is bounded by one page while transcripts that keep failing to embed can never starve the ones behind them; the worker then sleeps `pollInterval` unless something was embedded (no hot retry of a failing transcript). |

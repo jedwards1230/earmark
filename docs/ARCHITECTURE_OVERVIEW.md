@@ -65,13 +65,14 @@ Supporting tables: `book_metadata` (title/author/bias terms per book directory),
 
 ### MCP server + dashboard (`internal/mcp`)
 
-Streamable-HTTP MCP server on `:8081/mcp`. Status dashboard (htmx, auto-refresh) at `/`. Five read-only tools:
+Streamable-HTTP MCP server on `:8081/mcp`. Status dashboard (htmx, auto-refresh) at `/`. Read-only tools (the correction-review tools are in CONTRACT §2.17):
 
 | Tool | Purpose |
 |------|---------|
 | `list_books` | Library inventory with per-book progress, duration, word count. `flat` or `tree` format. |
 | `semantic_search_audiobooks` | Vector cosine similarity search (HNSW or exact scoped). Optional `book` scope, `snippet` excerpt. |
 | `text_search_audiobooks` | Trigram keyword search (`pg_trgm`). Hits labelled "ranked by trigram match". |
+| `show_passages` | Search hits grouped by book, shown to the user in an MCP App (CONTRACT §2.2.2). |
 | `get_transcript` | A track's transcript, paginated: corrected chunks when it has reviewed corrections, else timestamped ASR segments (`corrected` says which). |
 | `get_chunk_context` | Neighbouring chunks around a chunk UUID. |
 

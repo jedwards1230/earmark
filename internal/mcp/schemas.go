@@ -7,7 +7,7 @@ import (
 	jsonschema "github.com/google/jsonschema-go/jsonschema"
 )
 
-// This file hand-authors the *jsonschema.Schema InputSchema for each of the 5
+// This file hand-authors the *jsonschema.Schema InputSchema for each of the
 // MCP tools, matching the property names/types/descriptions/required set/
 // defaults of the pre-migration mcp-go option-builder DSL (mcp.WithString,
 // mcp.WithNumber, mcp.WithBoolean, mcp.Required, mcp.DefaultNumber/DefaultBool)
@@ -84,6 +84,20 @@ func textSearchSchema() *jsonschema.Schema {
 		"snippet": numberPropNoDefault("Optional: cap each hit's quoted text to roughly this many characters to keep iterative searches cheap. " +
 			"Omit to return the full ~400-word chunk (default). When set, the excerpt is CENTERED on the literal query " +
 			"match within the chunk. Use get_chunk_context for the full surrounding text."),
+	})
+}
+
+// showPassagesSchema: query (required), by (default "meaning"), book, limit
+// (default 10, at most 20).
+func showPassagesSchema() *jsonschema.Schema {
+	by := stringProp("How to search: \"meaning\" (default) for passages about something, \"words\" for an exact phrase or name.")
+	by.Enum = []any{byMeaning, byWords}
+	by.Default = mustDefault(byMeaning)
+	return objectSchema([]string{"query"}, map[string]*jsonschema.Schema{
+		"query": stringProp("What to look for"),
+		"by":    by,
+		"book":  stringProp("Optional: search only this book (a title or directory substring, e.g. \"Dune\"). Omit to search the entire library."),
+		"limit": numberProp("Maximum number of passages (default: 10, at most 20)", defaultPassages),
 	})
 }
 

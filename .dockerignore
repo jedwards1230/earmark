@@ -11,6 +11,7 @@ docs/
 !docs/openapi.go
 !docs/openapi.yaml
 scripts/
+/views/
 runner/
 worktrees/
 compose.yaml
