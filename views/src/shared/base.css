@@ -1,0 +1,136 @@
+/*
+ * Tokens and controls every app starts from. Colours come from the host's theme
+ * variables; the fallbacks are for hosts that send none.
+ *
+ * Never size anything from the viewport (vh, dvh, ...): hosts size the frame to
+ * the content, so a viewport height locks the frame at the size it started with.
+ */
+:root {
+  color-scheme: light dark;
+  --bg: var(--color-background-primary, light-dark(#fff, #232321));
+  --raised: var(--color-background-primary, light-dark(#fff, #353531));
+  --ink: var(--color-text-primary, light-dark(#1f1f1d, #eeede8));
+  --muted: var(--color-text-secondary, light-dark(#666660, #a9a89f));
+  --line: var(--color-border-primary, light-dark(#e1e0db, #41413c));
+  --accent: var(--color-text-info, light-dark(#1d5b79, #86c5e3));
+  --fs: 15px;
+  --fs-sm: 13px;
+  --pad: 14px;
+  --r: 8px;
+  /* The app's own limit, less when the host says it has less room. */
+  --height: clamp(240px, var(--host-height, 960px), 960px);
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--ink);
+  font: var(--fs) / 1.5 var(--font-sans, system-ui, -apple-system, "Segoe UI", sans-serif);
+}
+
+/* One column that never outgrows --height: .scroll takes what is left over. */
+#app {
+  display: flex;
+  flex-direction: column;
+  max-height: var(--height);
+  padding: calc(0px + var(--safe-top, 0px)) calc(0px + var(--safe-right, 0px)) calc(0px + var(--safe-bottom, 0px))
+    calc(0px + var(--safe-left, 0px));
+}
+
+.scroll {
+  position: relative;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+p {
+  margin: 0;
+}
+
+button {
+  min-height: 36px;
+  padding: 0.35em 0.8em;
+  border: 1px solid var(--line);
+  border-radius: var(--r);
+  background: var(--raised);
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+
+button:hover {
+  border-color: var(--muted);
+}
+
+button[aria-disabled="true"] {
+  opacity: 0.6;
+  cursor: default;
+}
+
+button.plain {
+  padding-inline: 0.4em;
+  border-color: transparent;
+  background: none;
+}
+
+button.plain:hover {
+  text-decoration: underline;
+}
+
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.muted {
+  color: var(--muted);
+}
+
+.sm {
+  font-size: var(--fs-sm);
+}
+
+.cut {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+
+/* Loading, empty, error: one block in place of the app's content. */
+.state {
+  padding: var(--pad);
+  overflow-wrap: anywhere;
+}
+
+.state p + .row,
+.state p + p {
+  margin-top: 8px;
+}
+
+.state pre {
+  margin: 0;
+  max-height: 480px;
+  overflow: auto;
+  font: inherit;
+  white-space: pre-wrap;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  * {
+    transition: none !important;
+    animation: none !important;
+  }
+}

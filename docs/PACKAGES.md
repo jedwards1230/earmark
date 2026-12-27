@@ -24,7 +24,8 @@ Walks BOOKS_DIR, inserts pending jobs (dedup by SHA-256).
 
 ## `internal/mcp`
 
-MCP server (8 tools: 6 read-only, 2 correction-review writes), status dashboard, control
+MCP server (9 tools: 7 read-only, 2 correction-review writes), MCP Apps pages
+(`internal/mcp/views`, built from [`views/`](../views/README.md)), status dashboard, control
 API, `/servers` Models page (role board). See
 [`internal/mcp/README.md`](../internal/mcp/README.md) and
 [`docs/API_REFERENCE.md`](API_REFERENCE.md) for full details.

@@ -6,6 +6,7 @@ earmark is a Go service that indexes audiobook transcriptions produced by an ext
 
 - **Go 1.26+** — version is pinned in `go.mod`; use `go version` to verify.
 - **Python 3.12+** — required for the `runner/` ASR component and its test suite.
+- **Node 24+** — only to change the MCP Apps pages in `views/`; `go build` uses the committed HTML.
 - **golangci-lint** — install via the [official instructions](https://golangci-lint.run/welcome/install/); the version is resolved from `.golangci.yml` or the CI action.
 - **gosec** and **govulncheck** — for security scanning (see CI).
 
@@ -22,6 +23,9 @@ go tool cover -func=coverage.out | tail -1
 # Test (Python runner — stdlib only, no GPU stack or database driver needed)
 pip install pytest
 python -m pytest runner/test_runner.py -v
+
+# MCP Apps pages (only after a change under views/; commit the rebuilt HTML)
+(cd views && npm ci && npm run build && npm test)
 
 # Lint
 golangci-lint run ./...

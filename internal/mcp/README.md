@@ -1,6 +1,6 @@
 # MCP Server
 
-Streamable-HTTP MCP server for earmark. Serves 8 tools on `:8081/mcp` — 6
+Streamable-HTTP MCP server for earmark. Serves 9 tools on `:8081/mcp` — 7
 read-only plus 2 that write (the correction-review human gate, CONTRACT §2.17)
 — plus an htmx dashboard. **Home (`/`) is the Library page**; the **Pipeline ops
 page** (`/pipeline`) carries the auto-refreshing status fragment — counts,
@@ -63,12 +63,18 @@ each book to its `#book-findings` section.
   `demo_lexicon.go`'s fixture; `failed` shows the gate closed)
 - `tools.go` — tool handlers (`ToolHandlers`, `DBInterface`)
 - `types.go` — shared result formatters
-- `demo.go` — in-memory fixture for `--demo` mode
+- `passages.go` — `show_passages`: groups hits by book and places them on the
+  book's own clock; `bookTitle` is the one title cleaner for the apps
+- `apps.go` — the MCP Apps list, their `ui://earmark/<app>` resources and the
+  `_meta` that links a tool to one (CONTRACT §2.2.2)
+- `views/` — the built pages, embedded; the source is `views/` at the repo root
+- `demo.go` — in-memory fixture for `--demo` mode; `demo_passages.go` is its
+  public-domain search library
 - `*_test.go` — test coverage
 
 ## Tools
 
-There are **8 tools** — **6 read-only** and **2 write** (`decide_transcript_correction`,
+There are **9 tools** — **7 read-only** and **2 write** (`decide_transcript_correction`,
 `create_transcript_correction`; CONTRACT §2.17). The legacy `browse_audiobook_library`
 tool has been removed — `list_books format=tree` covers that use case.
 
@@ -115,6 +121,20 @@ similarity %). Case, punctuation and apostrophes are ignored when matching
 | `book` | — | same resolution as semantic search |
 | `limit` | 10 | |
 | `snippet` | 0 (full chunk) | centres window on the match, in the text output **and** `structuredContent.results[].content` |
+
+### `show_passages`
+
+Search hits for a person, grouped by book, opened in the `passages` app. A tool
+of its own because the search tools are called repeatedly while a model explores,
+and an app on them would open every time. Word hits never carry a `similarity`:
+the database reports a trigram rank (about 0.05 on an exact match) in that field.
+
+| Param | Default | Notes |
+|-------|---------|-------|
+| `query` | required | |
+| `by` | `meaning` | `meaning` (semantic, threshold 0.3) or `words` (trigram) |
+| `book` | — | same resolution as semantic search |
+| `limit` | 10 | at most 20 |
 
 ### `get_transcript`
 

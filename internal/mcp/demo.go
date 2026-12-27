@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/jedwards1230/earmark/internal/asr"
@@ -55,17 +56,10 @@ type demoDB struct {
 	// runnerUpd holds runner-update intent set through the dashboard/API
 	// (nil = writes are no-ops, the scenario fixture always applies).
 	runnerUpd *demoRunnerUpdate
+	searches  *atomic.Int32 // searches so far, for the search-flaky scenario (nil = never fails)
 }
 
 func (demoDB) Ping(context.Context) error { return nil }
-
-func (demoDB) Search(context.Context, string, int, float64) ([]db.SearchResultWithMetadata, error) {
-	return nil, nil
-}
-
-func (demoDB) TextSearch(context.Context, string, int) ([]db.SearchResultWithMetadata, error) {
-	return nil, nil
-}
 
 // TextSearchInBook returns synthetic per-book search hits so the book-detail
 // search box is exercisable with no database: two matching chunk rows within
@@ -94,10 +88,6 @@ func (demoDB) SearchInBook(_ context.Context, query, dir string, _ int, _ float6
 		{ID: "v2", FilePath: dir + "/02.m4b", ChunkIndex: 9, StartSec: 940.0, EndSec: 1012.0,
 			Similarity: 0.74, Content: "Another semantically similar moment about " + query + "."},
 	}, nil
-}
-
-func (demoDB) GetChunkContext(context.Context, string, int) ([]db.SearchResultWithMetadata, error) {
-	return nil, nil
 }
 
 // Requeue actions are no-ops in demo mode (no real DB) but succeed so the
@@ -1071,6 +1061,9 @@ func (d demoDB) GetLibraryTotals(_ context.Context, query string) (db.LibraryTot
 // the book's real SamplePath so the book page's resolver derives the same
 // author/title as the library list; later tracks vary the trailing number.
 func (d demoDB) GetBookTracks(_ context.Context, dir string) ([]db.RecentJob, error) {
+	if tracks := demoPassageTracks(dir); tracks != nil {
+		return tracks, nil
+	}
 	now := time.Now()
 	var out []db.RecentJob
 	for _, b := range demoBooks() {
@@ -1251,7 +1244,7 @@ func renumber(p string, n int) string {
 // StartDemoDashboard starts the HTTP transport (status dashboard + /mcp +
 // /health + /readyz) backed by synthetic data, with no database connection.
 // Intended for local UI iteration and AI-agent visual verification only.
-// Set DEMO_SCENARIO=empty|stale|failed|active|multibackend|winddown|idle|batch-analyze|snapshot-error|gateway-allowlist|gateway-keyinfo|recipe-changed|model-settings
+// Set DEMO_SCENARIO=empty|stale|failed|active|multibackend|winddown|idle|batch-analyze|snapshot-error|gateway-allowlist|gateway-keyinfo|recipe-changed|model-settings|search-flaky
 // to render a state.
 func StartDemoDashboard(addr string) error {
 	if addr == "" {
@@ -1290,6 +1283,7 @@ func newDemoServer(addr, scenario string) *MCPServer {
 	evalInPipeline := scenario != "empty"
 	cfg := &config.Config{
 		MCPHTTPAddr:        addr,
+		MCPViewsDir:        os.Getenv("MCP_VIEWS_DIR"),
 		StaleJobTimeout:    30 * time.Minute,
 		BooksDir:           "/books",
 		LibraryCollections: demoCollections,
@@ -1304,7 +1298,7 @@ func newDemoServer(addr, scenario string) *MCPServer {
 		Models:          models,
 		EvalInPipeline:  evalInPipeline,
 	}
-	srv := NewMCPServer(demoDB{scenario: scenario, paused: new(bool), runnerUpd: &demoRunnerUpdate{}}, cfg)
+	srv := NewMCPServer(demoDB{scenario: scenario, paused: new(bool), runnerUpd: &demoRunnerUpdate{}, searches: new(atomic.Int32)}, cfg)
 	// Swap the real HTTP probers for the static demo ones so the readiness states
 	// render without any network call.
 	srv.prober = demoGPUProber{scenario: scenario}

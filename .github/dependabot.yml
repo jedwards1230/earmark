@@ -39,6 +39,21 @@ updates:
       pip:
         patterns: ["*"]
 
+  # views/ builds the MCP Apps pages; a bump also needs the committed HTML in
+  # internal/mcp/views/ rebuilt (the Views workflow fails until it is).
+  - package-ecosystem: npm
+    directory: "/views"
+    schedule:
+      interval: weekly
+      day: monday
+    open-pull-requests-limit: 5
+    labels: ["dependency", "chore"]
+    commit-message:
+      prefix: "deps(npm)"
+    groups:
+      npm:
+        patterns: ["*"]
+
   - package-ecosystem: docker
     directory: "/"
     schedule:

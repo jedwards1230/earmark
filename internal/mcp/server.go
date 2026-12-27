@@ -214,12 +214,13 @@ func NewMCPServer(database DBInterface, cfg *config.Config) *MCPServer {
 	}
 
 	// Create the MCP server. Capabilities is left NIL deliberately: the SDK
-	// auto-derives {"tools":{"listChanged":true}} from the 8 tools registered
-	// below and, since no resources/prompts are registered, omits those keys
-	// entirely (never a falsy `resources: {}`) — this is exactly what
-	// ContextForge's federation gate (`if capabilities.get("resources")`,
-	// which treats `{}` as falsy) needs. Hand-setting Capabilities here would
-	// only be able to reintroduce that trap, so don't. A nil Capabilities also
+	// auto-derives {"listChanged":true} for `tools` and for `resources` (the MCP
+	// Apps pages, registerApps) from what is registered below and, since no
+	// prompts are registered, omits that key entirely. It never sends a falsy
+	// `resources: {}`, which ContextForge's federation gate
+	// (`if capabilities.get("resources")`) would read as "no resources".
+	// Hand-setting Capabilities here would only be able to reintroduce that
+	// trap, so don't. A nil Capabilities also
 	// keeps the SDK's default `{"logging":{}}` capability, the equivalent of
 	// mcp-go's WithLogging(). Identity metadata (Title) helps a host present
 	// the server in a picker; Instructions carries the long-form description
@@ -291,6 +292,22 @@ func NewMCPServer(database DBInterface, cfg *config.Config) *MCPServer {
 		InputSchema:  textSearchSchema(),
 		OutputSchema: outputSchemaFor[SearchResultsOutput](),
 	}, handlers.handleTextSearch)
+
+	// Add show_passages tool — the same search shown to the user as an app.
+	mcpServer.AddTool(&mcp.Tool{
+		Name:  "show_passages",
+		Title: "Show passages",
+		Description: "Show the user passages from their audiobooks, grouped by book, in a panel they can open and " +
+			"read. Use it once, with the final query, when the user wants to SEE the passages; while you are still " +
+			"looking around, use semantic_search_audiobooks and text_search_audiobooks, which show nothing. " +
+			"by=\"meaning\" (default) finds passages about something, by=\"words\" finds an exact phrase or name. " +
+			"Searches the whole library unless `book` names one title. Each passage says where in the book it is " +
+			"and carries the chunk ID get_chunk_context takes. The user sees the full passages, so don't repeat them.",
+		Annotations:  annotations,
+		InputSchema:  showPassagesSchema(),
+		OutputSchema: outputSchemaFor[PassagesOutput](),
+		Meta:         passagesApp.meta(),
+	}, handlers.handleShowPassages)
 
 	// Add list_books tool — the library inventory.
 	mcpServer.AddTool(&mcp.Tool{
@@ -393,6 +410,8 @@ func NewMCPServer(database DBInterface, cfg *config.Config) *MCPServer {
 		InputSchema:  createCorrectionSchema(),
 		OutputSchema: outputSchemaFor[CreateCorrectionOutput](),
 	}, handlers.handleCreateCorrection)
+
+	registerApps(mcpServer, cfg.MCPViewsDir, logger.Warn)
 
 	s := &MCPServer{
 		server:           mcpServer,

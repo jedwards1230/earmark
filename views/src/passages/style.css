@@ -1,0 +1,137 @@
+.book + .book {
+  border-top: 1px solid var(--line);
+}
+
+.head {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 120px;
+  gap: 2px 16px;
+  align-items: center;
+  width: 100%;
+  min-height: 52px;
+  padding: 10px var(--pad);
+  border: 0;
+  border-radius: 0;
+  background: none;
+  text-align: left;
+}
+
+/* Placed by hand: a book of unknown length has no strip to hold column 2. */
+.head b,
+.head .muted {
+  grid-column: 1;
+}
+
+.head b {
+  font-weight: 600;
+}
+
+.head:hover b {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+/* The list clips what sticks out, so the focus ring goes inside. */
+.head:focus-visible {
+  outline-offset: -2px;
+}
+
+.strip {
+  position: relative;
+  grid-row: 1 / 3;
+  grid-column: 2;
+  height: 14px;
+}
+
+.strip::before {
+  content: "";
+  position: absolute;
+  inset: 6px 0;
+  border-radius: 2px;
+  background: var(--line);
+}
+
+.strip i {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 4px;
+  margin-left: -2px;
+  border-radius: 1px;
+  background: var(--accent);
+}
+
+.hits {
+  padding: 0 var(--pad) 12px;
+}
+
+.hit {
+  padding: 8px 0 10px;
+}
+
+.hit + .hit {
+  border-top: 1px solid var(--line);
+}
+
+.closed {
+  display: block;
+  width: 100%;
+  min-height: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  line-height: 1.55;
+  text-align: left;
+}
+
+.closed:hover .clamp {
+  text-decoration: underline;
+  text-decoration-color: var(--line);
+  text-underline-offset: 3px;
+}
+
+.clamp {
+  display: -webkit-box;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+}
+
+.full {
+  position: relative;
+  max-width: 64ch;
+  max-height: 300px;
+  overflow: auto;
+  overflow-wrap: anywhere;
+  line-height: 1.6;
+}
+
+.full p + p {
+  margin-top: 0.7em;
+}
+
+.place {
+  margin: 6px 0;
+}
+
+.caption {
+  padding: 9px var(--pad);
+  border-top: 1px solid var(--line);
+}
+
+@media (max-width: 520px) {
+  .head {
+    grid-template-columns: minmax(0, 1fr) 84px;
+  }
+
+  /* Keeps the three buttons on one line at phone width. */
+  .hit .row {
+    gap: 6px;
+  }
+
+  .hit .row button {
+    padding-inline: 0.5em;
+  }
+}
