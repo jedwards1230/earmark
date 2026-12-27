@@ -25,6 +25,6 @@ npx -y playwright@latest install-deps firefox
 
 # The browser build matching the version @playwright/mcp pins. Using the MCP's
 # own installer keeps the build in lockstep with the server we actually run.
-npx -y @playwright/mcp@latest install-browser firefox
+npx -y @playwright/mcp@0.0.88 install-browser firefox
 
 echo "[session-start] Playwright firefox ready."
