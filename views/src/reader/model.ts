@@ -150,13 +150,15 @@ export function loadingText(args: Record<string, unknown>): string {
   return book ? `Opening ${shorten(book, 80)}…` : "Opening the transcript…";
 }
 
-/** The message "Ask about this part" puts into the chat, about what is on screen. */
+/**
+ * The message "Ask about this part" puts into the chat, about what is on
+ * screen. The person reads it too, so it quotes the text instead of naming ids.
+ */
 export function askMessage(r: Pick<Reader, "title" | "author">, visible: Chunk[]): string {
   const source = r.author ? `${r.title} by ${r.author}` : r.title;
   const first = visible[0]!;
   return [
     `Let's talk about this part of ${source || "the transcript"}${first.place ? ` (${first.place})` : ""}:`,
     `“${shorten(visible.map((c) => c.text).join(" "), 280)}”`,
-    `Chunk IDs: ${visible.map((c) => c.id).join(", ")}`,
   ].join("\n\n");
 }

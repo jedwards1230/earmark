@@ -4,7 +4,9 @@
  * there is never redrawn, so the reader keeps their place.
  */
 import { startApp, type Host } from "../shared/app.ts";
+import { askButton } from "../shared/ask.ts";
 import { el, reveal } from "../shared/dom.ts";
+import { explain } from "../shared/problem.ts";
 import { askMessage, loadingText, paragraphs, parseReader, type Chunk, type Edge, type Reader } from "./model.ts";
 import "./style.css";
 
@@ -12,7 +14,7 @@ startApp<Reader>({
   name: "reader",
   tool: "show_transcript",
   loading: loadingText,
-  failed: "The transcript didn't open.",
+  failed: "The transcript didn’t open.",
   parse: parseReader,
   draw,
 });
@@ -30,7 +32,6 @@ function draw(root: HTMLElement, data: Reader, host: Host): void {
   const shown = new Map<Chunk, HTMLElement>();
   const text = el("div", { class: "text" });
   const box = el("div", { class: "scroll page", tabindex: "0", role: "region", "aria-label": "Transcript" });
-  const status = el("p", { class: "muted sm", role: "status" });
   const chunks = () => [...shown.keys()];
 
   /** Puts a chunk's text at one end, under its place where a new part starts. */
@@ -86,7 +87,7 @@ function draw(root: HTMLElement, data: Reader, host: Host): void {
       button.textContent = label;
       const page = result.ok ? parseReader(result.data) : undefined;
       if (!page) {
-        note.textContent = `Couldn't load it. ${result.ok ? "The server sent nothing to show." : result.reason}`;
+        note.textContent = explain(result.ok ? "" : result.reason, "Couldn’t load it. Try again.").text;
         reveal(box, note);
         return;
       }
@@ -104,6 +105,7 @@ function draw(root: HTMLElement, data: Reader, host: Host): void {
       }
       // Text added above pushes what was being read down: follow it.
       if (end === "before") box.scrollTop += box.scrollHeight - height;
+      ask?.refresh();
     }
     return node;
   }
@@ -120,15 +122,9 @@ function draw(root: HTMLElement, data: Reader, host: Host): void {
     box.scrollTop += target.getBoundingClientRect().top - box.getBoundingClientRect().top - 90;
   }
 
-  const askButton = el("button", { type: "button", onclick: ask }, "Ask about this part");
-  async function ask(): Promise<void> {
-    if (askButton.hasAttribute("aria-disabled")) return;
-    status.textContent = "";
-    askButton.setAttribute("aria-disabled", "true");
-    const sent = await host.sendMessage(askMessage(data, visible()));
-    askButton.removeAttribute("aria-disabled");
-    status.textContent = sent ? "Sent to the chat." : "The chat didn't take the message. Try again.";
-  }
+  // About what is on screen, so scrolling on makes it a new question.
+  const ask = askButton(host, "Ask about this part", () => askMessage(data, visible()));
+  if (ask) box.addEventListener("scroll", ask.refresh, { passive: true });
 
   /** The chunks on screen; the edges of the page don't count as seen. */
   function visible(): Chunk[] {
@@ -141,18 +137,23 @@ function draw(root: HTMLElement, data: Reader, host: Host): void {
   }
 
   root.append(heading || "", box);
-  if (target || host.canSendMessage) {
+  if (target || ask) {
     root.append(
       el(
         "div",
-        { class: "row foot" },
-        target && el("button", { type: "button", onclick: toMatch }, data.find ? "Back to the match" : "Back to the passage"),
-        host.canSendMessage && askButton,
-        status,
+        { class: "foot" },
+        el(
+          "div",
+          { class: "row" },
+          target && el("button", { type: "button", onclick: toMatch }, data.find ? "Back to the match" : "Back to the passage"),
+          ask?.button,
+        ),
+        ask?.note,
       ),
     );
   }
   toMatch();
+  ask?.refresh();
 }
 
 /** Where the reader opened: the match, or else the first text. */

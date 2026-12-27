@@ -64,6 +64,6 @@ test("the question names the book, the place and the chunks on screen", () => {
   const chunk = (id: string) => ({ id, text: `Text ${id}.`, place: `At ${id}`, section: "" });
   assert.equal(
     askMessage({ title: "Emma", author: "Jane Austen" }, [chunk("1"), chunk("2")]),
-    "Let's talk about this part of Emma by Jane Austen (At 1):\n\n“Text 1. Text 2.”\n\nChunk IDs: 1, 2",
+    "Let's talk about this part of Emma by Jane Austen (At 1):\n\n“Text 1. Text 2.”",
   );
 });

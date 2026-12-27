@@ -38,6 +38,9 @@ test("nothing a person reads names a tool, an argument or an error code", () => 
     "Missing or invalid query parameter: missing required parameter: query",
     'Unknown `by` value "x": use "meaning" or "words".',
     "invalid arguments: json: cannot unmarshal",
+    "Say where to open the transcript: `find` (exact words), `chunkID` (a search hit) or `book`.",
+    "Give either `after` or `before`, not both.",
+    "That passage isn't there any more: the book's text was rebuilt. Search for it again.",
   ]) {
     const p = explain(reason, failed);
     assert.equal(p.retry, false, reason);

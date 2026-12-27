@@ -64,6 +64,10 @@
   margin-top: 6px;
 }
 
+.foot .note {
+  margin-top: 6px;
+}
+
 .foot {
   padding: 10px var(--pad);
   border-top: 1px solid var(--line);
