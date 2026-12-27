@@ -327,6 +327,9 @@ func readerText(out ReaderOutput) string {
 	if out.Before.Note != "" {
 		b.WriteString(out.Before.Note + " ")
 	}
+	if out.Before.More {
+		b.WriteString("Pass the first ID as `before` to read what comes earlier. ")
+	}
 	if out.After.More {
 		b.WriteString("Pass the last ID as `after` to read on.")
 	} else {

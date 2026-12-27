@@ -266,14 +266,30 @@ func TestShowTranscriptDeadline(t *testing.T) {
 	})
 }
 
-// TestReaderText: without the app the text itself is in the reply, with the ids
-// to read on from.
+// TestReaderText: without the app the text itself is in the reply, with how to
+// read on in each direction that has more.
 func TestReaderText(t *testing.T) {
-	text := showTranscript(t, newReaderDB(), map[string]any{"chunkID": "a2"}).Content[0].(*mcp.TextContent).Text
-	for _, want := range []string{"The Whale by Ann Author", "Part of 1.mp3 at 3:20 (ID: a2)\ntext of a2", "as `after` to read on"} {
-		if !strings.Contains(text, want) {
-			t.Errorf("text lacks %q:\n%s", want, text)
-		}
+	const earlier, later = "first ID as `before`", "last ID as `after`"
+	for _, tt := range []struct {
+		name  string
+		args  map[string]any
+		want  []string
+		never string
+	}{
+		{"middle", map[string]any{"chunkID": "a2"}, []string{"The Whale by Ann Author", "Part of 1.mp3 at 3:20 (ID: a2)\ntext of a2", earlier, later}, "starts here"},
+		{"start", map[string]any{"book": "whale"}, []string{"The book starts here.", later}, earlier},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			text := showTranscript(t, newReaderDB(), tt.args).Content[0].(*mcp.TextContent).Text
+			for _, want := range tt.want {
+				if !strings.Contains(text, want) {
+					t.Errorf("text lacks %q:\n%s", want, text)
+				}
+			}
+			if strings.Contains(text, tt.never) {
+				t.Errorf("text says %q:\n%s", tt.never, text)
+			}
+		})
 	}
 }
 
