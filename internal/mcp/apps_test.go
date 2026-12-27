@@ -181,7 +181,7 @@ func TestErrorsTheAppsRead(t *testing.T) {
 			}
 		})
 	}
-	if got := passagesTooSlow("").Content[0].(*mcp.TextContent).Text; !strings.HasPrefix(got, "The search took too long") {
+	if got := passagesTooSlow("").Content[0].(*mcp.TextContent).Text; !strings.HasPrefix(got, "The search took too long and was stopped.") {
 		t.Errorf("slow search says %q", got)
 	}
 }

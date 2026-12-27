@@ -25,6 +25,8 @@ test("a name that fits several books lists them without ids and directories", ()
 test("trying again is offered where it can help", () => {
   const slow = "The search took too long and was stopped. Try again, or name one book to search only that.";
   assert.deepEqual(explain(slow, failed), { text: slow, retry: true });
+  const loading = "Loading the library took too long and was stopped. Try again.";
+  assert.deepEqual(explain(loading, failed), { text: loading, retry: true });
   assert.deepEqual(explain("MCP error -32001: Request timed out", failed), { text: "This took too long and was stopped.", retry: true });
   assert.deepEqual(explain("Search failed: pq: connection refused", failed), { text: failed, retry: true });
   assert.deepEqual(explain("", failed), { text: failed, retry: true });

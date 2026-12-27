@@ -30,7 +30,7 @@ export function explain(reason: string, otherwise: string): Problem {
   }
 
   // The show tools' own wording for this is already plain.
-  if (/^The search took too long/.test(reason)) return { text: reason, retry: true };
+  if (/^(The search|Loading the \w+) took too long and was stopped\./.test(reason)) return { text: reason, retry: true };
   if (/took too long|timed out|timeout/i.test(reason)) return { text: "This took too long and was stopped.", retry: true };
   if (/unknown tool|not allowed|not permitted|denied|forbidden|unauthori[sz]ed/i.test(reason)) {
     return { text: "You don’t have access to this here.", retry: false };

@@ -5,34 +5,45 @@ import { el } from "./dom.ts";
 /** What was sent from this app, so a redrawn button can't send it again. */
 const sent = new Set<string>();
 
+export interface Ask {
+  button: HTMLElement;
+  /** Goes right under the button. */
+  note: HTMLElement;
+  /** For a message that changes: call it when it may have. */
+  refresh(): void;
+}
+
 /**
- * A button and the line that goes right under it. Undefined when the host takes
- * no messages from apps. label starts with "Ask": pressing it only writes to
- * the chat. look is the button's class.
+ * The button and what it came to. Undefined when the host takes no messages
+ * from apps. label starts with "Ask": pressing it only writes to the chat.
  */
-export function askButton(host: Host, label: string, message: string, look = ""): { button: HTMLElement; note: HTMLElement } | undefined {
+export function askButton(host: Host, label: string, message: () => string): Ask | undefined {
   if (!host.canSendMessage) return undefined;
   const note = el("p", { class: "muted sm note", role: "status" });
-  const button = el("button", { type: "button", class: look, onclick: send }, label);
+  const button = el("button", { type: "button", onclick: send }, label);
   let busy = false;
+  let failed = false;
 
-  function show(): void {
+  function refresh(): void {
+    const done = sent.has(message());
     // Not `disabled`, which would drop the keyboard focus.
-    button.setAttribute("aria-disabled", String(busy || sent.has(message)));
-    if (sent.has(message)) note.textContent = "Sent to the chat.";
+    button.setAttribute("aria-disabled", String(busy || done));
+    const text = done ? "Sent to the chat." : failed ? "The chat didn’t take the message. Try again." : "";
+    if (note.textContent !== text) note.textContent = text;
   }
 
   async function send(): Promise<void> {
-    if (busy || sent.has(message)) return;
+    const text = message();
+    if (busy || sent.has(text)) return;
     busy = true;
-    note.textContent = "";
-    show();
-    if (await host.sendMessage(message)) sent.add(message);
-    else note.textContent = "The chat didn’t take the message. Try again.";
+    failed = false;
+    refresh();
+    failed = !(await host.sendMessage(text));
+    if (!failed) sent.add(text);
     busy = false;
-    show();
+    refresh();
   }
 
-  show();
-  return { button, note };
+  refresh();
+  return { button, note, refresh };
 }
