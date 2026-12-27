@@ -2536,7 +2536,7 @@ transport is unaffected.
 
 #### 2.2.1 MCP Tools
 
-The MCP server exposes **9 tools**: **7 are read-only** (no side-effects) and
+The MCP server exposes **10 tools**: **8 are read-only** (no side-effects) and
 **2 write** — `decide_transcript_correction` and `create_transcript_correction`,
 the human gate on the correction overlay (§2.17). `list_transcript_corrections`,
 the third correction tool, is itself read-only — it is a worklist query, not a
@@ -2586,6 +2586,7 @@ for a track with reviewed corrections, **chunks** of the corrected text.
 | Tool | Purpose | Key params |
 |------|---------|-----------|
 | `list_books` | Library **inventory**: per book → author, title, track progress (done/total), total duration, word count, embedded-chunk count. Em dash / 0 for books with no `run_metrics` yet. Ordered **transcribed-first** (fully-done books, then partial, then fully-pending). Leads with a one-line whole-library summary (`Library: T books — P fully transcribed, Q with pending tracks.` — TRUE totals across the library, not just the page). `format=flat` (default) **omits each book's `dir:` line** to keep the payload small; `format=tree` groups rows under their authors **and** keeps the `dir:` line; `format=series` groups rows under their **series name**, ordered by sequence within each group, with a trailing **"No series"** group so no book disappears (a book in several series is listed under each — by design). | `author?` (substring filter), `series?` (case-insensitive substring on `book_metadata.series`, §1.6 — so `Dune` matches both `Dune #2` and `The Dune Sequence #13`; books with no series row are excluded), `format?` (`flat` default \| `tree` \| `series`), `limit?` (default 50), `offset?` |
+| `show_library` | The same books shown to a **person**, for the library app (§2.2.2), with cleaned titles, lengths and progress. Read-only. Its own tool, because models call `list_books` to resolve titles in the middle of other work. Stops itself after 25 s like `show_passages`. | `author?`, `series?` (the filters of `list_books`), `limit?` (100, at most 500), `offset?` (0) |
 | `semantic_search_audiobooks` | Vector-similarity (meaning) search; hits show a real cosine `similarity: NN%`. Whole library by default; `book` scopes it. `snippet?` caps each hit's quoted text (leading **preview** — no sub-chunk match position). | `query` (required), `book?`, `threshold?` (0.3), `limit?` (10), `snippet?` (max chars; floored to 80) |
 | `text_search_audiobooks` | Trigram literal/keyword search; hits are labelled **"ranked by trigram match"** (NOT a similarity %, which would mislead on a literal hit). A chunk matches when it is trigram-similar to the query (pg_trgm `%`) **or** contains it as a substring once both are folded by `search_fold` (migration 30): case, punctuation and apostrophes are ignored, so `blood as I was saying` finds `blood, as I was saying.` and `OBrien` finds `O’Brien`; letters and digits are Unicode's whatever the cluster locale (`ZOË` finds `zoë`); a query that folds to nothing (punctuation only) matches nothing, and `%`, `_` and `\` are punctuation like any other (word separators, never wildcards: `bl__d` finds `bl-d`). Ranked by `similarity(text, query)`; the returned text is the stored chunk text, never the folded form. Whole library by default; `book` scopes it. `snippet?` returns an excerpt **centred on the match**, located the same folded way. | `query` (required), `book?`, `limit?` (10), `snippet?` (max chars; floored to 80) |
 | `show_passages` | The same search shown to a **person**: hits grouped by book, for the passages app (§2.2.2). `by=meaning` runs the semantic search (threshold 0.3), `by=words` the trigram one. Read-only. Its own tool, not an app on the search tools, because those are called many times while a model looks around and would open the app each time. Stops itself after 25 s with an error that suggests naming one book, so an app gets an answer before its host gives up on the call. | `query` (required), `by?` (`meaning` default, `words`), `book?`, `limit?` (10, at most 20) |
@@ -2635,6 +2636,11 @@ time in the audio file when an earlier file of the book has no known length.
 `position` (0–1 through the book) is omitted until every file's length is known.
 `similarity` is set for `by=meaning` only: a word hit's rank is a trigram score.
 `preview` is an excerpt around the matched words (`by=words`).
+`show_library` → `{ author?, series?, total, offset, books[] }`, each book `{
+dir, title, author?, ref, series?, seconds?, files, done, failed? }`. `title` has
+no catalogue id; `ref` is what to pass as another tool's `book` argument, the
+bracketed catalogue id when the directory carries one. `seconds` covers the audio
+files transcribed so far and is omitted while no length is known.
 Bad user input (missing/unmatched `book`, bad `chunkID`, etc.) returns a
 tool-execution error (`isError`), never a protocol error.
 
@@ -2733,6 +2739,7 @@ extension ignore both; the tool's text and structured content stand alone.
 | App | Opened by | Calls |
 |-----|-----------|-------|
 | `ui://earmark/passages` | `show_passages` | `show_passages` (try again), `get_chunk_context` (read around a passage) |
+| `ui://earmark/library` | `show_library` | `show_library` (try again, the pages after the first) |
 
 The pages are built from `views/` and embedded in the binary. They load nothing
 from the network, and they work without forms, storage or pop-ups, which hosts

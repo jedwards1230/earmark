@@ -32,9 +32,16 @@ var passagesApp = app{
 	description: "Search hits grouped by book, with marks showing where in each book they fall.",
 }
 
+// libraryApp shows the library to look through (opened by show_library).
+var libraryApp = app{
+	id:          "library",
+	title:       "Browse the library",
+	description: "The library's books by series, to filter and to pick one to search or read.",
+}
+
 // apps lists every app the server offers. A new app is an entry here, a page in
 // views/, and app.meta() on the tool that opens it.
-var apps = []app{passagesApp}
+var apps = []app{passagesApp, libraryApp}
 
 func (a app) uri() string { return "ui://earmark/" + a.id }
 

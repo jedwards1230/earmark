@@ -45,6 +45,8 @@ func doneRatio(b db.BookSummary) float64 {
 //	batch-analyze    — `earmark batch` Phase B: phase=analyze, run_limit=0,
 //	                   tracks held pending for the next batch, eval on the GPU
 //	                   → "ANALYZING" state line + "held" run budget
+//	classics         — like active, with a library of public-domain titles
+//	                   (demo_classics.go), for the MCP Apps
 //	snapshot-error   — like active, but the Models page's aggregate snapshot
 //	                   fails → "counts unavailable" (the fragment stays 200)
 //
@@ -943,7 +945,7 @@ func (d demoDB) GetBookSummaries(_ context.Context, f db.BookFilter) ([]db.BookS
 	if d.scenario == "empty" {
 		return nil, 0, nil
 	}
-	books := demoBooks()
+	books := d.demoBooks()
 	filtered := books[:0:0]
 	for _, b := range books {
 		if f.Query != "" {
@@ -1039,7 +1041,7 @@ func (d demoDB) GetLibraryTotals(_ context.Context, query string) (db.LibraryTot
 		return db.LibraryTotals{}, nil
 	}
 	var t db.LibraryTotals
-	for _, b := range demoBooks() {
+	for _, b := range d.demoBooks() {
 		if query != "" {
 			hay := strings.ToLower(b.Dir + " " + b.SamplePath)
 			if !strings.Contains(hay, strings.ToLower(query)) {
@@ -1066,7 +1068,7 @@ func (d demoDB) GetBookTracks(_ context.Context, dir string) ([]db.RecentJob, er
 	}
 	now := time.Now()
 	var out []db.RecentJob
-	for _, b := range demoBooks() {
+	for _, b := range d.demoBooks() {
 		if b.Dir != dir {
 			continue
 		}
@@ -1244,7 +1246,7 @@ func renumber(p string, n int) string {
 // StartDemoDashboard starts the HTTP transport (status dashboard + /mcp +
 // /health + /readyz) backed by synthetic data, with no database connection.
 // Intended for local UI iteration and AI-agent visual verification only.
-// Set DEMO_SCENARIO=empty|stale|failed|active|multibackend|winddown|idle|batch-analyze|snapshot-error|gateway-allowlist|gateway-keyinfo|recipe-changed|model-settings|search-flaky
+// Set DEMO_SCENARIO=empty|stale|failed|active|multibackend|winddown|idle|batch-analyze|snapshot-error|gateway-allowlist|gateway-keyinfo|recipe-changed|model-settings|search-flaky|classics
 // to render a state.
 func StartDemoDashboard(addr string) error {
 	if addr == "" {

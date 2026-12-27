@@ -70,6 +70,7 @@ Streamable-HTTP MCP server on `:8081/mcp`. Status dashboard (htmx, auto-refresh)
 | Tool | Purpose |
 |------|---------|
 | `list_books` | Library inventory with per-book progress, duration, word count. `flat` or `tree` format. |
+| `show_library` | The library by series, shown to the user in an MCP App. |
 | `semantic_search_audiobooks` | Vector cosine similarity search (HNSW or exact scoped). Optional `book` scope, `snippet` excerpt. |
 | `text_search_audiobooks` | Trigram keyword search (`pg_trgm`). Hits labelled "ranked by trigram match". |
 | `show_passages` | Search hits grouped by book, shown to the user in an MCP App (CONTRACT §2.2.2). |

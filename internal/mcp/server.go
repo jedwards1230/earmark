@@ -309,6 +309,20 @@ func NewMCPServer(database DBInterface, cfg *config.Config) *MCPServer {
 		Meta:         passagesApp.meta(),
 	}, handlers.handleShowPassages)
 
+	// Add show_library tool — the library shown to the user as an app.
+	mcpServer.AddTool(&mcp.Tool{
+		Name:  "show_library",
+		Title: "Show library",
+		Description: "Show the user their audiobook library in a panel they can look through: books grouped by series, " +
+			"with their lengths, to filter and to pick one from. Use it once, when the user wants to BROWSE or asks what " +
+			"they have; to look up a title yourself use list_books, which shows nothing. `author` or `series` narrow it. " +
+			"The user sees the list, so don't repeat it.",
+		Annotations:  annotations,
+		InputSchema:  showLibrarySchema(),
+		OutputSchema: outputSchemaFor[LibraryOutput](),
+		Meta:         libraryApp.meta(),
+	}, handlers.handleShowLibrary)
+
 	// Add list_books tool — the library inventory.
 	mcpServer.AddTool(&mcp.Tool{
 		Name: "list_books",
