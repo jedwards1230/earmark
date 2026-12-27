@@ -3,12 +3,14 @@
  * and in it one passage can be opened to read, with the text around it.
  */
 import { startApp, type Host } from "../shared/app.ts";
+import { askButton } from "../shared/ask.ts";
 import { el, redraw, reveal } from "../shared/dom.ts";
 import {
   askMessage,
   countPassages,
   emptyText,
   loadingText,
+  opening,
   parseAround,
   parsePassages,
   percent,
@@ -23,10 +25,14 @@ startApp<Passages>({
   name: "passages",
   tool: "show_passages",
   loading: loadingText,
-  failed: "That search didn't work.",
+  failed: "That search didn’t work.",
   parse: parsePassages,
   draw,
 });
+
+/** Shown at first, so that the app stays short enough not to scroll itself. */
+const FIRST_BOOKS = 5;
+const FIRST_PASSAGES = 3;
 
 function draw(root: HTMLElement, data: Passages, host: Host): void {
   if (data.books.length === 0) {
@@ -37,12 +43,33 @@ function draw(root: HTMLElement, data: Passages, host: Host): void {
 
   let openBook: Book | undefined = data.books[0];
   let open: OpenPassage | undefined;
+  /** An open passage hides the book's other ones until asked for. */
+  let alone = false;
+  let allBooks = false;
+  /** The books whose passages are all listed. */
+  const unfolded = new Set<Book>();
   const list = el("div", { class: "scroll" });
 
-  const update = (focus?: string) => redraw(list, data.books.map(section), focus);
+  const update = (focus?: string) => {
+    const books = allBooks ? data.books : first(data.books, FIRST_BOOKS);
+    redraw(
+      list,
+      [
+        ...books.map(section),
+        showMore(data.books.length - books.length, "book", () => {
+          allBooks = true;
+          update(`book ${books.length}`);
+        }),
+      ],
+      focus,
+    );
+  };
 
   function section(book: Book, i: number): HTMLElement {
     const isOpen = book === openBook;
+    const listed = unfolded.has(book) ? book.passages : first(book.passages, FIRST_PASSAGES);
+    const passages = open && alone && isOpen ? [open.passage] : listed;
+    const key = (p: Passage) => `hit ${i} ${book.passages.indexOf(p)}`;
     return el(
       "section",
       { class: "book" },
@@ -53,13 +80,25 @@ function draw(root: HTMLElement, data: Passages, host: Host): void {
         el("span", { class: "muted sm" }, [book.author, countPassages(book.passages.length)].filter(Boolean).join(", ")),
         strip(book.passages),
       ),
-      isOpen && el("div", { class: "hits" }, ...book.passages.map((p, j) => hit(book, p, `hit ${i} ${j}`))),
+      isOpen &&
+        el(
+          "div",
+          { class: "hits" },
+          ...passages.map((p) => hit(book, p, key(p))),
+          showMore(book.passages.length - passages.length, "passage", () => {
+            if (!alone) unfolded.add(book);
+            alone = false;
+            const added = book.passages.find((p) => !passages.includes(p));
+            update(added && key(added));
+          }),
+        ),
     );
   }
 
   function toggleBook(book: Book, e: MouseEvent): void {
     openBook = openBook === book ? undefined : book;
     open = undefined;
+    alone = false;
     update();
     // The book above may have closed, which moves this one.
     const key = (e.currentTarget as HTMLElement).dataset.key;
@@ -82,8 +121,10 @@ function draw(root: HTMLElement, data: Passages, host: Host): void {
           onclick: () => {
             open = openPassage(book, p, host, () => {
               open = undefined;
+              alone = false;
               update(key);
             });
+            alone = true;
             update();
             open.text.focus({ preventScroll: true });
             reveal(list, open.node);
@@ -100,6 +141,15 @@ function draw(root: HTMLElement, data: Passages, host: Host): void {
     root.append(el("p", { class: "caption muted sm" }, "Marks show where in the book each passage falls."));
   }
   update();
+}
+
+/** The first max of items, or all of them when that leaves out only one. */
+function first<T>(items: T[], max: number): T[] {
+  return items.length > max + 1 ? items.slice(0, max) : items;
+}
+
+function showMore(n: number, what: string, onclick: () => void): HTMLElement | undefined {
+  return n > 0 ? el("button", { type: "button", class: "plain more", onclick }, `Show ${n} more ${what}${n === 1 ? "" : "s"}`) : undefined;
 }
 
 /** Where the passages sit in the book, its start on the left. */
@@ -124,19 +174,20 @@ interface OpenPassage {
 }
 
 /**
- * An opened passage. It updates its own parts instead of being redrawn, so its
- * scroll position and focus stay put while the text around it loads.
+ * An opened passage. It updates its own parts instead of being redrawn, so the
+ * focus stays put while the text around it loads.
  */
 function openPassage(book: Book, passage: Passage, host: Host, close: () => void): OpenPassage {
   let around: Around | undefined;
   let showAround = false;
+  let whole = opening(passage.text) === passage.text;
   let busy = false;
 
-  const own = el("p", {}, passage.text);
-  const text = el("div", { class: "full", tabindex: "0", role: "region", "aria-label": "Passage" }, own);
-  const note = el("p", { class: "muted sm", role: "status" });
+  const text = el("div", { class: "full", tabindex: "-1", role: "region", "aria-label": "Passage" });
+  const note = el("p", { class: "muted sm note", role: "status" });
+  const moreButton = el("button", { type: "button", onclick: showWhole }, "Show more");
   const aroundButton = el("button", { type: "button", onclick: toggleAround }, "Read around it");
-  const askButton = el("button", { type: "button", onclick: ask }, "Ask about this");
+  const ask = askButton(host, "Ask about this", () => askMessage(book, passage));
   const node = el(
     "div",
     {},
@@ -145,54 +196,56 @@ function openPassage(book: Book, passage: Passage, host: Host, close: () => void
     el(
       "div",
       { class: "row" },
+      !whole && moreButton,
       host.canCallTools && passage.chunkID !== "" && aroundButton,
-      host.canSendMessage && askButton,
+      ask?.button,
       el("button", { type: "button", class: "plain", onclick: close }, "Close"),
-      note,
     ),
+    ask?.note,
+    note,
   );
 
-  /** Marks a button as working. It stays focusable, unlike a disabled one. */
-  function working(button: HTMLButtonElement, on: boolean): void {
-    busy = on;
-    button.setAttribute("aria-disabled", String(on));
+  function showText(): void {
+    text.replaceChildren(
+      ...(showAround && around?.before ? [el("p", { class: "muted" }, around.before)] : []),
+      el("p", {}, whole ? passage.text : opening(passage.text)),
+      ...(showAround && around?.after ? [el("p", { class: "muted" }, around.after)] : []),
+    );
+  }
+
+  function showWhole(): void {
+    whole = true;
+    showText();
+    if (document.activeElement === moreButton) text.focus({ preventScroll: true });
+    moreButton.remove();
   }
 
   async function toggleAround(): Promise<void> {
     if (busy) return;
     note.textContent = "";
     if (!around) {
-      working(aroundButton, true);
+      // Marked as working. It stays focusable, unlike a disabled one.
+      busy = true;
+      aroundButton.setAttribute("aria-disabled", "true");
       aroundButton.textContent = "Loading…";
       const result = await host.callTool("get_chunk_context", { chunkID: passage.chunkID, contextWindow: 1 });
-      working(aroundButton, false);
+      busy = false;
+      aroundButton.setAttribute("aria-disabled", "false");
       around = result.ok ? parseAround(result.data, passage.chunkID) : undefined;
       if (!around) {
         aroundButton.textContent = "Read around it";
-        note.textContent = "Couldn't load the text around it. Try again.";
+        note.textContent = "Couldn’t load the text around it. Try again.";
         return;
       }
     }
     showAround = !showAround;
     aroundButton.textContent = showAround ? "Just the passage" : "Read around it";
     if (showAround && !around.before && !around.after) note.textContent = "There is no text around this passage.";
-    text.replaceChildren(
-      ...(showAround && around.before ? [el("p", { class: "muted" }, `… ${around.before}`)] : []),
-      own,
-      ...(showAround && around.after ? [el("p", { class: "muted" }, `${around.after} …`)] : []),
-    );
-    // Keep the passage itself in view, with a little of what comes before it.
-    text.scrollTop = showAround ? Math.max(0, own.offsetTop - 60) : 0;
+    // What comes after follows on from the end of the passage.
+    if (showAround) showWhole();
+    else showText();
   }
 
-  async function ask(): Promise<void> {
-    if (busy) return;
-    note.textContent = "";
-    working(askButton, true);
-    const sent = await host.sendMessage(askMessage(book, passage));
-    working(askButton, false);
-    note.textContent = sent ? "Sent to the chat." : "The chat didn't take the message. Try again.";
-  }
-
+  showText();
   return { passage, node, text };
 }

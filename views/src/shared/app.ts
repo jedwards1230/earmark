@@ -12,6 +12,7 @@ import {
 } from "@modelcontextprotocol/ext-apps";
 import "./base.css";
 import { el } from "./dom.ts";
+import { explain } from "./problem.ts";
 import { failure, outcome, type Outcome } from "./result.ts";
 
 /** What a drawn app can do with the host. */
@@ -32,7 +33,7 @@ export interface AppDefinition<T> {
   tool: string;
   /** What is happening, for the loading state. args is empty until known. */
   loading(args: Record<string, unknown>): string;
-  /** First line when the tool failed; the reason goes under it. */
+  /** One sentence for a failure explain() has no better one for. */
   failed: string;
   /** Reads the tool's structured content, undefined when it isn't usable. */
   parse(data: unknown): T | undefined;
@@ -98,20 +99,22 @@ export function startApp<T>(def: AppDefinition<T>): void {
     }, CALL_TIMEOUT_MS);
   }
 
-  function showFailure(headline: string, reason: string): void {
-    show(el("p", { role: "alert" }, headline), reason && el("p", { class: "muted sm" }, reason), retry());
+  function showFailure(text: string, canRetry: boolean): void {
+    show(el("p", { role: "alert" }, text), canRetry && retry());
   }
 
   function showOutcome(result: Outcome): void {
     if (!result.ok) {
-      showFailure(def.failed, result.reason);
+      console.warn("earmark: the tool failed:", result.reason);
+      const problem = explain(result.reason, def.failed);
+      showFailure(problem.text, problem.retry);
       return;
     }
     const data = def.parse(result.data);
     if (data === undefined) {
       // An older server, or a gateway that dropped the structured content.
       if (result.text) show(el("pre", { tabindex: "0" }, result.text));
-      else showFailure(def.failed, "The server sent nothing to show.");
+      else showFailure("The server sent nothing to show.", true);
       return;
     }
     clearTimeout(slow);
@@ -122,7 +125,7 @@ export function startApp<T>(def: AppDefinition<T>): void {
       def.draw(root, data, host);
     } catch (err) {
       console.error("earmark: could not draw the result", err);
-      showFailure("Something went wrong showing this.", failureReason(err));
+      showFailure("Something went wrong showing this.", false);
     }
   }
 
@@ -144,20 +147,18 @@ export function startApp<T>(def: AppDefinition<T>): void {
     // A retry may have answered first: don't reset what the user is reading.
     if (!drawn) showOutcome(outcome(result));
   };
-  app.ontoolcancelled = () => showFailure("This was stopped before it finished.", "");
+  app.ontoolcancelled = () => showFailure("This was stopped before it finished.", true);
   app.onhostcontextchanged = applyHostContext;
   app.onteardown = async () => ({});
   app.onerror = (err) => console.error("earmark: MCP Apps error", err);
 
   app.connect().then(
     () => applyHostContext(app.getHostContext()),
-    (err: unknown) => showFailure("Couldn't connect to the chat app.", failureReason(err)),
+    (err: unknown) => {
+      console.error("earmark: could not connect to the host", err);
+      showFailure("Couldn’t connect to the chat app.", false);
+    },
   );
-}
-
-function failureReason(err: unknown): string {
-  const f = failure(err);
-  return f.ok ? "" : f.reason;
 }
 
 function applyHostContext(ctx: McpUiHostContext | undefined): void {

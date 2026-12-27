@@ -11,7 +11,10 @@ import (
 
 	mcp "github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/stretchr/testify/mock"
+
 	"github.com/jedwards1230/earmark/internal/config"
+	"github.com/jedwards1230/earmark/internal/db"
 )
 
 // TestAppsAreLinkedAndServed connects a real client and follows the path a host
@@ -147,4 +150,43 @@ func decodePassages(t *testing.T, res *mcp.CallToolResult) PassagesOutput {
 		t.Fatalf("decode structured content: %v", err)
 	}
 	return out
+}
+
+// TestErrorsTheAppsRead pins the wording of the errors that the apps turn into
+// a sentence for a person. views/src/shared/problem.ts matches these texts:
+// change both together.
+func TestErrorsTheAppsRead(t *testing.T) {
+	const dir = "/books/audio-libation/Frank Herbert/"
+	dune := db.BookSummary{Dir: dir + "Dune [B000000001]", SamplePath: dir + "Dune [B000000001]/Dune.m4b"}
+	messiah := db.BookSummary{Dir: dir + "Dune Messiah [B000000002]", SamplePath: dir + "Dune Messiah [B000000002]/Dune Messiah.m4b"}
+	for _, tc := range []struct {
+		name  string
+		args  map[string]any
+		books []db.BookSummary
+		want  string
+	}{
+		{"no such book", map[string]any{"query": "x", "book": `Moby "Dick"`}, nil,
+			"No book matched \"Moby \\\"Dick\\\"\". Use list_books to see the available titles, or omit `book` to search the whole library."},
+		{"several books", map[string]any{"query": "x", "book": "dune"}, []db.BookSummary{dune, messiah},
+			"\"dune\" matched 2 books — please be more specific:\n" +
+				"  • Frank Herbert — Dune [B000000001]  (" + dune.Dir + ")\n" +
+				"  • Frank Herbert — Dune Messiah [B000000002]  (" + messiah.Dir + ")\n"},
+		{"no query", map[string]any{}, nil, "Missing or invalid query parameter: "},
+		{"unknown search", map[string]any{"query": "x", "by": "smell"}, nil, "Unknown `by` value "},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mockDB := &MockDBInterface{}
+			mockDB.On("GetBookSummaries", mock.Anything, mock.Anything).Return(tc.books, len(tc.books), nil)
+			res, err := NewToolHandlers(mockDB, providerForTest()).handleShowPassages(context.Background(), req("show_passages", tc.args))
+			if err != nil || !res.IsError {
+				t.Fatalf("isError=%v err=%v, want a tool error", res.IsError, err)
+			}
+			if got := res.Content[0].(*mcp.TextContent).Text; !strings.HasPrefix(got, tc.want) {
+				t.Errorf("got  %q\nwant %q", got, tc.want)
+			}
+		})
+	}
+	if got := passagesTooSlow("").Content[0].(*mcp.TextContent).Text; !strings.HasPrefix(got, "The search took too long and was stopped.") {
+		t.Errorf("slow search says %q", got)
+	}
 }
