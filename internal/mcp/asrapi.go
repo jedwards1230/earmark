@@ -10,6 +10,9 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"regexp"
+	"strconv"
+	"strings"
 	"time"
 	"unicode/utf8"
 
@@ -17,7 +20,9 @@ import (
 
 	"github.com/jedwards1230/earmark/internal/db"
 	"github.com/jedwards1230/earmark/internal/lexicon"
+	"github.com/jedwards1230/earmark/internal/runnerfollow"
 	"github.com/jedwards1230/earmark/internal/version"
+	"github.com/jedwards1230/earmark/runner"
 )
 
 // ASR runner API (/api/v1/asr/*, CONTRACT §2.12 "ASR runner API").
@@ -26,7 +31,8 @@ import (
 // heartbeats, done/fail/release, self-update state, the GPU-parked stamp —
 // served over HTTP so the runner host needs no route to Postgres. Each handler
 // is a thin shell over one internal/db call (internal/db/runnerapi.go), apart
-// from the arbiter resume, a compatibility no-op.
+// from the arbiter resume, a compatibility no-op, and the runner source, the
+// runner.py embedded in this build (for the runner's self-update).
 //
 // Posture, for every route:
 //
@@ -80,6 +86,7 @@ const (
 // changed within apiVersion 1.
 var asrFeatures = []string{
 	"control", "heartbeat", "gpu-parked", "update-state", "claim", "jobs", "arbiter-resume",
+	"runner-source",
 }
 
 // asrRunnerStore is the database capability behind the runner API. *db.DB
@@ -1020,4 +1027,83 @@ func (s *MCPServer) handleASRArbiterResume(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	writeJSON(w, http.StatusOK, asrArbiterResumeResponse{})
+}
+
+// runnerSourceSHA256Header carries the served runner.py's SHA-256 (lowercase
+// hex); the runner refuses a body that does not match it.
+const runnerSourceSHA256Header = "X-Runner-Source-SHA256"
+
+// runnerRefRe is the runner's own ref whitelist (_validate_version_ref in
+// runner.py): a release tag or a commit SHA, nothing with a "/" or a space.
+var runnerRefRe = regexp.MustCompile(`^[A-Za-z0-9._-]{1,128}$`)
+
+// fullSHARe is a full 40-character git commit SHA.
+var fullSHARe = regexp.MustCompile(`^[0-9a-fA-F]{40}$`)
+
+// servedRunnerRef reports whether this build's embedded runner.py IS runner
+// version want, and the ref it serves under. A release build serves its tag,
+// with or without the "v" (the image tag is X.Y.Z, the git tag — what the
+// follower writes and the runner reports — is vX.Y.Z); any build stamped with
+// a full commit SHA also serves that SHA, case-insensitively. A dev build
+// (version "dev", commit "unknown") serves nothing. Pure: the build stamps
+// come in as arguments.
+func servedRunnerRef(want, serverVersion, commit string) (string, bool) {
+	if tag, ok := runnerfollow.ReleaseTag(serverVersion); ok {
+		if wantTag, ok := runnerfollow.ReleaseTag(want); ok && wantTag == tag {
+			return tag, true
+		}
+	}
+	if fullSHARe.MatchString(commit) && strings.EqualFold(want, commit) {
+		return strings.ToLower(commit), true
+	}
+	return "", false
+}
+
+// servedRunnerRefs names what this build serves, for the 404's message.
+func servedRunnerRefs(serverVersion, commit string) string {
+	var refs []string
+	if tag, ok := runnerfollow.ReleaseTag(serverVersion); ok {
+		refs = append(refs, tag)
+	}
+	if fullSHARe.MatchString(commit) {
+		refs = append(refs, strings.ToLower(commit))
+	}
+	if len(refs) == 0 {
+		return "nothing: not a release build"
+	}
+	return strings.Join(refs, " or ")
+}
+
+// handleASRRunnerSource serves GET /api/v1/asr/runner-source?version=<ref>:
+// the runner.py embedded in this build (package runner), for the runner's
+// self-update, so the runner host needs no access to GitHub. It answers only
+// for the version this build IS (servedRunnerRef): 200 with the file as
+// text/x-python and its SHA-256 in X-Runner-Source-SHA256, else 404 — the
+// runner then falls back to GitHub raw, which works while the repository is
+// public. A missing or malformed version is a 400. No database access.
+func (s *MCPServer) handleASRRunnerSource(w http.ResponseWriter, r *http.Request) {
+	want := r.URL.Query().Get("version")
+	if !runnerRefRe.MatchString(want) {
+		writeJSONError(w, http.StatusBadRequest,
+			`query parameter "version" is required: a release tag or a commit SHA ([A-Za-z0-9._-], 1-128 characters)`)
+		return
+	}
+	ref, ok := servedRunnerRef(want, version.Version, version.Commit)
+	if !ok {
+		writeJSONError(w, http.StatusNotFound, fmt.Sprintf(
+			"runner %s is not served by this server (it serves %s)", want,
+			servedRunnerRefs(version.Version, version.Commit)))
+		return
+	}
+	h := w.Header()
+	h.Set("Content-Type", "text/x-python; charset=utf-8")
+	h.Set("Content-Length", strconv.Itoa(len(runner.Source)))
+	h.Set(runnerSourceSHA256Header, runner.SourceSHA256)
+	h.Set("X-Runner-Source-Version", ref)
+	h.Set("Cache-Control", "no-store")
+	h.Set("X-Content-Type-Options", "nosniff")
+	w.WriteHeader(http.StatusOK)
+	if _, err := w.Write(runner.Source); err != nil {
+		s.logger.Debug("asr api: write runner source", "error", err)
+	}
 }

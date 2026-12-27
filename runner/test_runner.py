@@ -12,6 +12,7 @@ against _FakeAPI, a real HTTP server on 127.0.0.1 that answers the
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import http.server
 import importlib.util
 import io
@@ -201,7 +202,7 @@ class SelfUpdateTests(unittest.TestCase):
         # raises without fetching.
         for bad in ("../../etc/passwd", "v1/../x", "v1 2", "v1;rm -rf", "", "a\nb"):
             with self.assertRaises(RuntimeError):
-                runner._fetch_runner_source(bad)
+                runner._fetch_runner_source(bad, StubConn())
 
     # ── fetch → self-check → atomic swap ─────────────────────────────────────
     def test_perform_self_update_swaps_and_writes_version(self) -> None:
@@ -210,8 +211,8 @@ class SelfUpdateTests(unittest.TestCase):
             target.write_bytes(b"# OLD RUNNER\n")
             runner.RUNNER_INSTALL_PATH = target
             runner.RUNNER_VERSION_FILE = Path(d) / "VERSION"
-            runner._fetch_runner_source = lambda v: _GOOD_SOURCE
-            runner._perform_self_update("v2.0.0")
+            runner._fetch_runner_source = lambda v, c: _GOOD_SOURCE
+            runner._perform_self_update("v2.0.0", StubConn())
             self.assertEqual(target.read_bytes(), _GOOD_SOURCE)            # swapped
             self.assertEqual(runner.RUNNER_VERSION_FILE.read_text().strip(), "v2.0.0")
             self.assertEqual((target.with_name("runner.py.backup")).read_bytes(),
@@ -224,9 +225,9 @@ class SelfUpdateTests(unittest.TestCase):
             target.write_bytes(b"# OLD RUNNER\n")
             runner.RUNNER_INSTALL_PATH = target
             runner.RUNNER_VERSION_FILE = Path(d) / "VERSION"
-            runner._fetch_runner_source = lambda v: _BAD_SOURCE
+            runner._fetch_runner_source = lambda v, c: _BAD_SOURCE
             with self.assertRaises(RuntimeError):
-                runner._perform_self_update("v2.0.0")
+                runner._perform_self_update("v2.0.0", StubConn())
             self.assertEqual(target.read_bytes(), b"# OLD RUNNER\n")       # untouched
             self.assertFalse((target.with_name("runner.py.new")).exists())  # temp cleaned
             self.assertFalse(runner.RUNNER_VERSION_FILE.exists())          # no version write
@@ -240,13 +241,13 @@ class SelfUpdateTests(unittest.TestCase):
             runner.RUNNER_INSTALL_PATH = Path(d) / "runner.py"
             runner.RUNNER_VERSION_FILE = Path(d) / "VERSION"
 
-            def _boom(_v: str) -> bytes:  # must never be reached
+            def _boom(_v: str, _c: object) -> bytes:  # must never be reached
                 raise AssertionError("fetched despite non-writable install dir")
 
             runner._fetch_runner_source = _boom
             with mock.patch.object(runner.os, "access", return_value=False):
                 with self.assertRaises(RuntimeError) as ctx:
-                    runner._perform_self_update("v2.0.0")
+                    runner._perform_self_update("v2.0.0", StubConn())
             self.assertIn("not writable", str(ctx.exception))
             self.assertFalse(runner.RUNNER_VERSION_FILE.exists())  # nothing written
 
@@ -265,7 +266,7 @@ class SelfUpdateTests(unittest.TestCase):
     def test_maybe_update_triggers_and_reexecs(self) -> None:
         runner.RUNNER_VERSION = "v1.0.0"
         calls: list[str] = []
-        runner._perform_self_update = lambda v: calls.append(v)
+        runner._perform_self_update = lambda v, c: calls.append(v)
 
         def _boom() -> None:
             raise _ReexecCalled()
@@ -279,7 +280,7 @@ class SelfUpdateTests(unittest.TestCase):
 
     def test_maybe_update_logs_the_source(self) -> None:
         runner.RUNNER_VERSION = "v1.0.0"
-        runner._perform_self_update = lambda v: None
+        runner._perform_self_update = lambda v, c: None
 
         def _boom() -> None:
             raise _ReexecCalled()
@@ -316,7 +317,7 @@ class SelfUpdateTests(unittest.TestCase):
             return _Resp()
 
         with mock.patch.object(runner.urllib.request, "urlopen", _urlopen):
-            self.assertEqual(runner._fetch_runner_source(sha), _GOOD_SOURCE)
+            self.assertEqual(runner._fetch_runner_source_github(sha), _GOOD_SOURCE)
         self.assertEqual(
             seen, [f"https://raw.githubusercontent.com/{runner.RUNNER_SOURCE_REPO}/{sha}/runner/runner.py"]
         )
@@ -324,7 +325,7 @@ class SelfUpdateTests(unittest.TestCase):
     def test_maybe_update_defers_in_analyze_phase(self) -> None:
         runner.RUNNER_VERSION = "v1.0.0"
         calls: list[str] = []
-        runner._perform_self_update = lambda v: calls.append(v)
+        runner._perform_self_update = lambda v, c: calls.append(v)
         conn = _upd_conn("v2.0.0", "requested", phase="analyze")
         self.assertFalse(runner._maybe_self_update(conn))
         self.assertEqual(calls, [])  # deferred: eval owns the GPU
@@ -332,7 +333,7 @@ class SelfUpdateTests(unittest.TestCase):
     def test_maybe_update_marks_failed_on_error(self) -> None:
         runner.RUNNER_VERSION = "v1.0.0"
 
-        def _raise(v: str) -> None:
+        def _raise(v: str, c: object) -> None:
             raise RuntimeError("fetch exploded")
 
         runner._perform_self_update = _raise
@@ -359,7 +360,7 @@ class SelfUpdateTests(unittest.TestCase):
     def test_maybe_update_stamps_carry_the_attempted_target(self) -> None:
         runner.RUNNER_VERSION = "v1.0.0"
 
-        def _raise(v: str) -> None:
+        def _raise(v: str, c: object) -> None:
             raise RuntimeError("fetch exploded")
 
         runner._perform_self_update = _raise
@@ -4783,7 +4784,9 @@ _TOKEN = "test-runner-token"
 class _FakeAPI:
     """A real HTTP server on 127.0.0.1:<random> that records every request and
     answers from `routes`: (method, path) → a list of (status, body) replies,
-    consumed in order (the last one repeats). Unrouted → 404."""
+    consumed in order (the last one repeats). Unrouted → 404. A body is JSON,
+    raw bytes (sent as text/html), or (bytes, {header: value}) for a non-JSON
+    reply with extra response headers."""
 
     def __init__(self) -> None:
         self.requests: list[dict[str, Any]] = []
@@ -4806,7 +4809,11 @@ class _FakeAPI:
                     status, body = 404, {"error": "not found"}
                 else:
                     status, body = replies.pop(0) if len(replies) > 1 else replies[0]
-                if isinstance(body, bytes):
+                extra: dict[str, str] = {}
+                if isinstance(body, tuple):  # (raw bytes, extra response headers)
+                    data, extra = body
+                    ctype = "text/x-python"
+                elif isinstance(body, bytes):
                     data, ctype = body, "text/html"
                 elif body is None:
                     data, ctype = b"", "application/json"
@@ -4817,6 +4824,8 @@ class _FakeAPI:
                 self.send_header("Content-Length", str(len(data)))
                 if 300 <= status < 400:
                     self.send_header("Location", "https://elsewhere.invalid/")
+                for name, value in extra.items():
+                    self.send_header(name, value)
                 self.end_headers()
                 self.wfile.write(data)
 
@@ -5276,7 +5285,7 @@ class ApiSelfUpdateTests(_APITestCase):
         for name, value in (
             ("RUNNER_SELF_UPDATE_ENABLED", True),
             ("RUNNER_VERSION", "v1.0.0"),
-            ("_perform_self_update", self.performed.append),
+            ("_perform_self_update", lambda v, c: self.performed.append(v)),
             ("_reexec", mock.Mock(side_effect=_ReexecCalled())),
         ):
             patcher = mock.patch.object(runner, name, value)
@@ -5359,6 +5368,137 @@ class ApiSelfUpdateTests(_APITestCase):
         self.assertEqual(self.performed, [])
         bodies = [r["body"] for r in self.api.requests if r["path"].endswith("/update-state")]
         self.assertEqual([(b["state"], b["version"]) for b in bodies], [("success", "v1.0.0")])
+
+
+class ApiRunnerSourceTests(_APITestCase):
+    """Self-update fetches runner.py from the earmark server
+    (GET /api/v1/asr/runner-source) with the runner token and checks it against
+    the X-Runner-Source-SHA256 header; GitHub raw is a fallback for a 404 only."""
+
+    PATH = "/runner-source?version=v2.0.0"
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.github: list[str] = []
+        self.github_reply: Any = _GOOD_SOURCE
+
+        test = self
+
+        class _Resp:
+            status = 200
+
+            def __enter__(self) -> "_Resp":
+                return self
+
+            def __exit__(self, *exc: object) -> None:
+                return None
+
+            def read(self) -> bytes:
+                return test.github_reply
+
+        def _urlopen(req: Any, timeout: float = 0) -> _Resp:
+            test.github.append(req.full_url)
+            if isinstance(test.github_reply, BaseException):
+                raise test.github_reply
+            return _Resp()
+
+        patcher = mock.patch.object(runner.urllib.request, "urlopen", _urlopen)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    @staticmethod
+    def _served(data: bytes, digest: str | None = None) -> tuple[int, Any]:
+        sha = hashlib.sha256(data).hexdigest() if digest is None else digest
+        return 200, (data, {runner.RUNNER_SOURCE_SHA256_HEADER: sha})
+
+    def test_fetches_from_the_server_with_the_runner_token(self) -> None:
+        self.api.route("GET", self.PATH, self._served(_GOOD_SOURCE))
+        self.assertEqual(runner._fetch_runner_source("v2.0.0", self.conn), _GOOD_SOURCE)
+        req = self.api.last()
+        self.assertEqual(req["path"], "/api/v1/asr" + self.PATH)
+        self.assertEqual(req["headers"]["authorization"], f"Bearer {_TOKEN}")
+        self.assertEqual(self.github, [], "fetched from GitHub although the server served it")
+
+    def test_header_digest_is_case_insensitive(self) -> None:
+        self.api.route("GET", self.PATH,
+                       self._served(_GOOD_SOURCE, hashlib.sha256(_GOOD_SOURCE).hexdigest().upper()))
+        self.assertEqual(runner._fetch_runner_source("v2.0.0", self.conn), _GOOD_SOURCE)
+
+    def test_sha_mismatch_is_rejected(self) -> None:
+        self.api.route("GET", self.PATH,
+                       self._served(_GOOD_SOURCE, hashlib.sha256(b"something else").hexdigest()))
+        with self.assertRaises(RuntimeError) as ctx:
+            runner._fetch_runner_source("v2.0.0", self.conn)
+        self.assertIn("sha256 mismatch", str(ctx.exception))
+        self.assertEqual(self.github, [])
+
+    def test_missing_or_malformed_digest_is_rejected(self) -> None:
+        for headers in ({}, {runner.RUNNER_SOURCE_SHA256_HEADER: "abc"}):
+            with self.subTest(headers=headers):
+                self.api.route("GET", self.PATH, (200, (_GOOD_SOURCE, headers)))
+                with self.assertRaises(RuntimeError) as ctx:
+                    runner._fetch_runner_source("v2.0.0", self.conn)
+                self.assertIn(runner.RUNNER_SOURCE_SHA256_HEADER, str(ctx.exception))
+        self.assertEqual(self.github, [])
+
+    def test_404_falls_back_to_github(self) -> None:
+        # A server older than the route, or one serving another build.
+        self.api.route("GET", self.PATH, (404, {"error": "runner v2.0.0 is not served by this server"}))
+        with self.assertLogs(runner.log, level="INFO") as logs:
+            self.assertEqual(runner._fetch_runner_source("v2.0.0", self.conn), _GOOD_SOURCE)
+        self.assertEqual(
+            self.github,
+            [f"https://raw.githubusercontent.com/{runner.RUNNER_SOURCE_REPO}/v2.0.0/runner/runner.py"])
+        self.assertTrue(any("falling back to GitHub raw" in m for m in logs.output), logs.output)
+
+    def test_404_and_a_failed_fallback_names_both(self) -> None:
+        # The repository is private: GitHub raw answers 404 without a login.
+        self.api.route("GET", self.PATH, (404, {"error": "not served"}))
+        self.github_reply = runner.urllib.error.HTTPError(
+            "https://raw.githubusercontent.com/x", 404, "Not Found", None, None)  # type: ignore[arg-type]
+        with self.assertRaises(RuntimeError) as ctx:
+            runner._fetch_runner_source("v2.0.0", self.conn)
+        msg = str(ctx.exception)
+        self.assertIn("answered 404", msg)
+        self.assertIn("GitHub fallback failed", msg)
+
+    def test_auth_and_server_errors_never_fall_back(self) -> None:
+        for status in (401, 403, 500, 503):
+            with self.subTest(status=status):
+                self.github.clear()
+                self.api.route("GET", self.PATH, (status, {"error": "x"}))
+                with self.assertRaises(runner._ApiError) as ctx:
+                    runner._fetch_runner_source("v2.0.0", self.conn)
+                self.assertEqual(ctx.exception.status, status)
+                self.assertNotIn(_TOKEN, str(ctx.exception))
+                self.assertEqual(self.github, [], f"HTTP {status} fell back to GitHub")
+
+    def test_transport_error_never_falls_back(self) -> None:
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+        dead = runner._ApiConn(f"http://127.0.0.1:{port}", _TOKEN, "r")
+        with self.assertRaises(runner._ApiError):
+            runner._fetch_runner_source("v2.0.0", dead)
+        self.assertEqual(self.github, [])
+
+    def test_invalid_version_is_refused_before_any_request(self) -> None:
+        for bad in ("../x", "v1/2", "v1 2", "", "a&b=c"):
+            with self.subTest(bad=bad), self.assertRaises(RuntimeError):
+                runner._fetch_runner_source(bad, self.conn)
+        self.assertEqual(self.api.requests, [])
+
+    def test_perform_self_update_swaps_in_the_served_file(self) -> None:
+        self.api.route("GET", self.PATH, self._served(_GOOD_SOURCE))
+        with tempfile.TemporaryDirectory() as d:
+            target = Path(d) / "runner.py"
+            target.write_bytes(b"# OLD RUNNER\n")
+            with mock.patch.object(runner, "RUNNER_INSTALL_PATH", target), \
+                    mock.patch.object(runner, "RUNNER_VERSION_FILE", Path(d) / "VERSION"):
+                runner._perform_self_update("v2.0.0", self.conn)
+                self.assertEqual(target.read_bytes(), _GOOD_SOURCE)
+                self.assertEqual(runner.RUNNER_VERSION_FILE.read_text().strip(), "v2.0.0")
+        self.assertEqual(self.github, [])
 
 
 class ApiMalformedTokenTests(_APITestCase):

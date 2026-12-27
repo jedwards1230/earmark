@@ -555,7 +555,7 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/ASRInfo" }
-              example: { apiVersion: 1, serverVersion: "v0.60.0", schemaVersion: 19, features: [control, heartbeat, gpu-parked, update-state, claim, jobs, arbiter-resume] }
+              example: { apiVersion: 1, serverVersion: "v0.60.0", schemaVersion: 19, features: [control, heartbeat, gpu-parked, update-state, claim, jobs, arbiter-resume, runner-source] }
         "401": { $ref: "#/components/responses/RunnerUnauthorized" }
         "500": { $ref: "#/components/responses/InternalError" }
         "503": { $ref: "#/components/responses/RunnerTokenNotConfigured" }
@@ -965,6 +965,61 @@ paths:
         "401": { $ref: "#/components/responses/RunnerUnauthorized" }
         "408": { $ref: "#/components/responses/RequestTimeout" }
         "413": { $ref: "#/components/responses/PayloadTooLarge" }
+        "503": { $ref: "#/components/responses/RunnerTokenNotConfigured" }
+
+  /api/v1/asr/runner-source:
+    get:
+      tags: [asr]
+      operationId: asrRunnerSource
+      summary: The runner.py of this server's build (self-update source)
+      description: >
+        The ASR runner's source as embedded in this earmark build, for the
+        runner's self-update (CONTRACT §1.4), so the runner host needs no access
+        to GitHub. Served only for the version this build is: a release build
+        answers for its tag with or without the `v` (`v0.63.0` and `0.63.0`
+        alike), and any build stamped with a full commit SHA for that SHA
+        (case-insensitive). Every other version is a 404 — the runner then falls
+        back to GitHub raw, which works only while the repository is public. No
+        database access. The runner verifies the body against
+        `X-Runner-Source-SHA256` and refuses a mismatch.
+      security:
+        - runnerBearer: []
+      parameters:
+        - name: version
+          in: query
+          required: true
+          description: >
+            The runner version to fetch, as `desired_runner_version` names it:
+            a release tag or a full commit SHA, matching `[A-Za-z0-9._-]{1,128}`.
+          schema: { type: string, pattern: "^[A-Za-z0-9._-]{1,128}$" }
+          example: v0.63.0
+      responses:
+        "200":
+          description: runner.py, byte for byte as built into the server.
+          headers:
+            X-Runner-Source-SHA256:
+              description: Lowercase hex SHA-256 of the body.
+              schema: { type: string, pattern: "^[0-9a-f]{64}$" }
+            X-Runner-Source-Version:
+              description: >
+                The ref served: the `vX.Y.Z` tag, or the lowercase commit SHA.
+              schema: { type: string }
+          content:
+            text/x-python:
+              schema: { type: string }
+        "400":
+          description: The `version` query parameter is missing or not a valid ref.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+              example: { error: "query parameter \"version\" is required: a release tag or a commit SHA ([A-Za-z0-9._-], 1-128 characters)" }
+        "401": { $ref: "#/components/responses/RunnerUnauthorized" }
+        "404":
+          description: This server does not serve that version (it serves only its own build).
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+              example: { error: "runner v0.62.0 is not served by this server (it serves v0.63.0 or 9f1c2d3e4b5a69788796a5b4c3d2e1f001122334)" }
         "503": { $ref: "#/components/responses/RunnerTokenNotConfigured" }
 
   /api/v1/books/lexicon:
@@ -1661,7 +1716,7 @@ components:
         features:
           description: |
             The supported route groups: `control`, `heartbeat`, `gpu-parked`, `update-state`, `claim`, `jobs`,
-            `arbiter-resume`. New groups are added; none is removed or changed within apiVersion 1. Clients
+            `arbiter-resume`, `runner-source`. New groups are added; none is removed or changed within apiVersion 1. Clients
             ignore names they do not know.
           items:
             type: string

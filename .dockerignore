@@ -12,6 +12,11 @@ docs/
 !docs/openapi.yaml
 scripts/
 runner/
+# …except the runner source and its embedding package: runner/embed.go embeds
+# runner.py, which the server serves to the runner's self-update
+# (GET /api/v1/asr/runner-source). Same trap as docs/ above.
+!runner/embed.go
+!runner/runner.py
 worktrees/
 compose.yaml
 Makefile
