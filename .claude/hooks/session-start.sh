@@ -21,7 +21,7 @@ export PLAYWRIGHT_BROWSERS_PATH="${PLAYWRIGHT_BROWSERS_PATH:-/opt/pw-browsers}"
 echo "[session-start] installing Playwright firefox OS deps + browser..."
 
 # OS-level shared libraries Firefox needs (apt; requires root).
-npx -y playwright@latest install-deps firefox
+npx -y playwright@1.67.0-alpha-2026-12-17 install-deps firefox
 
 # The browser build matching the version @playwright/mcp pins. Using the MCP's
 # own installer keeps the build in lockstep with the server we actually run.
