@@ -8,6 +8,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+
 	"github.com/jedwards1230/earmark/internal/db"
 )
 
@@ -147,11 +149,25 @@ func (d demoDB) Search(_ context.Context, _ string, limit int, threshold float64
 // TextSearch finds the query in the demo passages, folded as the database does.
 // Like the real one it reports a small trigram rank in Similarity.
 func (d demoDB) TextSearch(_ context.Context, query string, limit int) ([]db.SearchResultWithMetadata, error) {
-	return d.searchPassages(limit, func(h demoPassageHit) (float64, bool) { return 0.05, foldMatchRune(h.text, query) >= 0 })
+	out, err := d.searchPassages(limit, func(h demoPassageHit) (float64, bool) { return 0.05, foldMatchRune(h.text, query) >= 0 })
+	if err != nil || d.scenario == "empty" {
+		return out, err
+	}
+	for i, c := range demoReading {
+		if len(out) < limit && foldMatchRune(c.text, query) >= 0 {
+			r := demoReadingResult(i)
+			r.Similarity = 0.05
+			out = append(out, r)
+		}
+	}
+	return out, nil
 }
 
-// GetChunkContext returns a demo passage with the text on either side of it.
+// GetChunkContext returns a demo chunk with the text on either side of it.
 func (demoDB) GetChunkContext(_ context.Context, chunkID string, window int) ([]db.SearchResultWithMetadata, error) {
+	if out := demoReadingContext(chunkID, window); out != nil {
+		return out, nil
+	}
 	for i, h := range demoPassageHits {
 		if demoChunkID(i, 1) != chunkID {
 			continue
@@ -161,7 +177,7 @@ func (demoDB) GetChunkContext(_ context.Context, chunkID string, window int) ([]
 			return r.Content == "" || (window == 0 && r.ID != chunkID)
 		}), nil
 	}
-	return nil, fmt.Errorf("find chunk %q: not in the demo library", chunkID)
+	return nil, fmt.Errorf("find chunk %q: %w", chunkID, pgx.ErrNoRows)
 }
 
 // demoPassageTracks lists the files of a demo passage book, nil for any other

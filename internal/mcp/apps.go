@@ -32,6 +32,14 @@ var passagesApp = app{
 	description: "Search hits grouped by book, with marks showing where in each book they fall.",
 }
 
+// readerApp shows a transcript to read on from a passage (opened by
+// show_transcript).
+var readerApp = app{
+	id:          "reader",
+	title:       "Read a transcript",
+	description: "A book's transcript, opened at a passage, to read on in either direction.",
+}
+
 // libraryApp shows the library to look through (opened by show_library).
 var libraryApp = app{
 	id:          "library",
@@ -41,7 +49,7 @@ var libraryApp = app{
 
 // apps lists every app the server offers. A new app is an entry here, a page in
 // views/, and app.meta() on the tool that opens it.
-var apps = []app{passagesApp, libraryApp}
+var apps = []app{passagesApp, readerApp, libraryApp}
 
 func (a app) uri() string { return "ui://earmark/" + a.id }
 

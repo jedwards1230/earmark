@@ -38,8 +38,9 @@ func TestAppsAreLinkedAndServed(t *testing.T) {
 		}
 	}
 	want := map[string]string{
-		"show_passages": "ui://earmark/passages",
-		"show_library":  "ui://earmark/library",
+		"show_passages":   "ui://earmark/passages",
+		"show_transcript": "ui://earmark/reader",
+		"show_library":    "ui://earmark/library",
 	}
 	if !maps.Equal(linked, want) {
 		t.Errorf("tools linked to an app = %v, want %v", linked, want)

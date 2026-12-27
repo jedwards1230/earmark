@@ -65,6 +65,11 @@ func (m *MockDBInterface) GetChunkContext(ctx context.Context, chunkID string, c
 	return args.Get(0).([]db.SearchResultWithMetadata), args.Error(1)
 }
 
+func (m *MockDBInterface) EdgeChunkID(ctx context.Context, jobID string, last bool) (string, error) {
+	args := m.Called(ctx, jobID, last)
+	return args.String(0), args.Error(1)
+}
+
 func (m *MockDBInterface) Ping(ctx context.Context) error {
 	args := m.Called(ctx)
 	return args.Error(0)

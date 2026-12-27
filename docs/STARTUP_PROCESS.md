@@ -106,7 +106,7 @@ second waits for the first, then finds nothing pending).
 
 Listens on `MCP_HTTP_ADDR` (default `:8081`). Serves:
 
-- `/mcp` — streamable-HTTP MCP transport (10 tools: `list_books`, `semantic_search_audiobooks`, `text_search_audiobooks`, `show_passages`, `show_library`, `get_transcript`, `get_chunk_context`, `list_transcript_corrections`, plus the two writing correction-review tools `decide_transcript_correction` and `create_transcript_correction` — CONTRACT §2.17) and the MCP Apps pages (`ui://earmark/*` resources, CONTRACT §2.2.2)
+- `/mcp` — streamable-HTTP MCP transport (11 tools: `list_books`, `semantic_search_audiobooks`, `text_search_audiobooks`, `show_passages`, `show_transcript`, `show_library`, `get_transcript`, `get_chunk_context`, `list_transcript_corrections`, plus the two writing correction-review tools `decide_transcript_correction` and `create_transcript_correction` — CONTRACT §2.17) and the MCP Apps pages (`ui://earmark/*` resources, CONTRACT §2.2.2)
 - `/` — htmx status dashboard (auto-refreshes `/status/data` fragment every 3 s)
 - `/api/v1/*` — JSON control API (pause/resume/run-N, runner self-update; mutating endpoints require `Authorization: Bearer $CONTROL_API_TOKEN` and fail closed with `503` when it is unset)
 - `/api/v1/asr/*` — ASR runner API (the runner's job protocol over HTTP, plus a compatibility no-op `arbiter/resume` for the deployed gpu-arbiter gate; every route requires `Authorization: Bearer $RUNNER_API_TOKEN`, a separate secret, and fails closed with `503` when it is unset — CONTRACT §2.12.3)

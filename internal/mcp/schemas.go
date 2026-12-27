@@ -101,6 +101,18 @@ func showPassagesSchema() *jsonschema.Schema {
 	})
 }
 
+// showTranscriptSchema: nothing is required on its own, but one of chunkID,
+// find, book, after or before has to be there.
+func showTranscriptSchema() *jsonschema.Schema {
+	return objectSchema(nil, map[string]*jsonschema.Schema{
+		"book":    stringProp("A book title or directory substring (e.g. \"Dune\"). Alone it opens the book at its start; with `find` it is the book to look in."),
+		"find":    stringProp("Open at these exact words, a phrase of a few words from the text. They are highlighted. Without `book` the whole library is searched."),
+		"chunkID": stringProp("Open at this chunk: the ID of a search hit or passage. Takes precedence over `book`; add `find` to highlight words in it."),
+		"after":   stringProp("The text after this chunk ID, instead of opening anywhere. The app uses it to read on."),
+		"before":  stringProp("The text before this chunk ID. The app uses it to read back."),
+	})
+}
+
 // listBooksSchema: no required fields; author, series, format, limit (default
 // 50), offset (default 0).
 func listBooksSchema() *jsonschema.Schema {

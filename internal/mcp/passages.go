@@ -222,9 +222,10 @@ func (h *ToolHandlers) groupPassages(ctx context.Context, results []db.SearchRes
 
 // timeline places the tracks of one book on the book's own clock.
 type timeline struct {
-	order map[string]int     // track path → place in the book
-	start map[string]float64 // track path → seconds before it; only while every earlier length is known
-	total float64            // whole length in seconds; 0 when any track's length is unknown
+	tracks []db.RecentJob     // the book's tracks, in order
+	order  map[string]int     // track path → index in tracks
+	start  map[string]float64 // track path → seconds before it; only while every earlier length is known
+	total  float64            // whole length in seconds; 0 when any track's length is unknown
 	// shared is set when the directory also holds other books. Chapters are
 	// stored per directory, so there they can't be trusted to be this book's.
 	shared bool
@@ -245,7 +246,8 @@ func (h *ToolHandlers) bookTimeline(ctx context.Context, key bookKey) timeline {
 			tl.shared = true
 			continue
 		}
-		tl.order[t.FilePath] = len(tl.order)
+		tl.order[t.FilePath] = len(tl.tracks)
+		tl.tracks = append(tl.tracks, t)
 		if known {
 			tl.start[t.FilePath] = at
 		}
@@ -286,21 +288,34 @@ func (tl timeline) position(r db.SearchResultWithMetadata) *float64 {
 // and the time in the book. Otherwise it is the time in the audio file: the
 // chapter comes from the same sum of track lengths, so it would be a guess too.
 func (tl timeline) place(r db.SearchResultWithMetadata) string {
+	section := tl.section(r)
 	start, ok := tl.start[r.FilePath]
-	if !ok {
-		name := filepath.Base(r.FilePath)
-		return clock(r.StartSec) + " into " + bookTitle(strings.TrimSuffix(name, filepath.Ext(name)))
-	}
-	at := clock(start + r.StartSec)
-	chapter := strings.TrimSpace(r.ChapterTitle)
 	switch {
-	case chapter == "" || tl.shared:
-		return "At " + at
-	case strings.Trim(chapter, "0123456789") == "":
-		return "Chapter " + chapter + " at " + at
+	case !ok:
+		return clock(r.StartSec) + " into " + section
+	case section == "":
+		return "At " + clock(start+r.StartSec)
 	default:
-		return chapter + " at " + at
+		return section + " at " + clock(start+r.StartSec)
 	}
+}
+
+// section names the part of the book a hit is in: its chapter, or the audio
+// file when the chapter would be a guess (see place). "" when the book has no
+// chapter names to trust.
+func (tl timeline) section(r db.SearchResultWithMetadata) string {
+	if _, ok := tl.start[r.FilePath]; !ok {
+		name := filepath.Base(r.FilePath)
+		return bookTitle(strings.TrimSuffix(name, filepath.Ext(name)))
+	}
+	chapter := strings.TrimSpace(r.ChapterTitle)
+	if chapter == "" || tl.shared {
+		return ""
+	}
+	if strings.Trim(chapter, "0123456789") == "" {
+		return "Chapter " + chapter
+	}
+	return chapter
 }
 
 // clock renders seconds the way a player does: 0:28, 12:05, 6:01:09.

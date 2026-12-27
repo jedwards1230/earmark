@@ -26,6 +26,9 @@ type DBInterface interface {
 	// (non-HNSW) distance scan, so a selective single-book filter keeps full recall.
 	SearchInBook(ctx context.Context, query, dir string, limit int, threshold float64) ([]db.SearchResultWithMetadata, error)
 	GetChunkContext(ctx context.Context, chunkID string, contextWindow int) ([]db.SearchResultWithMetadata, error)
+	// EdgeChunkID returns the first or last chunk of one track, "" when it has
+	// none, so show_transcript can read on into the next audio file.
+	EdgeChunkID(ctx context.Context, jobID string, last bool) (string, error)
 	// Ping checks that the database is reachable; used by /readyz.
 	Ping(ctx context.Context) error
 	// GetServiceStatus returns aggregate queue/transcript/chunk counts for the

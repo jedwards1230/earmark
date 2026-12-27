@@ -199,8 +199,10 @@ Then verify with the **Playwright MCP** server (declared in both `.mcp.json` and
 **MCP Apps** ([`views/`](views/README.md)): the demo server also answers the
 tools that open an app from a small public-domain library
 (`internal/mcp/demo_passages.go`), with `empty` and `search-flaky` for the other
-states and `classics` for a whole library of such books. Open it in an MCP Apps
-host, e.g. `basic-host` from the ext-apps repository, pointed at
+states and `classics` for a whole library of such books. `show_transcript`
+(`{"find": "loses his identity"}`) has text to read on through in Moby-Dick, and
+in Frankenstein across two audio files (`internal/mcp/demo_reading.go`). Open it
+in an MCP Apps host, e.g. `basic-host` from the ext-apps repository, pointed at
 `http://localhost:9876/mcp`. After any change under `views/`, run
 `npm run build` there and commit the rebuilt page.
 

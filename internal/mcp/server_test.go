@@ -334,6 +334,8 @@ func (m *SimpleMockDB) SearchInBook(_ context.Context, query, dir string, _ int,
 	}, nil
 }
 
+func (m *SimpleMockDB) EdgeChunkID(context.Context, string, bool) (string, error) { return "", nil }
+
 func (m *SimpleMockDB) GetChunkContext(ctx context.Context, chunkID string, contextWindow int) ([]db.SearchResultWithMetadata, error) {
 	return []db.SearchResultWithMetadata{
 		{

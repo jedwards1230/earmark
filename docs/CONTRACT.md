@@ -2536,7 +2536,7 @@ transport is unaffected.
 
 #### 2.2.1 MCP Tools
 
-The MCP server exposes **10 tools**: **8 are read-only** (no side-effects) and
+The MCP server exposes **11 tools**: **9 are read-only** (no side-effects) and
 **2 write** — `decide_transcript_correction` and `create_transcript_correction`,
 the human gate on the correction overlay (§2.17). `list_transcript_corrections`,
 the third correction tool, is itself read-only — it is a worklist query, not a
@@ -2590,6 +2590,7 @@ for a track with reviewed corrections, **chunks** of the corrected text.
 | `semantic_search_audiobooks` | Vector-similarity (meaning) search; hits show a real cosine `similarity: NN%`. Whole library by default; `book` scopes it. `snippet?` caps each hit's quoted text (leading **preview** — no sub-chunk match position). | `query` (required), `book?`, `threshold?` (0.3), `limit?` (10), `snippet?` (max chars; floored to 80) |
 | `text_search_audiobooks` | Trigram literal/keyword search; hits are labelled **"ranked by trigram match"** (NOT a similarity %, which would mislead on a literal hit). A chunk matches when it is trigram-similar to the query (pg_trgm `%`) **or** contains it as a substring once both are folded by `search_fold` (migration 30): case, punctuation and apostrophes are ignored, so `blood as I was saying` finds `blood, as I was saying.` and `OBrien` finds `O’Brien`; letters and digits are Unicode's whatever the cluster locale (`ZOË` finds `zoë`); a query that folds to nothing (punctuation only) matches nothing, and `%`, `_` and `\` are punctuation like any other (word separators, never wildcards: `bl__d` finds `bl-d`). Ranked by `similarity(text, query)`; the returned text is the stored chunk text, never the folded form. Whole library by default; `book` scopes it. `snippet?` returns an excerpt **centred on the match**, located the same folded way. | `query` (required), `book?`, `limit?` (10), `snippet?` (max chars; floored to 80) |
 | `show_passages` | The same search shown to a **person**: hits grouped by book, for the passages app (§2.2.2). `by=meaning` runs the semantic search (threshold 0.3), `by=words` the trigram one. Read-only. Its own tool, not an app on the search tools, because those are called many times while a model looks around and would open the app each time. Stops itself after 25 s with an error that suggests naming one book, so an app gets an answer before its host gives up on the call. | `query` (required), `by?` (`meaning` default, `words`), `book?`, `limit?` (10, at most 20) |
+| `show_transcript` | A transcript for a **person** to read, opened at a passage or at a book's start, for the reader app (§2.2.2). It returns **chunks** (the text search returns, corrections included): the one it opens at with one on either side, then two per page through `after` / `before`. Paging carries on into the book's next or previous audio file. No call reads a whole track, and it stops itself after 25 s like `show_passages`. Read-only. Its own tool, because `get_transcript` and `get_chunk_context` are how a model reads, many calls at a time. | one of: `find?` (exact words, folded as `text_search_audiobooks` folds them; the best hit that contains them is opened), `chunkID?` (a search hit), `book?` (alone: open at its start; with `find`: search only in it), `after?` / `before?` (a chunk ID) |
 | `get_transcript` | Read a track's full transcript (paginated — `raw_text` can be 600k+ chars). When the track has reviewed corrections it serves the **corrected** text — the chunk projection search returns — as **chunks** with their time ranges and no word timestamps (`corrected: true`); otherwise the ASR record as timestamped **segments** (`corrected: false`). Multi-track book → returns a track chooser to pick a `trackID`. Per-word timestamps are **hidden by default**; `includeWordTimestamps=true` returns the ASR segments with each segment's `words[]` (word/start/end, plus score/speaker when present) for "exactly when was X said" queries — always the uncorrected text, flagged in `note` when corrections exist. | `book?` or `trackID?` (one required), `offset?` (0), `limit?` (50 segments; 10 chunks, max 25, in corrected mode), `includeWordTimestamps?` (false) |
 | `get_chunk_context` | Surrounding **chunks** around a chunk. `chunkID` is the **UUID** in a search hit's `ID` field. | `chunkID` (required, the search-hit UUID), `contextWindow?` (**default 1** → ~3 chunks; clamped to 0–50 to bound the response size) |
 | `list_transcript_corrections` | Read-only review **worklist** (§2.17): each row is a finding with pristine chunk context, an anchor-resolution status, and its legal next actions (`allowedActions`). Defaults to the undecided (`proposed`) queue. | `state?` (comma-separated patch states, or `all`/`any`; default `proposed`), `book?`, `path?`, `id?` (a single finding), `min_confidence?` (0), `limit?` (20, capped 200), `offset?` (0) |
@@ -2636,6 +2637,13 @@ time in the audio file when an earlier file of the book has no known length.
 `position` (0–1 through the book) is omitted until every file's length is known.
 `similarity` is set for `by=meaning` only: a word hit's rank is a trigram score.
 `preview` is an excerpt around the matched words (`by=words`).
+`show_transcript` → `{ title?, author?, find?, openAt?, chunks[], before, after,
+note? }`: consecutive chunks of one book, each `{ chunkID, text, place, section?
+}`. `place` is worded as in `show_passages` and `section` is the chapter in it.
+`openAt` is the chunk it opened at, omitted at a book's start and when paging.
+`before` and `after` are `{ more, note? }`: whether the text goes on, or a note
+saying why not (the book ends, or the neighbouring audio file has no text yet).
+Words that occur nowhere give an empty `chunks[]` and a `note`, not an error.
 `show_library` → `{ author?, series?, total, offset, books[] }`, each book `{
 dir, title, author?, ref, series?, seconds?, files, done, failed? }`. `title` has
 no catalogue id; `ref` is what to pass as another tool's `book` argument, the
@@ -2739,6 +2747,7 @@ extension ignore both; the tool's text and structured content stand alone.
 | App | Opened by | Calls |
 |-----|-----------|-------|
 | `ui://earmark/passages` | `show_passages` | `show_passages` (try again), `get_chunk_context` (read around a passage) |
+| `ui://earmark/reader` | `show_transcript` | `show_transcript` (try again, earlier and later text) |
 | `ui://earmark/library` | `show_library` | `show_library` (try again, and on opening the whole library as it is now, page by page) |
 
 The pages are built from `views/` and embedded in the binary. They load nothing

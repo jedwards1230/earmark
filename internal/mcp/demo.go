@@ -4,6 +4,8 @@ import (
 	"cmp"
 	"context"
 	"os"
+	"path"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -66,9 +68,14 @@ func (demoDB) Ping(context.Context) error { return nil }
 // TextSearchInBook returns synthetic per-book search hits so the book-detail
 // search box is exercisable with no database: two matching chunk rows within
 // the given dir (timestamps inline). An empty query yields nothing.
-func (demoDB) TextSearchInBook(_ context.Context, dir, query string, _ int) ([]db.SearchResultWithMetadata, error) {
+func (d demoDB) TextSearchInBook(ctx context.Context, dir, query string, limit int) ([]db.SearchResultWithMetadata, error) {
 	if strings.TrimSpace(query) == "" {
 		return nil, nil
+	}
+	if demoPassageTracks(dir) != nil { // a book with demo text to search
+		hits, err := d.TextSearch(ctx, query, len(demoPassageHits)+len(demoReading))
+		hits = slices.DeleteFunc(hits, func(r db.SearchResultWithMetadata) bool { return path.Dir(r.FilePath) != dir })
+		return hits[:min(limit, len(hits))], err
 	}
 	return []db.SearchResultWithMetadata{
 		{ID: "s1", FilePath: dir + "/01.m4b", ChunkIndex: 3, StartSec: 182.4, EndSec: 271.0,

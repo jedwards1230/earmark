@@ -74,6 +74,7 @@ Streamable-HTTP MCP server on `:8081/mcp`. Status dashboard (htmx, auto-refresh)
 | `semantic_search_audiobooks` | Vector cosine similarity search (HNSW or exact scoped). Optional `book` scope, `snippet` excerpt. |
 | `text_search_audiobooks` | Trigram keyword search (`pg_trgm`). Hits labelled "ranked by trigram match". |
 | `show_passages` | Search hits grouped by book, shown to the user in an MCP App (CONTRACT §2.2.2). |
+| `show_transcript` | A transcript opened at a passage for the user to read on from, in an MCP App. |
 | `get_transcript` | A track's transcript, paginated: corrected chunks when it has reviewed corrections, else timestamped ASR segments (`corrected` says which). |
 | `get_chunk_context` | Neighbouring chunks around a chunk UUID. |
 
