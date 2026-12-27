@@ -1,6 +1,6 @@
 # MCP Server
 
-Streamable-HTTP MCP server for earmark. Serves 9 tools on `:8081/mcp` — 7
+Streamable-HTTP MCP server for earmark. Serves 10 tools on `:8081/mcp` — 8
 read-only plus 2 that write (the correction-review human gate, CONTRACT §2.17)
 — plus an htmx dashboard. **Home (`/`) is the Library page**; the **Pipeline ops
 page** (`/pipeline`) carries the auto-refreshing status fragment — counts,
@@ -65,16 +65,19 @@ each book to its `#book-findings` section.
 - `types.go` — shared result formatters
 - `passages.go` — `show_passages`: groups hits by book and places them on the
   book's own clock; `bookTitle` is the one title cleaner for the apps
+- `reader.go` — `show_transcript`: chunks of one book to read on through, across
+  its audio files
 - `apps.go` — the MCP Apps list, their `ui://earmark/<app>` resources and the
   `_meta` that links a tool to one (CONTRACT §2.2.2)
 - `views/` — the built pages, embedded; the source is `views/` at the repo root
 - `demo.go` — in-memory fixture for `--demo` mode; `demo_passages.go` is its
-  public-domain search library
+  public-domain search library, `demo_reading.go` the text to read on through
+  and `demo_classics.go` the `classics` scenario's library
 - `*_test.go` — test coverage
 
 ## Tools
 
-There are **9 tools** — **7 read-only** and **2 write** (`decide_transcript_correction`,
+There are **10 tools** — **8 read-only** and **2 write** (`decide_transcript_correction`,
 `create_transcript_correction`; CONTRACT §2.17). The legacy `browse_audiobook_library`
 tool has been removed — `list_books format=tree` covers that use case.
 
@@ -135,6 +138,20 @@ the database reports a trigram rank (about 0.05 on an exact match) in that field
 | `by` | `meaning` | `meaning` (semantic, threshold 0.3) or `words` (trigram) |
 | `book` | — | same resolution as semantic search |
 | `limit` | 10 | at most 20 |
+
+### `show_transcript`
+
+A transcript for a person, opened in the `reader` app at a passage (`find` or
+`chunkID`) or at a book's start (`book`). It pages by chunk, not by segment, so
+what is read is the same corrected text the hit quoted, and `after` / `before`
+carry on across the book's audio files (`db.EdgeChunkID`).
+
+| Param | Notes |
+|-------|-------|
+| `find` | exact words; near misses of the trigram search are not opened |
+| `chunkID` | a hit's ID; takes precedence over `book` |
+| `book` | same resolution as semantic search |
+| `after`, `before` | a chunk ID: two more chunks in that direction |
 
 ### `get_transcript`
 

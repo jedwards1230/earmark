@@ -309,6 +309,21 @@ func NewMCPServer(database DBInterface, cfg *config.Config) *MCPServer {
 		Meta:         passagesApp.meta(),
 	}, handlers.handleShowPassages)
 
+	// Add show_transcript tool — a transcript shown to the user as an app.
+	mcpServer.AddTool(&mcp.Tool{
+		Name:  "show_transcript",
+		Title: "Show transcript",
+		Description: "Open a book's transcript for the user to read, in a panel where they can read on in either " +
+			"direction. Use it once, when the user wants to READ from some point; to read text yourself, use " +
+			"get_transcript or get_chunk_context, which show nothing. Say where to open it: `find` (exact words, " +
+			"best with `book`), `chunkID` (a search hit) or just `book` (its start). For a passage described in " +
+			"other words, find its chunk with semantic_search_audiobooks first. The user sees the text, so don't repeat it.",
+		Annotations:  annotations,
+		InputSchema:  showTranscriptSchema(),
+		OutputSchema: outputSchemaFor[ReaderOutput](),
+		Meta:         readerApp.meta(),
+	}, handlers.handleShowTranscript)
+
 	// Add list_books tool — the library inventory.
 	mcpServer.AddTool(&mcp.Tool{
 		Name: "list_books",

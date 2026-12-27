@@ -152,9 +152,10 @@ earmark's LiteLLM key allowlist — Judge DEGRADED, "every call 403s") or
 `recipe-changed` (the judge model was switched after its newest answer — "no
 calls since the model changed", not DEGRADED), or `model-settings` (runtime
 model settings, CONTRACT §2.20: Judge on a db-set model with "source db · set
-by cli:justin", Decide ✗ FAILING on an invalid row whose endpoint is gone), or
+by cli:justin", Decide ✗ FAILING on an invalid row whose endpoint is gone),
 `search-flaky` (the first MCP search after the start fails, later ones work: an
-app's error and retry). On the
+app's error and retry), or `classics` (a library of public-domain titles, for
+the MCP Apps and screenshots of them). On the
 Models page (`/servers`) the scenarios cover every role state: `active`
 HEALTHY (Decide with 1,169 decided by jev-1.13.0 and 20 by clef:27b, Scan), `failed` Judge and Decide
 FAILING, `stale` DEGRADED (Decide answered by a fallback), `idle` Judge/Embeddings HEALTHY · idle
@@ -195,12 +196,15 @@ Then verify with the **Playwright MCP** server (declared in both `.mcp.json` and
 - Save screenshots under `.playwright-mcp/` (gitignored) so they are not
   committed.
 
-**MCP Apps** ([`views/`](views/README.md)): the demo server also answers
-`show_passages` from a small public-domain library
+**MCP Apps** ([`views/`](views/README.md)): the demo server also answers the
+tools that open an app from a small public-domain library
 (`internal/mcp/demo_passages.go`), with `empty` and `search-flaky` for the other
-states. Open it in an MCP Apps host, e.g. `basic-host` from the ext-apps
-repository, pointed at `http://localhost:9876/mcp`. After any change under
-`views/`, run `npm run build` there and commit the rebuilt page.
+states and `classics` for a whole library of such books. `show_transcript`
+(`{"find": "loses his identity"}`) has text to read on through in Moby-Dick, and
+in Frankenstein across two audio files (`internal/mcp/demo_reading.go`). Open it
+in an MCP Apps host, e.g. `basic-host` from the ext-apps repository, pointed at
+`http://localhost:9876/mcp`. After any change under `views/`, run
+`npm run build` there and commit the rebuilt page.
 
 On Claude Code on the web, `.claude/hooks/session-start.sh` installs the firefox
 browser binary so `browser_navigate` works without manual setup; locally, run
