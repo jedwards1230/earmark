@@ -2739,7 +2739,7 @@ extension ignore both; the tool's text and structured content stand alone.
 | App | Opened by | Calls |
 |-----|-----------|-------|
 | `ui://earmark/passages` | `show_passages` | `show_passages` (try again), `get_chunk_context` (read around a passage) |
-| `ui://earmark/library` | `show_library` | `show_library` (try again, the pages after the first) |
+| `ui://earmark/library` | `show_library` | `show_library` (try again, and on opening the whole library as it is now, page by page) |
 
 The pages are built from `views/` and embedded in the binary. They load nothing
 from the network, and they work without forms, storage or pop-ups, which hosts

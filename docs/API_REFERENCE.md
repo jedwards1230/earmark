@@ -52,7 +52,7 @@ Shows the user their library by series, in the **library** app on hosts that sup
 |-----------|------|---------|-------|
 | `author` | string | — | Case-insensitive substring filter, as in `list_books` |
 | `series` | string | — | Case-insensitive substring filter, as in `list_books` |
-| `limit` | integer | 100 | Books per page, at most 500; the app loads the other pages itself |
+| `limit` | integer | 100 | Books per page, at most 500; the app reads the whole library itself, page by page |
 | `offset` | integer | 0 | Pagination offset |
 
 Structured output: `total`, `offset` and `books[]`, each with `title` (no catalogue id), `author`, `ref` (pass it as another tool's `book`), `series[]`, `seconds` (what is transcribed so far), `files`, `done` and `failed`.

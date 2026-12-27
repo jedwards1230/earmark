@@ -6,8 +6,6 @@ export interface Book {
   dir: string;
   title: string;
   author: string;
-  /** What to pass as another tool's `book` argument. */
-  ref: string;
   series: { name: string; sequence: string }[];
   /** Length of the audio files transcribed so far, undefined while unknown. */
   seconds?: number;
@@ -35,7 +33,6 @@ export function parseLibrary(data: unknown): Library | undefined {
         dir: str(b.dir) ?? title,
         title,
         author: str(b.author) ?? "",
-        ref: str(b.ref) ?? title,
         series: (Array.isArray(b.series) ? b.series : [])
           .filter(isRecord)
           .flatMap((s) => (str(s.name) ? [{ name: str(s.name)!, sequence: str(s.sequence) ?? "" }] : [])),
@@ -102,13 +99,14 @@ function fold(s: string): string {
     .trim();
 }
 
-/** "4 h 42 m", "36 h 20 m so far" while files are missing, "" when unknown. */
+/** "4 h 42 min", "36 h 20 min so far" while files are missing, "" when unknown. */
 export function lengthText(b: Book): string {
   if (b.seconds === undefined) return "";
   const minutes = Math.max(1, Math.round(b.seconds / 60));
   const h = Math.floor(minutes / 60);
   const m = minutes % 60;
-  return (h > 0 ? `${h} h ${String(m).padStart(2, "0")} m` : `${m} m`) + (b.done < b.files ? " so far" : "");
+  const text = [h > 0 && `${h} h`, m > 0 && `${m} min`].filter(Boolean).join(" ");
+  return b.done < b.files ? `${text} so far` : text;
 }
 
 /** "7 books, 54 h". The hours are a floor while some length isn't known. */
@@ -144,13 +142,7 @@ export function scopeText(l: Library): string {
 }
 
 /** The messages the two buttons put into the chat. */
-export function searchMessage(b: Book): string {
-  return `I want to search in ${named(b)}. Ask me what to look for.${reference(b)}`;
-}
-
-export function readMessage(b: Book): string {
-  return `Show me the transcript of ${named(b)} from the start.${reference(b)}`;
-}
+export const searchMessage = (b: Book) => `I want to search in ${named(b)}. Ask me what to look for.`;
+export const readMessage = (b: Book) => `Show me the transcript of ${named(b)} from the start.`;
 
 const named = (b: Book) => (b.author ? `${b.title} by ${b.author}` : b.title);
-const reference = (b: Book) => (b.ref === b.title ? "" : `\n\nBook: ${b.ref}`);

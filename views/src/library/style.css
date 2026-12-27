@@ -25,10 +25,6 @@
   margin-top: 6px;
 }
 
-.list {
-  max-height: 430px;
-}
-
 .group + .group {
   border-top: 1px solid var(--line);
 }
@@ -49,7 +45,7 @@
   text-align: left;
 }
 
-.line:hover > :first-child {
+button.line:hover > :first-child {
   text-decoration: underline;
   text-underline-offset: 3px;
 }
@@ -68,6 +64,7 @@
 }
 
 .books .line,
+.books > button.more,
 .details {
   padding-left: calc(var(--pad) + 14px);
 }
@@ -85,6 +82,18 @@
   margin-top: 8px;
 }
 
+/* Each button with its own answer under it. */
+.asks {
+  align-items: flex-start;
+}
+
+.books > button.more {
+  width: 100%;
+  border: 0;
+  border-radius: 0;
+  text-align: left;
+}
+
 .none {
   padding: var(--pad);
 }
@@ -92,15 +101,4 @@
 .rest {
   padding: 9px var(--pad);
   border-top: 1px solid var(--line);
-}
-
-@media (max-width: 520px) {
-  /* Keeps the two buttons on one line at phone width. */
-  .details .row {
-    gap: 6px;
-  }
-
-  .details button {
-    padding-inline: 0.5em;
-  }
 }

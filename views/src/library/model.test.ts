@@ -17,7 +17,6 @@ const book = (title: string, over: Partial<Book> = {}): Book => ({
   dir: `/b/${title}`,
   title,
   author: "",
-  ref: title,
   series: [],
   files: 1,
   done: 1,
@@ -29,7 +28,7 @@ const shape = (books: Book[], filter?: string) =>
   groupBooks(books, filter).map((g) => [g.name, ...g.entries.map((e) => `${e.sequence}|${e.book.title}`)]);
 
 test("reads what show_library returns", () => {
-  const raw = { dir: "/b/emma", title: "Emma", author: "Jane Austen", ref: "[B01]", series: [{ name: "Novels", sequence: "4" }, { x: 1 }], seconds: 60, files: 3, done: 2 };
+  const raw = { dir: "/b/emma", title: "Emma", author: "Jane Austen", series: [{ name: "Novels", sequence: "4" }, { x: 1 }], seconds: 60, files: 3, done: 2 };
   const l = parseLibrary({ total: 40, books: [raw, { author: "no title" }, null] })!;
   assert.deepEqual(l, {
     author: "",
@@ -75,10 +74,10 @@ test("the filter matches title, author or series, whatever the accents and apost
 });
 
 test("lengths, and what is said while some are missing", () => {
-  assert.equal(lengthText(book("a", { seconds: 16920 })), "4 h 42 m");
-  assert.equal(lengthText(book("a", { seconds: 39960 })), "11 h 06 m");
-  assert.equal(lengthText(book("a", { seconds: 1500 })), "25 m");
-  assert.equal(lengthText(book("a", { seconds: 7200, files: 3, done: 1 })), "2 h 00 m so far");
+  assert.equal(lengthText(book("a", { seconds: 16920 })), "4 h 42 min");
+  assert.equal(lengthText(book("a", { seconds: 39960 })), "11 h 6 min");
+  assert.equal(lengthText(book("a", { seconds: 1500 })), "25 min");
+  assert.equal(lengthText(book("a", { seconds: 7200, files: 3, done: 1 })), "2 h so far");
   assert.equal(lengthText(book("a")), "");
 
   const group = (...books: Book[]) => groupText(groupBooks(books)[0]!);
@@ -102,8 +101,8 @@ test("a narrowed library says so", () => {
   assert.equal(loadingText({}), "Opening the library…");
 });
 
-test("the messages name the book, with its exact reference when it has one", () => {
-  const dracula = book("Dracula", { author: "Bram Stoker", ref: "[B05]" });
-  assert.equal(searchMessage(dracula), "I want to search in Dracula by Bram Stoker. Ask me what to look for.\n\nBook: [B05]");
+test("the messages name the book and its author, and nothing a person can't read", () => {
+  const dracula = book("Dracula", { author: "Bram Stoker" });
+  assert.equal(searchMessage(dracula), "I want to search in Dracula by Bram Stoker. Ask me what to look for.");
   assert.equal(readMessage(book("Emma")), "Show me the transcript of Emma from the start.");
 });
