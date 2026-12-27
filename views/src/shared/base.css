@@ -13,6 +13,8 @@
   --muted: var(--color-text-secondary, light-dark(#666660, #a9a89f));
   --line: var(--color-border-primary, light-dark(#e1e0db, #41413c));
   --accent: var(--color-text-info, light-dark(#1d5b79, #86c5e3));
+  --main: var(--color-background-inverse, light-dark(#1f1f1d, #eeede8));
+  --on-main: var(--color-text-inverse, light-dark(#fff, #1f1f1d));
   --fs: 15px;
   --fs-sm: 13px;
   --pad: 14px;
@@ -33,7 +35,12 @@ body {
   font: var(--fs) / 1.5 var(--font-sans, system-ui, -apple-system, "Segoe UI", sans-serif);
 }
 
-/* One column that never outgrows --height: .scroll takes what is left over. */
+/*
+ * One column that never outgrows --height. .scroll takes what is left over, for
+ * the rare case that needs it: show less at first instead ("Show 5 more"). Never
+ * give it overscroll-behavior, which stops the chat around the app from
+ * scrolling.
+ */
 #app {
   display: flex;
   flex-direction: column;
@@ -46,7 +53,6 @@ body {
   position: relative;
   min-height: 0;
   overflow-y: auto;
-  overscroll-behavior: contain;
 }
 
 p {
@@ -71,6 +77,14 @@ button:hover {
 button[aria-disabled="true"] {
   opacity: 0.6;
   cursor: default;
+}
+
+/* The one main action, in the chat's own colours. */
+button.primary {
+  border-color: var(--main);
+  background: var(--main);
+  color: var(--on-main);
+  font-weight: 600;
 }
 
 button.plain {
@@ -126,6 +140,16 @@ button.plain:hover {
   overflow: auto;
   font: inherit;
   white-space: pre-wrap;
+}
+
+.note:empty {
+  display: none;
+}
+
+@media (max-width: 520px) {
+  button {
+    min-height: 44px;
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {

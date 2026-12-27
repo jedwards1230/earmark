@@ -76,7 +76,7 @@
 .closed {
   display: block;
   width: 100%;
-  min-height: 0;
+  min-height: 44px;
   padding: 0;
   border: 0;
   background: none;
@@ -100,12 +100,13 @@
 }
 
 .full {
-  position: relative;
   max-width: 64ch;
-  max-height: 300px;
-  overflow: auto;
   overflow-wrap: anywhere;
   line-height: 1.6;
+}
+
+.full:focus {
+  outline: none;
 }
 
 .full p + p {
@@ -114,6 +115,27 @@
 
 .place {
   margin: 6px 0;
+}
+
+.hit .note {
+  margin-top: 6px;
+}
+
+.more {
+  color: var(--accent);
+}
+
+/* In line with the text above it. */
+.hits > .more {
+  padding-inline: 0;
+}
+
+.scroll > .more {
+  width: 100%;
+  padding-inline: var(--pad);
+  border-top: 1px solid var(--line);
+  border-radius: 0;
+  text-align: left;
 }
 
 .caption {
