@@ -54,3 +54,13 @@ export function reveal(box: HTMLElement, node: HTMLElement): void {
   if (n.top < b.top) box.scrollTop -= b.top - n.top;
   else if (n.bottom > b.bottom) box.scrollTop += Math.min(n.bottom - b.bottom, n.top - b.top);
 }
+
+/** The first max of items, or all of them when that leaves out only one. */
+export function first<T>(items: T[], max: number): T[] {
+  return items.length > max + 1 ? items.slice(0, max) : items;
+}
+
+/** "Show 5 more books", undefined when nothing is left out. */
+export function showMore(n: number, one: string, many: string, onclick: () => void): HTMLElement | undefined {
+  return n > 0 ? el("button", { type: "button", class: "plain more", onclick }, `Show ${n} more ${n === 1 ? one : many}`) : undefined;
+}
