@@ -4,7 +4,7 @@
  */
 import { startApp, type Host } from "../shared/app.ts";
 import { askButton } from "../shared/ask.ts";
-import { el, redraw, reveal } from "../shared/dom.ts";
+import { el, first, redraw, reveal, showMore } from "../shared/dom.ts";
 import {
   askMessage,
   countPassages,
@@ -56,7 +56,7 @@ function draw(root: HTMLElement, data: Passages, host: Host): void {
       list,
       [
         ...books.map(section),
-        showMore(data.books.length - books.length, "book", () => {
+        showMore(data.books.length - books.length, "book", "books", () => {
           allBooks = true;
           update(`book ${books.length}`);
         }),
@@ -85,7 +85,7 @@ function draw(root: HTMLElement, data: Passages, host: Host): void {
           "div",
           { class: "hits" },
           ...passages.map((p) => hit(book, p, key(p))),
-          showMore(book.passages.length - passages.length, "passage", () => {
+          showMore(book.passages.length - passages.length, "passage", "passages", () => {
             if (!alone) unfolded.add(book);
             alone = false;
             const added = book.passages.find((p) => !passages.includes(p));
@@ -141,15 +141,6 @@ function draw(root: HTMLElement, data: Passages, host: Host): void {
     root.append(el("p", { class: "caption muted sm" }, "Marks show where in the book each passage falls."));
   }
   update();
-}
-
-/** The first max of items, or all of them when that leaves out only one. */
-function first<T>(items: T[], max: number): T[] {
-  return items.length > max + 1 ? items.slice(0, max) : items;
-}
-
-function showMore(n: number, what: string, onclick: () => void): HTMLElement | undefined {
-  return n > 0 ? el("button", { type: "button", class: "plain more", onclick }, `Show ${n} more ${what}${n === 1 ? "" : "s"}`) : undefined;
 }
 
 /** Where the passages sit in the book, its start on the left. */

@@ -121,21 +121,9 @@
   margin-top: 6px;
 }
 
-.more {
-  color: var(--accent);
-}
-
 /* In line with the text above it. */
-.hits > .more {
+.hits > button.more {
   padding-inline: 0;
-}
-
-.scroll > .more {
-  width: 100%;
-  padding-inline: var(--pad);
-  border-top: 1px solid var(--line);
-  border-radius: 0;
-  text-align: left;
 }
 
 .caption {
