@@ -1,0 +1,70 @@
+.top {
+  padding: 10px var(--pad);
+  border-bottom: 1px solid var(--line);
+}
+
+.top b {
+  font-weight: 600;
+}
+
+/* Added text is placed by hand, see "Load earlier text". */
+.page {
+  max-height: 430px;
+  padding: 0 var(--pad);
+  overflow-anchor: none;
+}
+
+.page:focus-visible {
+  outline-offset: -2px;
+}
+
+.text,
+.more {
+  max-width: 62ch;
+  margin-inline: auto;
+  font-size: 17px;
+}
+
+.text {
+  line-height: 1.65;
+  overflow-wrap: anywhere;
+}
+
+.text p {
+  margin-bottom: 0.9em;
+}
+
+.text mark {
+  padding: 1px 2px;
+  border-radius: 3px;
+  background: light-dark(#ffe08a, #6b5410);
+  color: inherit;
+}
+
+.text .part {
+  margin-top: 1.4em;
+  padding-top: 0.6em;
+  border-top: 1px solid var(--line);
+}
+
+.more {
+  padding: 12px 0;
+}
+
+.more button {
+  width: 100%;
+  font-size: var(--fs);
+}
+
+.more p {
+  font-size: var(--fs-sm);
+}
+
+.more button + p:not(:empty) {
+  margin-top: 6px;
+}
+
+.foot {
+  padding: 10px var(--pad);
+  border-top: 1px solid var(--line);
+}

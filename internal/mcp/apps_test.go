@@ -3,6 +3,7 @@ package mcp
 import (
 	"context"
 	"encoding/json"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
@@ -33,8 +34,12 @@ func TestAppsAreLinkedAndServed(t *testing.T) {
 			}
 		}
 	}
-	if len(linked) != 1 || linked["show_passages"] != "ui://earmark/passages" {
-		t.Errorf("tools linked to an app = %v, want only show_passages → ui://earmark/passages", linked)
+	want := map[string]string{
+		"show_passages":   "ui://earmark/passages",
+		"show_transcript": "ui://earmark/reader",
+	}
+	if !maps.Equal(linked, want) {
+		t.Errorf("tools linked to an app = %v, want %v", linked, want)
 	}
 
 	resources, err := session.ListResources(ctx, nil)

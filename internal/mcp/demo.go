@@ -4,6 +4,8 @@ import (
 	"cmp"
 	"context"
 	"os"
+	"path"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -45,6 +47,8 @@ func doneRatio(b db.BookSummary) float64 {
 //	batch-analyze    — `earmark batch` Phase B: phase=analyze, run_limit=0,
 //	                   tracks held pending for the next batch, eval on the GPU
 //	                   → "ANALYZING" state line + "held" run budget
+//	classics         — like active, with a library of public-domain titles
+//	                   (demo_classics.go), for the MCP Apps
 //	snapshot-error   — like active, but the Models page's aggregate snapshot
 //	                   fails → "counts unavailable" (the fragment stays 200)
 //
@@ -64,9 +68,14 @@ func (demoDB) Ping(context.Context) error { return nil }
 // TextSearchInBook returns synthetic per-book search hits so the book-detail
 // search box is exercisable with no database: two matching chunk rows within
 // the given dir (timestamps inline). An empty query yields nothing.
-func (demoDB) TextSearchInBook(_ context.Context, dir, query string, _ int) ([]db.SearchResultWithMetadata, error) {
+func (d demoDB) TextSearchInBook(ctx context.Context, dir, query string, limit int) ([]db.SearchResultWithMetadata, error) {
 	if strings.TrimSpace(query) == "" {
 		return nil, nil
+	}
+	if demoPassageTracks(dir) != nil { // a book with demo text to search
+		hits, err := d.TextSearch(ctx, query, len(demoPassageHits)+len(demoReading))
+		hits = slices.DeleteFunc(hits, func(r db.SearchResultWithMetadata) bool { return path.Dir(r.FilePath) != dir })
+		return hits[:min(limit, len(hits))], err
 	}
 	return []db.SearchResultWithMetadata{
 		{ID: "s1", FilePath: dir + "/01.m4b", ChunkIndex: 3, StartSec: 182.4, EndSec: 271.0,
@@ -943,7 +952,7 @@ func (d demoDB) GetBookSummaries(_ context.Context, f db.BookFilter) ([]db.BookS
 	if d.scenario == "empty" {
 		return nil, 0, nil
 	}
-	books := demoBooks()
+	books := d.demoBooks()
 	filtered := books[:0:0]
 	for _, b := range books {
 		if f.Query != "" {
@@ -1039,7 +1048,7 @@ func (d demoDB) GetLibraryTotals(_ context.Context, query string) (db.LibraryTot
 		return db.LibraryTotals{}, nil
 	}
 	var t db.LibraryTotals
-	for _, b := range demoBooks() {
+	for _, b := range d.demoBooks() {
 		if query != "" {
 			hay := strings.ToLower(b.Dir + " " + b.SamplePath)
 			if !strings.Contains(hay, strings.ToLower(query)) {
@@ -1066,7 +1075,7 @@ func (d demoDB) GetBookTracks(_ context.Context, dir string) ([]db.RecentJob, er
 	}
 	now := time.Now()
 	var out []db.RecentJob
-	for _, b := range demoBooks() {
+	for _, b := range d.demoBooks() {
 		if b.Dir != dir {
 			continue
 		}
@@ -1244,7 +1253,7 @@ func renumber(p string, n int) string {
 // StartDemoDashboard starts the HTTP transport (status dashboard + /mcp +
 // /health + /readyz) backed by synthetic data, with no database connection.
 // Intended for local UI iteration and AI-agent visual verification only.
-// Set DEMO_SCENARIO=empty|stale|failed|active|multibackend|winddown|idle|batch-analyze|snapshot-error|gateway-allowlist|gateway-keyinfo|recipe-changed|model-settings|search-flaky
+// Set DEMO_SCENARIO=empty|stale|failed|active|multibackend|winddown|idle|batch-analyze|snapshot-error|gateway-allowlist|gateway-keyinfo|recipe-changed|model-settings|search-flaky|classics
 // to render a state.
 func StartDemoDashboard(addr string) error {
 	if addr == "" {
