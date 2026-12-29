@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	neturl "net/url"
 	"os"
 	"regexp"
@@ -1022,7 +1023,20 @@ func (c *Config) loadMCPJWT() error {
 	if issuer != audiences || issuer != jwks {
 		return errors.New("MCP_JWT_ISSUER, MCP_JWT_AUDIENCES and MCP_JWT_JWKS_URL must be set together")
 	}
+	if !jwks {
+		return nil
+	}
+	// Whoever serves the keys decides who a person is, so not over plain http.
+	u, err := neturl.Parse(c.MCPJWTJWKSURL)
+	if err != nil || u.Host == "" || (u.Scheme != "https" && (u.Scheme != "http" || !isLoopback(u.Hostname()))) {
+		return errors.New("MCP_JWT_JWKS_URL must be an https URL (http only on this machine)")
+	}
 	return nil
+}
+
+func isLoopback(host string) bool {
+	ip := net.ParseIP(host)
+	return host == "localhost" || ip != nil && ip.IsLoopback()
 }
 
 // PrintEnvVars logs the current configuration at DEBUG level.

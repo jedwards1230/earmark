@@ -165,14 +165,18 @@ func TestLoadConfig_MCPJWT(t *testing.T) {
 	for _, tc := range []struct {
 		name, issuer, audiences, jwks string
 		want                          []string
-		wantErr                       bool
+		wantErr                       string
 	}{
 		{name: "unset"},
+		{name: "plain http keys", issuer: issuer, audiences: "a", jwks: "http://sso.example.com/certs", wantErr: "must be an https URL"},
+		{name: "localhost lookalike", issuer: issuer, audiences: "a", jwks: "http://localhost.example.com/certs", wantErr: "must be an https URL"},
+		{name: "keys without a host", issuer: issuer, audiences: "a", jwks: "https:/certs", wantErr: "must be an https URL"},
+		{name: "local http keys", issuer: issuer, audiences: "a", jwks: "http://127.0.0.1:8080/certs", want: []string{"a"}},
 		{name: "all", issuer: issuer, audiences: "https://a.example.com/x, https://b.example.com/x,", jwks: jwks,
 			want: []string{"https://a.example.com/x", "https://b.example.com/x"}},
-		{name: "no audience", issuer: issuer, audiences: " , ", jwks: jwks, wantErr: true},
-		{name: "no issuer", audiences: "a", jwks: jwks, wantErr: true},
-		{name: "no jwks", issuer: issuer, audiences: "a", wantErr: true},
+		{name: "no audience", issuer: issuer, audiences: " , ", jwks: jwks, wantErr: "must be set together"},
+		{name: "no issuer", audiences: "a", jwks: jwks, wantErr: "must be set together"},
+		{name: "no jwks", issuer: issuer, audiences: "a", wantErr: "must be set together"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			clearContractEnvVars(t)
@@ -181,8 +185,8 @@ func TestLoadConfig_MCPJWT(t *testing.T) {
 			t.Setenv("MCP_JWT_AUDIENCES", tc.audiences)
 			t.Setenv("MCP_JWT_JWKS_URL", tc.jwks)
 			cfg, err := LoadConfig()
-			if tc.wantErr {
-				require.ErrorContains(t, err, "MCP_JWT_AUDIENCES")
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
 				return
 			}
 			require.NoError(t, err)

@@ -759,7 +759,7 @@ func formatCorrectionList(out ListCorrectionsOutput) string {
 func formatDecision(out DecideCorrectionOutput) string {
 	var b strings.Builder
 	if out.DecidedBy != "" {
-		fmt.Fprintf(&b, "Correction %s: %s (%s → %s), recorded as %s.\n",
+		fmt.Fprintf(&b, "Correction %s: %s (%s → %s), recorded as %q.\n",
 			out.ID, out.Action, out.From, out.To, out.DecidedBy)
 	} else {
 		fmt.Fprintf(&b, "Correction %s: %s (%s → %s). Returning a finding to the queue is not "+
@@ -784,7 +784,7 @@ func formatCreate(out CreateCorrectionOutput) string {
 	if out.DryRun {
 		b.WriteString("Dry run — nothing was written.\n")
 	} else {
-		fmt.Fprintf(&b, "Recorded correction %s (%s, state %s, by %s).\n",
+		fmt.Fprintf(&b, "Recorded correction %s (%s, state %s, by %q).\n",
 			out.ID, out.Origin, out.State, out.DecidedBy)
 	}
 	fmt.Fprintf(&b, "%s chunk %d (%s)\n", out.FilePath, out.ChunkIndex, out.ChunkID)
