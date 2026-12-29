@@ -23,6 +23,7 @@ func clearContractEnvVars(t *testing.T) {
 		"EVAL_GATES_EMBED", "EVAL_IN_PIPELINE",
 		"EVAL_CHAT_BASE_URL", "EVAL_CHAT_MODEL", "MODELS_FILE",
 		"RUNNER_FOLLOW_SERVER_VERSION",
+		"MCP_JWT_ISSUER", "MCP_JWT_AUDIENCES", "MCP_JWT_JWKS_URL", "MCP_GATEWAY_TOKEN",
 	}
 	for _, k := range vars {
 		t.Setenv(k, "") // t.Setenv restores on cleanup
@@ -158,6 +159,42 @@ func TestLoadConfig_InvalidStaleJobTimeout(t *testing.T) {
 // TestLoadConfig_MCPToolTimeout covers MCP_TOOL_TIMEOUT: the 60s default, an
 // override, and the fail-closed cases — a zero or negative value would mean an
 // unbounded tool call, so it is fatal rather than read as "disabled".
+// TestLoadConfig_MCPJWT: the three variables come together or not at all.
+func TestLoadConfig_MCPJWT(t *testing.T) {
+	const issuer, jwks = "https://sso.example.com/realms/test", "https://sso.example.com/certs"
+	for _, tc := range []struct {
+		name, issuer, audiences, jwks string
+		want                          []string
+		wantErr                       string
+	}{
+		{name: "unset"},
+		{name: "plain http keys", issuer: issuer, audiences: "a", jwks: "http://sso.example.com/certs", wantErr: "must be an https URL"},
+		{name: "localhost lookalike", issuer: issuer, audiences: "a", jwks: "http://localhost.example.com/certs", wantErr: "must be an https URL"},
+		{name: "keys without a host", issuer: issuer, audiences: "a", jwks: "https:/certs", wantErr: "must be an https URL"},
+		{name: "local http keys", issuer: issuer, audiences: "a", jwks: "http://127.0.0.1:8080/certs", want: []string{"a"}},
+		{name: "all", issuer: issuer, audiences: "https://a.example.com/x, https://b.example.com/x,", jwks: jwks,
+			want: []string{"https://a.example.com/x", "https://b.example.com/x"}},
+		{name: "no audience", issuer: issuer, audiences: " , ", jwks: jwks, wantErr: "must be set together"},
+		{name: "no issuer", audiences: "a", jwks: jwks, wantErr: "must be set together"},
+		{name: "no jwks", issuer: issuer, audiences: "a", wantErr: "must be set together"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clearContractEnvVars(t)
+			t.Setenv("DATABASE_URL", "postgres://u:p@h:5432/db")
+			t.Setenv("MCP_JWT_ISSUER", tc.issuer)
+			t.Setenv("MCP_JWT_AUDIENCES", tc.audiences)
+			t.Setenv("MCP_JWT_JWKS_URL", tc.jwks)
+			cfg, err := LoadConfig()
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, cfg.MCPJWTAudiences)
+		})
+	}
+}
+
 func TestLoadConfig_MCPToolTimeout(t *testing.T) {
 	cases := []struct {
 		name    string

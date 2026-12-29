@@ -2560,18 +2560,11 @@ guard rather than being silently idempotent, and `create_transcript_correction`
 genuinely creates a new row on each call, so neither tool could honestly claim
 otherwise.
 
-**Open question: MCP writes carry no bearer token.** Unlike the §2.12 control
-API, which fails closed (`503`) on a mutating call with no
-`Authorization: Bearer <CONTROL_API_TOKEN>`, the MCP tool-call transport has no
-equivalent per-call credential — any client that can reach `/mcp` can call
-`decide_transcript_correction` or `create_transcript_correction`. As it stands
-this is judged acceptable, not settled, on three grounds: the MCP HTTP transport
-is meant for a trusted network only (the same posture as the dashboard and the control API); no write
-here deletes anything or touches transcript provenance; and every decision is
-reversible by construction (a state flip has an inverse, and a finding — human-
-or judge-authored — is never deleted). Per-call authorization for MCP writes (a
-bearer token, an MCP-host-level allowlist, or similar) remains an **open
-question**, not a decision this contract has made.
+**Who may write, and who wrote.** Any client that can reach `/mcp` can call the
+two write tools: the transport is meant for a trusted network, no write deletes
+anything or touches transcript provenance, and every decision can be reversed.
+Each write is attributed to its caller (§2.2.3), and a caller whose identity
+fails its check is refused.
 
 **Chunks vs segments** — two granularities of the same text, surfaced by
 different tools: a **chunk** is the embedding/search unit (~hundreds per book; a
@@ -2594,8 +2587,8 @@ for a track with reviewed corrections, **chunks** of the corrected text.
 | `get_transcript` | Read a track's full transcript (paginated — `raw_text` can be 600k+ chars). When the track has reviewed corrections it serves the **corrected** text — the chunk projection search returns — as **chunks** with their time ranges and no word timestamps (`corrected: true`); otherwise the ASR record as timestamped **segments** (`corrected: false`). Multi-track book → returns a track chooser to pick a `trackID`. Per-word timestamps are **hidden by default**; `includeWordTimestamps=true` returns the ASR segments with each segment's `words[]` (word/start/end, plus score/speaker when present) for "exactly when was X said" queries — always the uncorrected text, flagged in `note` when corrections exist. | `book?` or `trackID?` (one required), `offset?` (0), `limit?` (50 segments; 10 chunks, max 25, in corrected mode), `includeWordTimestamps?` (false) |
 | `get_chunk_context` | Surrounding **chunks** around a chunk. `chunkID` is the **UUID** in a search hit's `ID` field. | `chunkID` (required, the search-hit UUID), `contextWindow?` (**default 1** → ~3 chunks; clamped to 0–50 to bound the response size) |
 | `list_transcript_corrections` | Read-only review **worklist** (§2.17): each row is a finding with pristine chunk context, an anchor-resolution status, and its legal next actions (`allowedActions`). Defaults to the undecided (`proposed`) queue. | `state?` (comma-separated patch states, or `all`/`any`; default `proposed`), `book?`, `path?`, `id?` (a single finding), `min_confidence?` (0), `limit?` (20, capped 200), `offset?` (0) |
-| `decide_transcript_correction` | **Writes.** Accept / reject / revert / reconsider one finding — drives `db.SetPatchState`, validated against `patch.CanTransition` and compare-and-swapped on the expected current state. Accept/revert flag the chunk `embedding_stale`; reject changes no text. An `unanchorable` finding offers no action (only `earmark reanchor` moves it, §2.17). | `id` (required), `action` (required: `accept`\|`reject`\|`revert`\|`reconsider`), `decided_by?` (default `"agent"`, stored `mcp:`-prefixed), `expected_state?` (optional CAS guard) |
-| `create_transcript_correction` | **Writes.** The direct-edit escape hatch: records a correction no model proposed, after passing the same gates an accepted judge patch passes (anchor resolution, chunk-hash verification, overlap refusal). Writes no transcript text; flags the chunk `embedding_stale`. | `chunk_id` (required), `original_text` (required, verbatim span), `correction` (required, non-empty), `occurrence?`, `offset?` (hint only — the stored anchor is always the resolved position), `issue_type?` (default `other`), `decided_by?` (default `"agent"`), `expected_chunk_sha256?`, `dry_run?` (default `false`) |
+| `decide_transcript_correction` | **Writes.** Accept / reject / revert / reconsider one finding — drives `db.SetPatchState`, validated against `patch.CanTransition` and compare-and-swapped on the expected current state. Accept/revert flag the chunk `embedding_stale`; reject changes no text. An `unanchorable` finding offers no action (only `earmark reanchor` moves it, §2.17). | `id` (required), `action` (required: `accept`\|`reject`\|`revert`\|`reconsider`), `expected_state?` (optional CAS guard) |
+| `create_transcript_correction` | **Writes.** The direct-edit escape hatch: records a correction no model proposed, after passing the same gates an accepted judge patch passes (anchor resolution, chunk-hash verification, overlap refusal). Writes no transcript text; flags the chunk `embedding_stale`. | `chunk_id` (required), `original_text` (required, verbatim span), `correction` (required, non-empty), `occurrence?`, `offset?` (hint only — the stored anchor is always the resolved position), `issue_type?` (default `other`), `expected_chunk_sha256?`, `dry_run?` (default `false`) |
 
 **Structured output**: every tool advertises an `outputSchema` and returns
 `structuredContent` (machine-readable) **in addition to** the existing
@@ -2754,6 +2747,38 @@ The pages are built from `views/` and embedded in the binary. They load nothing
 from the network, and they work without forms, storage or pop-ups, which hosts
 may block. `MCP_VIEWS_DIR` (§2.4) serves them from disk during development.
 
+#### 2.2.3 Who made an MCP write
+
+`decide_transcript_correction` and `create_transcript_correction` record who
+called them in `transcript_findings.decided_by` and in `finding_events.actor`,
+which the audit endpoint serves (§2.12.2). The name comes from the HTTP request.
+**No tool argument can set it**: the model fills in the arguments, so neither
+tool has one, and a `decided_by` sent by an older client is ignored.
+
+| Caller | Recorded as | Believed because |
+|---|---|---|
+| A person | `mcp:person:<sub>[:<name>]` | `X-JWT-Assertion` holds their token, and its ES256 signature, issuer, audience and expiry check out |
+| An agent | `mcp:agent:<name>` | `X-Agw-Agent` holds the name, beside `Authorization: Bearer <MCP_GATEWAY_TOKEN>` |
+| Anyone else | `mcp:unidentified` | no identity on the request, or of a kind this server isn't configured to check |
+
+- `<sub>` is the stable id, URL-escaped so it never contains `:`. `<name>` is
+  for reading only: the verified email, else the username, as it was that day.
+- An identity that is **present but fails its check refuses the write**
+  (`isError`, nothing recorded). So do two identities on one request. The cause
+  goes to the log, never the token.
+- Only the two write tools look at the identity (a `dry_run` included). Search
+  and reading never do, so they work when the sign-in service is down. Its keys
+  are fetched on the first signed-in write, cached, and fetched again only for an
+  unknown key id.
+- With nothing configured, the headers are ignored and writes work as before.
+- The MCP gateway must set each header itself and strip the caller's copy. It must
+  send `MCP_GATEWAY_TOKEN` only where it names an agent.
+- Rows written before this section existed hold `mcp:<text>`, where the text was
+  whatever the caller claimed. Read nothing into it, even if it looks like one of
+  the forms above. `finding_events.created_at` dates a row.
+- All three forms keep the `mcp:` prefix, so readers that count `mcp:` as a
+  reviewer's decision (§2.15, §2.19 `--calibrate`) count agents too, as before.
+
 ### 2.3 Embeddings
 
 | Property | Value |
@@ -2828,6 +2853,8 @@ All env var names are fixed. No synonyms, no alternatives.
 | `LIBRARY_COLLECTIONS` | no | JSON array describing each library root's shape, for the dashboard's author/title labels (see below). Empty → generic fallback. |
 | `CONTROL_API_TOKEN` | no | Bearer token required on the mutating control-API endpoints (§2.7). Empty → those endpoints fail closed (`503`); read endpoints are always open. |
 | `RUNNER_API_TOKEN` | no | Bearer token required on **every** ASR runner API route (`/api/v1/asr/*`, §2.12.3) — the runner's job protocol (and the gpu-arbiter gate's compatibility `resume`) over HTTP. A separate secret from `CONTROL_API_TOKEN`; neither opens the other's routes, and `earmark mcp` **refuses to start** when both are set to the same value (the error names the two variables, never the value). Empty → every runner route fails closed (`503`) and the runner cannot run. Read by `earmark mcp` (chart: `secrets.runnerApiToken`). |
+| `MCP_JWT_ISSUER` / `MCP_JWT_AUDIENCES` / `MCP_JWT_JWKS_URL` | no | How `earmark mcp` checks a signed-in person's token on an MCP write (§2.2.3): the exact `iss`, a comma-separated list of accepted `aud` values (one match is enough), and the `https` URL of the signing keys (`http` only for a loopback host). All three or none; a partial set is **fatal** at startup. None → people are recorded as `mcp:unidentified`. Chart: `mcp.jwt`. |
+| `MCP_GATEWAY_TOKEN` | no | The token the MCP gateway presents to vouch for an agent's name (§2.2.3). Must differ from `CONTROL_API_TOKEN` and `RUNNER_API_TOKEN` (refuses to start otherwise). Empty → agents are recorded as `mcp:unidentified`. Chart: `secrets.mcpGatewayToken`. |
 | `RUNNER_FOLLOW_SERVER_VERSION` | no | `false`. When `true`, `earmark mcp` (HTTP transport only) makes **its own release tag** the runner's desired version: at startup and every 60 s it writes `desired_runner_version = v<X.Y.Z>`, `desired_runner_version_source = 'follow'`, `runner_update_state = 'requested'` into `runner_control`, so a release deployed to the cluster updates the runner with no runner-host re-pin (§1.4 "Following the server version"). Only a release build follows: a version that is not `X.Y.Z` / `vX.Y.Z` (a `dev` or dirty build) writes nothing. An operator request (`POST /api/v1/runner/update`, the dashboard) always wins until it is cleared. **Enable only once every `earmark mcp` replica runs a release ≥ the one that added it** (§1.4 "Following the server version", "Rollout"). Accepts `strconv.ParseBool` values; anything else is **fatal** at startup. Chart: `mcp.runnerFollowServerVersion`. |
 | `EVAL_MAX_FINDINGS_PER_CHUNK` | no | `12`. Cap on findings kept per chunk by the eval judge (highest-confidence retained; the judge over-flags). `<= 0` disables the cap. See §2.15. |
 | `EVAL_REASONING_EFFORT` | no | `auto`. The judge request's `reasoning_effort`, for every judge model. `auto`: `"none"` for local models, omitted when the model id contains `anthropic/`, `openrouter/` or `openai/` (aliases that hide the provider need `omit`); `omit`: never sent; any other value is sent verbatim. A propose model setting's `reasoning_effort` param outranks it. See §2.15. |
@@ -3065,8 +3092,8 @@ guard for all three lists) — the place for per-workload `OTEL_*` (§2.16).
 **Secrets.** The chart creates no Secrets. The DSN comes from an existing
 Secret (`databaseSecret.name`, default `<release>-pg-credentials`, key
 `databaseSecret.key`, default `DATABASE_URL`). Each optional token —
-`secrets.controlApiToken`, `secrets.runnerApiToken`, `secrets.absToken`,
-`secrets.aiApiKey` — is read from `existingSecret` (+ `key`; `aiApiKey` also
+`secrets.controlApiToken`, `secrets.runnerApiToken`, `secrets.mcpGatewayToken`,
+`secrets.absToken`, `secrets.aiApiKey` — is read from `existingSecret` (+ `key`; `aiApiKey` also
 `envName`, default `LITELLM_API_KEY`); an empty `existingSecret` leaves that
 feature off. `config.absURL` requires `secrets.absToken.existingSecret`.
 `extraObjects` (a list of manifests, maps or strings rendered with `tpl`) ships
@@ -5632,7 +5659,7 @@ bulk. It is held to the same gate as a person, plus three guards of its own:
   `revert:jev:<id>` is the undo of that recipe's decisions. Humans keep using
   `SetPatchState`, one finding at a time.
 - **Attribution cannot be forged.** The MCP surface prefixes every attribution
-  with `mcp:` (`attributeDecision`), so no tool caller can pose as a recipe; the
+  with `mcp:` (§2.2.3), so no tool caller can pose as a recipe; the
   transition the bulk write records names the recipe in `recipe_id`, a foreign
   key to `recipes`, so a decision by an unregistered recipe fails.
 - **One guarded statement.** Candidates are locked in id order (concurrent bulk
@@ -5688,7 +5715,7 @@ CREATE TABLE finding_events (
     to_state          TEXT,                    -- transition
     outcome           TEXT,                    -- decision: apply | hold | reject | duplicate (migration 15)
     reason            TEXT,
-    actor             TEXT        NOT NULL,    -- mcp:<who> | jev:<recipe> | revert:jev:<recipe> | cli:<who> | system
+    actor             TEXT        NOT NULL,    -- mcp:<who> (§2.2.3) | jev:<recipe> | revert:jev:<recipe> | cli:<who> | system
     recipe_id         TEXT        REFERENCES recipes,
     p                 FLOAT8,                  -- [0,1]
     evidence          TEXT,                    -- asin_verbatim | exact_repeat | none

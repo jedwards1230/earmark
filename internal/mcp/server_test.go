@@ -555,6 +555,27 @@ func TestStartMCPServiceConfiguration(t *testing.T) {
 	}
 }
 
+// TestCheckAPITokensRefusesSharedGatewayToken: the token that vouches for agent
+// names must be neither of the API tokens, and the error leaks none of them.
+func TestCheckAPITokensRefusesSharedGatewayToken(t *testing.T) {
+	const shared = "same-s3cr3t-value"
+	for name, cfg := range map[string]config.Config{
+		"runner":  {RunnerAPIToken: shared, MCPGatewayToken: shared},
+		"control": {ControlAPIToken: shared, MCPGatewayToken: shared},
+	} {
+		err := checkAPITokens(&cfg)
+		if !errors.Is(err, errSharedGatewayToken) {
+			t.Fatalf("%s: err = %v, want errSharedGatewayToken", name, err)
+		}
+		if strings.Contains(err.Error(), shared) {
+			t.Fatalf("%s: the startup error leaks the token: %q", name, err)
+		}
+	}
+	if err := checkAPITokens(&config.Config{RunnerAPIToken: "a", ControlAPIToken: "b", MCPGatewayToken: "c"}); err != nil {
+		t.Fatalf("distinct tokens refused: %v", err)
+	}
+}
+
 // TestStartMCPServiceRefusesSharedToken: RUNNER_API_TOKEN equal to
 // CONTROL_API_TOKEN refuses to start, with an error naming both variables and
 // neither value. Distinct, one-sided or absent tokens pass the check (and fail

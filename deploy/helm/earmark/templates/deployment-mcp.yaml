@@ -84,6 +84,27 @@ spec:
                   name: {{ . | quote }}
                   key: {{ $.Values.secrets.runnerApiToken.key | quote }}
             {{- end }}
+            {{- with .Values.secrets.mcpGatewayToken.existingSecret }}
+            # Lets the MCP gateway name the agent behind a write, from
+            # secrets.mcpGatewayToken. Absent → agents are recorded as unidentified.
+            - name: MCP_GATEWAY_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ . | quote }}
+                  key: {{ $.Values.secrets.mcpGatewayToken.key | quote }}
+            {{- end }}
+            {{- with .Values.mcp.jwt }}
+            {{- if or .issuer .audiences .jwksUrl }}
+            # Checks the signed-in person's token on an MCP write (CONTRACT §2.2.3).
+            # The app refuses to start on a partial set.
+            - name: MCP_JWT_ISSUER
+              value: {{ .issuer | quote }}
+            - name: MCP_JWT_AUDIENCES
+              value: {{ join "," .audiences | quote }}
+            - name: MCP_JWT_JWKS_URL
+              value: {{ .jwksUrl | quote }}
+            {{- end }}
+            {{- end }}
             {{- if .Values.mcp.runnerFollowServerVersion }}
             # The ASR runner follows this release: the server requests its own
             # tag as the runner's desired version (CONTRACT §1.4).
@@ -92,7 +113,7 @@ spec:
             {{- end }}
             {{- /* extraEnv is additions only — see earmark.extraEnvGuard. The reserved
               names are this block's own env above: keep them in step. */}}
-            {{- include "earmark.extraEnvGuard" (dict "root" . "key" "mcp.extraEnv" "env" .Values.mcp.extraEnv "reserved" (list "MCP_TRANSPORT" "MCP_HTTP_ADDR" "CONTROL_API_TOKEN" "RUNNER_API_TOKEN" "RUNNER_FOLLOW_SERVER_VERSION")) }}
+            {{- include "earmark.extraEnvGuard" (dict "root" . "key" "mcp.extraEnv" "env" .Values.mcp.extraEnv "reserved" (list "MCP_TRANSPORT" "MCP_HTTP_ADDR" "CONTROL_API_TOKEN" "RUNNER_API_TOKEN" "MCP_GATEWAY_TOKEN" "MCP_JWT_ISSUER" "MCP_JWT_AUDIENCES" "MCP_JWT_JWKS_URL" "RUNNER_FOLLOW_SERVER_VERSION")) }}
             {{- with .Values.mcp.extraEnv }}
             {{- toYaml . | nindent 12 }}
             {{- end }}

@@ -181,6 +181,9 @@ type ToolHandlers struct {
 	// user-supplied `book` argument to a canonical book directory and to label the
 	// list_books inventory. Never nil once constructed via NewToolHandlers.
 	meta metaprovider.MetadataProvider
+	// identity names who is calling a write tool (identity.go). nil: nobody is
+	// identified.
+	identity *identityResolver
 }
 
 // NewToolHandlers creates a new ToolHandlers instance. meta may be nil (e.g.

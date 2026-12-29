@@ -5,7 +5,9 @@ package config
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net"
 	neturl "net/url"
 	"os"
 	"regexp"
@@ -587,6 +589,17 @@ type Config struct {
 	// surface. Empty → every runner route fails closed (503).
 	RunnerAPIToken string
 
+	// MCP_JWT_ISSUER, MCP_JWT_AUDIENCES (comma-separated) and MCP_JWT_JWKS_URL —
+	// how to check the signed-in person's token on an MCP write (CONTRACT
+	// §2.2.3). All three or none; none → people are not identified.
+	MCPJWTIssuer    string
+	MCPJWTAudiences []string
+	MCPJWTJWKSURL   string
+
+	// MCP_GATEWAY_TOKEN — bearer token the MCP gateway presents beside an agent
+	// name (CONTRACT §2.2.3). Empty → agents are not identified.
+	MCPGatewayToken string
+
 	// RUNNER_FOLLOW_SERVER_VERSION — when true, `earmark mcp` (HTTP transport)
 	// writes its own release tag as the runner's desired version, so the
 	// runner self-updates to follow the server (internal/runnerfollow, CONTRACT
@@ -693,6 +706,10 @@ func LoadConfig() (*Config, error) {
 	cfg.LibraryCollections = os.Getenv("LIBRARY_COLLECTIONS")
 	cfg.ControlAPIToken = os.Getenv("CONTROL_API_TOKEN")
 	cfg.RunnerAPIToken = os.Getenv("RUNNER_API_TOKEN")
+	cfg.MCPGatewayToken = os.Getenv("MCP_GATEWAY_TOKEN")
+	if err := cfg.loadMCPJWT(); err != nil {
+		return nil, err
+	}
 	// RUNNER_FOLLOW_SERVER_VERSION writes runner_control, so an unreadable
 	// value is fatal rather than silently off (CONTRACT §2.4).
 	if v := strings.TrimSpace(os.Getenv("RUNNER_FOLLOW_SERVER_VERSION")); v != "" {
@@ -992,6 +1009,36 @@ func MaskSecret(secret string) string {
 	return string(out)
 }
 
+// loadMCPJWT reads the MCP_JWT_* variables. A partial set is fatal: read as
+// "off", it would record every signed-in person as unidentified.
+func (c *Config) loadMCPJWT() error {
+	c.MCPJWTIssuer = strings.TrimSpace(os.Getenv("MCP_JWT_ISSUER"))
+	c.MCPJWTJWKSURL = strings.TrimSpace(os.Getenv("MCP_JWT_JWKS_URL"))
+	for _, a := range strings.Split(os.Getenv("MCP_JWT_AUDIENCES"), ",") {
+		if a = strings.TrimSpace(a); a != "" {
+			c.MCPJWTAudiences = append(c.MCPJWTAudiences, a)
+		}
+	}
+	issuer, audiences, jwks := c.MCPJWTIssuer != "", len(c.MCPJWTAudiences) > 0, c.MCPJWTJWKSURL != ""
+	if issuer != audiences || issuer != jwks {
+		return errors.New("MCP_JWT_ISSUER, MCP_JWT_AUDIENCES and MCP_JWT_JWKS_URL must be set together")
+	}
+	if !jwks {
+		return nil
+	}
+	// Whoever serves the keys decides who a person is, so not over plain http.
+	u, err := neturl.Parse(c.MCPJWTJWKSURL)
+	if err != nil || u.Host == "" || (u.Scheme != "https" && (u.Scheme != "http" || !isLoopback(u.Hostname()))) {
+		return errors.New("MCP_JWT_JWKS_URL must be an https URL (http only on this machine)")
+	}
+	return nil
+}
+
+func isLoopback(host string) bool {
+	ip := net.ParseIP(host)
+	return host == "localhost" || ip != nil && ip.IsLoopback()
+}
+
 // PrintEnvVars logs the current configuration at DEBUG level.
 func (c *Config) PrintEnvVars() {
 	logger.Debug("=== Current Configuration ===")
@@ -1006,6 +1053,8 @@ func (c *Config) PrintEnvVars() {
 	logger.Debug("Library Collections", "value", c.LibraryCollections)
 	logger.Debug("Control API Token", "value", MaskSecret(c.ControlAPIToken))
 	logger.Debug("Runner API Token", "value", MaskSecret(c.RunnerAPIToken))
+	logger.Debug("MCP Gateway Token", "value", MaskSecret(c.MCPGatewayToken))
+	logger.Debug("MCP JWT Issuer", "value", c.MCPJWTIssuer)
 	logger.Debug("Runner Follow Server Version", "value", c.RunnerFollowServerVersion)
 	logger.Debug("Stale Job Timeout", "value", c.StaleJobTimeout)
 	logger.Debug("Scan Interval", "value", c.ScanInterval)

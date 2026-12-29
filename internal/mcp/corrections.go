@@ -65,10 +65,6 @@ const correctionContextRunes = 220
 // not resolve and there is no span to centre on.
 const correctionExcerptRunes = 600
 
-// maxDecidedByRunes bounds the attribution string a caller can write into
-// decided_by.
-const maxDecidedByRunes = 200
-
 // CorrectionContext is the pristine text around a correction's span.
 //
 // PRISTINE, never the corrected surface: an anchor resolved against corrected
@@ -251,6 +247,11 @@ func (h *ToolHandlers) handleDecideCorrection(ctx context.Context, req *mcp.Call
 		return errorResult(fmt.Sprintf("invalid arguments: %v", err)), nil
 	}
 
+	by, refused := h.writeActor(ctx, req)
+	if refused != nil {
+		return refused, nil
+	}
+
 	id, err := args.requireString("id")
 	if err != nil {
 		return errorResult(fmt.Sprintf("Missing or invalid id parameter: %v", err)), nil
@@ -292,7 +293,6 @@ func (h *ToolHandlers) handleDecideCorrection(ctx context.Context, req *mcp.Call
 			action, id, from, describeActions(allowedActions(from)))), nil
 	}
 
-	by := attributeDecision(args.getString("decided_by", ""))
 	if err := h.db.SetPatchState(ctx, id, from, to, by); err != nil {
 		switch {
 		case errors.Is(err, db.ErrPatchStateConflict):
@@ -359,6 +359,11 @@ func (h *ToolHandlers) handleCreateCorrection(ctx context.Context, req *mcp.Call
 		return errorResult(fmt.Sprintf("invalid arguments: %v", err)), nil
 	}
 
+	by, refused := h.writeActor(ctx, req)
+	if refused != nil {
+		return refused, nil
+	}
+
 	chunkID, err := args.requireString("chunk_id")
 	if err != nil {
 		return errorResult(fmt.Sprintf("Missing or invalid chunk_id parameter: %v", err)), nil
@@ -420,7 +425,6 @@ func (h *ToolHandlers) handleCreateCorrection(ctx context.Context, req *mcp.Call
 		return errorResult(explainEditRefusal(err, target, original)), nil
 	}
 
-	by := attributeDecision(args.getString("decided_by", ""))
 	out := CreateCorrectionOutput{
 		DryRun:       dryRun,
 		State:        patch.StateAccepted,
@@ -631,27 +635,6 @@ func parseStates(raw string) ([]string, error) {
 	return out, nil
 }
 
-// attributeDecision normalizes the decided_by attribution.
-//
-// transcript_findings.decided_by is the audit answer to "who approved this", so
-// a bare name is not enough: it cannot distinguish a person clicking the
-// dashboard from an agent calling a tool. Every decision made through this
-// surface is therefore prefixed, and an unattributed call still records that it
-// came from an agent rather than recording nothing.
-func attributeDecision(raw string) string {
-	who := strings.TrimSpace(raw)
-	if who == "" {
-		who = "agent"
-	}
-	if !strings.HasPrefix(who, "mcp:") {
-		who = "mcp:" + who
-	}
-	if r := []rune(who); len(r) > maxDecidedByRunes {
-		who = string(r[:maxDecidedByRunes])
-	}
-	return who
-}
-
 // normalizeIssueType maps a caller's classification onto the closed vocabulary
 // the judge uses (CONTRACT §2.15), coercing anything unknown to "other" exactly
 // as the judge's parser does. A human edit is still a finding, so it must stay
@@ -776,7 +759,7 @@ func formatCorrectionList(out ListCorrectionsOutput) string {
 func formatDecision(out DecideCorrectionOutput) string {
 	var b strings.Builder
 	if out.DecidedBy != "" {
-		fmt.Fprintf(&b, "Correction %s: %s (%s → %s), recorded as %s.\n",
+		fmt.Fprintf(&b, "Correction %s: %s (%s → %s), recorded as %q.\n",
 			out.ID, out.Action, out.From, out.To, out.DecidedBy)
 	} else {
 		fmt.Fprintf(&b, "Correction %s: %s (%s → %s). Returning a finding to the queue is not "+
@@ -801,7 +784,7 @@ func formatCreate(out CreateCorrectionOutput) string {
 	if out.DryRun {
 		b.WriteString("Dry run — nothing was written.\n")
 	} else {
-		fmt.Fprintf(&b, "Recorded correction %s (%s, state %s, by %s).\n",
+		fmt.Fprintf(&b, "Recorded correction %s (%s, state %s, by %q).\n",
 			out.ID, out.Origin, out.State, out.DecidedBy)
 	}
 	fmt.Fprintf(&b, "%s chunk %d (%s)\n", out.FilePath, out.ChunkIndex, out.ChunkID)

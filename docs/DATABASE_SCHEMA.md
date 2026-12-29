@@ -618,7 +618,7 @@ CREATE TABLE finding_events (
     to_state          TEXT,
     outcome           TEXT,                   -- apply | hold | reject | duplicate (migration 15)
     reason            TEXT,
-    actor             TEXT        NOT NULL,   -- decided_by, earmark.actor setting, or 'system'
+    actor             TEXT        NOT NULL,   -- decided_by, earmark.actor setting, or 'system' (MCP forms: CONTRACT §2.2.3)
     recipe_id         TEXT        REFERENCES recipes (recipe_id),
     p                 FLOAT8,                 -- [0,1]
     evidence          TEXT,                   -- asin_verbatim | exact_repeat | none
