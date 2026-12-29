@@ -183,7 +183,9 @@ curl -sf http://localhost:9876/api/v1/runs  # the same runs as JSON
 ```
 
 Then verify with the **Playwright MCP** server (declared in both `.mcp.json` and
-`.claude/mcp.json`, pinned to `--browser firefox`):
+`.claude/mcp.json`, pinned to 0.0.88 with `--browser chromium --headless
+--isolated --sandbox`: no window, a fresh profile per session, Chromium's own
+sandbox on, except in Claude Code on the web, see below):
 
 - `browser_navigate` to `http://localhost:9876/` and the feature pages
   (`/servers`, plus `?scenario=...` via `DEMO_SCENARIO` restarts), then
@@ -206,9 +208,10 @@ in an MCP Apps host, e.g. `basic-host` from the ext-apps repository, pointed at
 `http://localhost:9876/mcp`. After any change under `views/`, run
 `npm run build` there and commit the rebuilt page.
 
-On Claude Code on the web, `.claude/hooks/session-start.sh` installs the firefox
-browser binary so `browser_navigate` works without manual setup; locally, run
-`npx playwright install firefox` once.
+Locally, run `npx @playwright/mcp@0.0.88 install-browser chromium` once. Claude
+Code on the web sessions run as root, where Chromium's sandbox can't start, so
+there (and only there) the entry uses the preinstalled Google Chrome with
+`--no-sandbox`.
 
 ## Environment Variables
 

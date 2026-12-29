@@ -38,18 +38,6 @@
     "gopls-lsp@claude-plugins-official": true,
     "screenshotter@jedwards1230-plugins": true
   },
-  "hooks": {
-    "SessionStart": [
-      {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "$CLAUDE_PROJECT_DIR/.claude/hooks/session-start.sh"
-          }
-        ]
-      }
-    ]
-  },
   "extraKnownMarketplaces": {
     "jedwards1230-plugins": {
       "source": {
