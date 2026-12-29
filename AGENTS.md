@@ -208,9 +208,10 @@ in an MCP Apps host, e.g. `basic-host` from the ext-apps repository, pointed at
 `http://localhost:9876/mcp`. After any change under `views/`, run
 `npm run build` there and commit the rebuilt page.
 
-Locally, run `npx @playwright/mcp@0.0.88 install-browser chromium` once. Chromium
-refuses to start its sandbox as root, so this browser doesn't work in Claude Code
-on the web sessions, which run as root.
+Locally, run `npx @playwright/mcp@0.0.88 install-browser chromium` once. Claude
+Code on the web sessions run as root, where Chromium's sandbox can't start, so
+there (and only there) the entry uses the preinstalled Google Chrome with
+`--no-sandbox`.
 
 ## Environment Variables
 
