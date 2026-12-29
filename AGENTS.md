@@ -185,7 +185,7 @@ curl -sf http://localhost:9876/api/v1/runs  # the same runs as JSON
 Then verify with the **Playwright MCP** server (declared in both `.mcp.json` and
 `.claude/mcp.json`, pinned to 0.0.88 with `--browser chromium --headless
 --isolated --sandbox`: no window, a fresh profile per session, Chromium's own
-sandbox on):
+sandbox on, except in Claude Code on the web, see below):
 
 - `browser_navigate` to `http://localhost:9876/` and the feature pages
   (`/servers`, plus `?scenario=...` via `DEMO_SCENARIO` restarts), then
