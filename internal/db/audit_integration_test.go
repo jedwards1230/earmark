@@ -967,3 +967,49 @@ func TestIntegrationAuditStatementTimeout(t *testing.T) {
 		t.Errorf("auditError(57014) = %v, want ErrAuditTimeout", got)
 	}
 }
+
+// TestIntegrationAuditShowsWhoWrote: the caller an MCP write is attributed to
+// (CONTRACT §2.2.3) reaches the audit source whole, for a suggestion, a
+// decision and a reconsider.
+func TestIntegrationAuditShowsWhoWrote(t *testing.T) {
+	d := integrationDB(t, newTestDatabase(t))
+	ctx := context.Background()
+	tID, path := seedTranscript(t, d)
+	const (
+		person = "mcp:person:00000000-0000-4000-8000-000000000001:reader@example.com"
+		agent  = "mcp:agent:agent-one"
+		text   = "He wrote under a pin name."
+	)
+	chunk := Chunk{ID: ChunkUUID(tID, 0), TranscriptID: tID, FilePath: path, EndSec: 10,
+		Text: text, SourceText: text, Embedding: make([]float32, 768)}
+	if err := d.InsertChunks(ctx, []Chunk{chunk}); err != nil {
+		t.Fatal(err)
+	}
+	id, err := d.InsertManualCorrection(ctx, ManualCorrection{
+		ChunkID: chunk.ID, OriginalText: "pin name", Correction: "pen name",
+		AnchorOffset: strings.Index(text, "pin name"), ChunkSHA256: patch.ChunkHash(text),
+		IssueType: "homophone", DecidedBy: person,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := d.SetPatchState(ctx, id, patch.StateAccepted, patch.StateRejected, agent); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.SetPatchState(ctx, id, patch.StateRejected, patch.StateProposed, person); err != nil {
+		t.Fatal(err)
+	}
+
+	page, err := d.AuditRows(ctx, "finding_events", AuditAfter(0), 10, map[string]string{"finding_id": id})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, r := range auditRows(t, page) {
+		got = append(got, fmt.Sprint(r["to_state"], " ", r["actor"]))
+	}
+	want := []string{"accepted " + person, "rejected " + agent, "proposed " + person}
+	if !slices.Equal(got, want) {
+		t.Errorf("audit rows = %q, want %q", got, want)
+	}
+}

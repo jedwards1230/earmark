@@ -313,6 +313,8 @@ func TestDeploymentExtraEnvCollisionFails(t *testing.T) {
 		{"mcp.extraEnv", "MCP_HTTP_ADDR"},
 		{"mcp.extraEnv", "CONTROL_API_TOKEN"},
 		{"mcp.extraEnv", "RUNNER_API_TOKEN"},
+		{"mcp.extraEnv", "MCP_GATEWAY_TOKEN"},
+		{"mcp.extraEnv", "MCP_JWT_ISSUER"},
 		{"mcp.extraEnv", "RUNNER_FOLLOW_SERVER_VERSION"},
 		{"ingest.extraEnv", "DATABASE_URL"},
 		{"ingest.extraEnv", "LOG_FORMAT"},
@@ -361,6 +363,39 @@ func TestRunnerAPITokenWired(t *testing.T) {
 
 	for _, e := range deployEnv(t, docs, "earmark-ingest") {
 		assert.NotEqual(t, "RUNNER_API_TOKEN", e.(map[string]any)["name"], "the ingest pod serves no runner API")
+	}
+}
+
+// TestMCPIdentityWired: who made an MCP write (CONTRACT §2.2.3) is off by
+// default, and its settings reach the mcp pod only.
+func TestMCPIdentityWired(t *testing.T) {
+	names := []string{"MCP_GATEWAY_TOKEN", "MCP_JWT_ISSUER", "MCP_JWT_AUDIENCES", "MCP_JWT_JWKS_URL"}
+	for _, e := range deployEnv(t, render(t), "earmark-mcp") {
+		assert.NotContains(t, names, e.(map[string]any)["name"])
+	}
+
+	docs := render(t,
+		"secrets.mcpGatewayToken.existingSecret=my-gateway-token",
+		"mcp.jwt.issuer=https://sso.example.com/realms/test",
+		"mcp.jwt.audiences={https://a.example.com/x,https://b.example.com/x}",
+		"mcp.jwt.jwksUrl=https://sso.example.com/certs",
+	)
+	env := deployEnv(t, docs, "earmark-mcp")
+	token := hasNamed(t, env, "MCP_GATEWAY_TOKEN")
+	require.NotNil(t, token)
+	assert.Equal(t, map[string]any{"name": "my-gateway-token", "key": "API_TOKEN"},
+		dig(t, token, "valueFrom", "secretKeyRef"))
+	for name, want := range map[string]string{
+		"MCP_JWT_ISSUER":    "https://sso.example.com/realms/test",
+		"MCP_JWT_AUDIENCES": "https://a.example.com/x,https://b.example.com/x",
+		"MCP_JWT_JWKS_URL":  "https://sso.example.com/certs",
+	} {
+		v := hasNamed(t, env, name)
+		require.NotNil(t, v, name)
+		assert.Equal(t, want, dig(t, v, "value"))
+	}
+	for _, e := range deployEnv(t, docs, "earmark-ingest") {
+		assert.NotContains(t, names, e.(map[string]any)["name"])
 	}
 }
 
@@ -688,4 +723,3 @@ func TestLexiconValues(t *testing.T) {
 		})
 	}
 }
-

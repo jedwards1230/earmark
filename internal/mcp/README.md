@@ -45,6 +45,8 @@ each book to its `#book-findings` section.
   `TestOpenAPISync` checks `docs/openapi.yaml` against
 - `api.go` — control API handlers and `requireToken` (bearer auth bound to one
   expected token, fail-closed)
+- `identity.go` — who made an MCP write: a person's verified token or an agent
+  name the gateway vouches for (CONTRACT §2.2.3)
 - `asrapi.go` — the ASR runner API (`/api/v1/asr/*`, CONTRACT §2.12.3): the
   runner's claim / heartbeat / done / fail / release protocol over HTTP (plus
   gpu-arbiter's resume, a compatibility no-op), under `RUNNER_API_TOKEN`; answers `503` on a database
@@ -226,13 +228,13 @@ the undecided (`proposed`) queue.
 `db.SetPatchState`, which validates the move against `patch.CanTransition`
 before any SQL runs and guards the `UPDATE` on the expected current state
 (compare-and-swap). Accept and revert flag the chunk `embedding_stale`
-(re-embedded on the next rebuild pass); reject changes no text.
+(re-embedded on the next rebuild pass); reject changes no text. Who decided is
+taken from the request, not from an argument (CONTRACT §2.2.3).
 
 | Param | Default | Notes |
 |-------|---------|-------|
 | `id` | required | the finding UUID (`id` field from `list_transcript_corrections`) |
 | `action` | required | `accept` \| `reject` \| `revert` \| `reconsider` — legal actions depend on the current state (each row's `allowedActions`). An `unanchorable` finding has none: only `earmark reanchor` returns it to `proposed` |
-| `decided_by` | `"agent"` | audit attribution; always stored with an `mcp:` prefix |
 | `expected_state` | — | optional compare-and-swap: the call fails if the finding has moved since you read it |
 
 ### `create_transcript_correction`
@@ -244,6 +246,7 @@ unambiguous anchor, no overlap with the chunk's existing overlay) before it is
 recorded as a new `transcript_findings` row at `patch_state='accepted'`,
 `origin='human'`. Writes no transcript text — the chunk is flagged
 `embedding_stale` so the next rebuild replays the correction and re-embeds it.
+Attributed like a decision (CONTRACT §2.2.3).
 
 | Param | Default | Notes |
 |-------|---------|-------|
@@ -253,7 +256,6 @@ recorded as a new `transcript_findings` row at `patch_state='accepted'`,
 | `occurrence` | — | 0-based index of which occurrence to correct, when the span repeats in the chunk |
 | `offset` | — | rune-offset hint only; the stored anchor is always the position actually located, never the reported one |
 | `issue_type` | `other` | the judge's closed vocabulary (`misheard_proper_noun`, `misheard_word`, `repeated_text`, `number_artifact`, `homophone`, `dropped_word`, `other`); unknown values coerce to `other` |
-| `decided_by` | `"agent"` | audit attribution, recorded alongside `origin=human` |
 | `expected_chunk_sha256` | — | refuse the edit if the chunk changed since you read it (`chunkSha256`) |
 | `dry_run` | `false` | verify the edit and return the preview WITHOUT recording it |
 

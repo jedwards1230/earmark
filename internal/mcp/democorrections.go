@@ -127,7 +127,7 @@ func seedDemoCorrections() []db.CorrectionDetail {
 			SuggestedCorrection: str("pen name"), IssueType: "homophone",
 			Confidence: 0.81, Model: "qwen2.5-14b-instruct", Origin: db.OriginJudge,
 			PatchState: patch.StateAccepted, CreatedAt: now.Add(-90 * time.Minute),
-			DecidedAt: timePtr(now.Add(-20 * time.Minute)), DecidedBy: str("mcp:agent"),
+			DecidedAt: timePtr(now.Add(-20 * time.Minute)), DecidedBy: str("mcp:agent:demo-agent"),
 			AnchorOffset: num(strings.Index(c4.text, "pin name")), AnchorOccurrence: num(0),
 			ChunkTextSHA256: str(hash4), ChunkText: c4.text,
 		},

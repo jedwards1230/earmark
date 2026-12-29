@@ -49,6 +49,25 @@
         "runnerFollowServerVersion": {
           "type": "boolean"
         },
+        "jwt": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "issuer": {
+              "type": "string"
+            },
+            "audiences": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "pattern": "^[^,]+$"
+              }
+            },
+            "jwksUrl": {
+              "type": "string"
+            }
+          }
+        },
         "extraEnv": {
           "type": "array",
           "items": {
@@ -959,6 +978,19 @@
           }
         },
         "runnerApiToken": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "existingSecret": {
+              "type": "string"
+            },
+            "key": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        },
+        "mcpGatewayToken": {
           "type": "object",
           "additionalProperties": false,
           "properties": {

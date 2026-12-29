@@ -25,6 +25,15 @@ mcp:
   #    the old pod during the rolling update's brief overlap (the follower's
   #    first write is the new pod's startup tick).
   runnerFollowServerVersion: false
+  # -- Record which signed-in person made an MCP write (CONTRACT §2.2.3): how to
+  #    check the token the MCP gateway passes on in X-JWT-Assertion. Set all
+  #    three, or none to record people as unidentified. `audiences` lists every
+  #    accepted `aud`; `issuer` is the exact `iss`.
+  #    For agents, see secrets.mcpGatewayToken.
+  jwt:
+    issuer: ""
+    audiences: []
+    jwksUrl: ""
   # Extra env vars (core/v1 EnvVar list) appended after the shared env and the
   # pod's own env. This is where per-workload OTEL_* goes, e.g.
   #   - {name: OTEL_EXPORTER_OTLP_ENDPOINT, value: "http://collector:4318"}
@@ -558,6 +567,14 @@ secrets:
   # existingSecret → omitted: every runner route fails closed (503) and the
   # runner cannot run. `key` is the key in the Secret.
   runnerApiToken:
+    existingSecret: ""
+    key: API_TOKEN
+
+  # Token an MCP gateway presents to vouch for the name of the agent behind an
+  # MCP write (X-Agw-Agent; CONTRACT §2.2.3), wired to the MCP pod's
+  # MCP_GATEWAY_TOKEN env. Must differ from the two tokens above. Empty
+  # existingSecret → omitted: agents are recorded as unidentified.
+  mcpGatewayToken:
     existingSecret: ""
     key: API_TOKEN
 

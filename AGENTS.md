@@ -233,6 +233,10 @@ Optional (no default): `AI_ENDPOINTS` + `AI_ROLES` — the AI endpoint registry
 A malformed `AI_ENDPOINTS` is **fatal** (fail-closed); the embeddings client
 resolves its endpoint through the registry's `embeddings` role.
 
+Optional (no default): `MCP_JWT_ISSUER` + `MCP_JWT_AUDIENCES` + `MCP_JWT_JWKS_URL`
+and `MCP_GATEWAY_TOKEN` — who an MCP write is attributed to (`docs/CONTRACT.md
+§2.2.3`). Never take that name from a tool argument.
+
 Debug-only (both must be set):
 - `DEBUG_DB_RESET=true`
 - `DEBUG_DB_RESET_CONFIRM=yes-delete-everything`

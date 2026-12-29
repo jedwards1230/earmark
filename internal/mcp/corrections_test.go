@@ -193,7 +193,7 @@ func mockCurrentCorrection(mockDB *MockDBInterface, id, state string) {
 func TestHandleDecideCorrection_Accept(t *testing.T) {
 	mockDB := &MockDBInterface{}
 	mockCurrentCorrection(mockDB, "f1", patch.StateProposed)
-	mockDB.On("SetPatchState", mock.Anything, "f1", patch.StateProposed, patch.StateAccepted, "mcp:justin").
+	mockDB.On("SetPatchState", mock.Anything, "f1", patch.StateProposed, patch.StateAccepted, actorUnidentified).
 		Return(nil).Once()
 	// Re-read after the decision.
 	afterRow := baseCorrectionRow("f1", patch.StateAccepted)
@@ -202,14 +202,14 @@ func TestHandleDecideCorrection_Accept(t *testing.T) {
 
 	h := NewToolHandlers(mockDB, nil)
 	res, err := h.handleDecideCorrection(context.Background(), req("decide_transcript_correction", map[string]interface{}{
-		"id": "f1", "action": "accept", "decided_by": "justin",
+		"id": "f1", "action": "accept",
 	}))
 	require.NoError(t, err)
 	require.False(t, res.IsError)
 
 	out, ok := res.StructuredContent.(DecideCorrectionOutput)
 	require.True(t, ok)
-	assert.Equal(t, "mcp:justin", out.DecidedBy)
+	assert.Equal(t, actorUnidentified, out.DecidedBy)
 	assert.True(t, out.ChunkFlagged)
 	assert.Equal(t, patch.StateAccepted, out.To)
 	mockDB.AssertExpectations(t)
@@ -220,7 +220,7 @@ func TestHandleDecideCorrection_Accept(t *testing.T) {
 func TestHandleDecideCorrection_Reject(t *testing.T) {
 	mockDB := &MockDBInterface{}
 	mockCurrentCorrection(mockDB, "f1", patch.StateProposed)
-	mockDB.On("SetPatchState", mock.Anything, "f1", patch.StateProposed, patch.StateRejected, "mcp:agent").
+	mockDB.On("SetPatchState", mock.Anything, "f1", patch.StateProposed, patch.StateRejected, actorUnidentified).
 		Return(nil).Once()
 	afterRow := baseCorrectionRow("f1", patch.StateRejected)
 	mockDB.On("ListCorrections", mock.Anything, db.CorrectionFilter{ID: "f1", Limit: 1}).
@@ -310,7 +310,7 @@ func TestHandleDecideCorrection_ExpectedStateMismatchRefusedBeforeWrite(t *testi
 func TestHandleDecideCorrection_ConflictFromDB(t *testing.T) {
 	mockDB := &MockDBInterface{}
 	mockCurrentCorrection(mockDB, "f1", patch.StateProposed)
-	mockDB.On("SetPatchState", mock.Anything, "f1", patch.StateProposed, patch.StateAccepted, "mcp:agent").
+	mockDB.On("SetPatchState", mock.Anything, "f1", patch.StateProposed, patch.StateAccepted, actorUnidentified).
 		Return(db.ErrPatchStateConflict).Once()
 
 	h := NewToolHandlers(mockDB, nil)
@@ -383,13 +383,13 @@ func TestHandleCreateCorrection_HappyPath(t *testing.T) {
 	mockDB.On("InsertManualCorrection", mock.Anything, db.ManualCorrection{
 		ChunkID: "chunk-1", OriginalText: "auto sebo", Correction: "Arecibo",
 		AnchorOffset: wantOffset, AnchorOccurrence: 0,
-		ChunkSHA256: wantHash, IssueType: "misheard_proper_noun", DecidedBy: "mcp:justin",
+		ChunkSHA256: wantHash, IssueType: "misheard_proper_noun", DecidedBy: actorUnidentified,
 	}).Return("new-finding-id", nil).Once()
 
 	h := NewToolHandlers(mockDB, nil)
 	res, err := h.handleCreateCorrection(context.Background(), req("create_transcript_correction", map[string]interface{}{
 		"chunk_id": "chunk-1", "original_text": "auto sebo", "correction": "Arecibo",
-		"issue_type": "misheard_proper_noun", "decided_by": "justin",
+		"issue_type": "misheard_proper_noun",
 	}))
 	require.NoError(t, err)
 	require.False(t, res.IsError)
@@ -523,31 +523,4 @@ func TestNormalizeIssueType(t *testing.T) {
 	assert.Equal(t, "other", normalizeIssueType(""))
 	// Case-insensitive.
 	assert.Equal(t, "homophone", normalizeIssueType("HOMOPHONE"))
-}
-
-// ─── attributeDecision ─────────────────────────────────────────────────────
-
-func TestAttributeDecision(t *testing.T) {
-	assert.Equal(t, "mcp:agent", attributeDecision(""))
-	assert.Equal(t, "mcp:agent", attributeDecision("   "))
-	assert.Equal(t, "mcp:justin", attributeDecision("justin"))
-	// Already-prefixed values are not double-prefixed.
-	assert.Equal(t, "mcp:justin", attributeDecision("mcp:justin"))
-
-	long := strings.Repeat("x", maxDecidedByRunes+50)
-	got := attributeDecision(long)
-	assert.LessOrEqual(t, len([]rune(got)), maxDecidedByRunes)
-}
-
-// TestMCPCannotAttributeJev: the MCP surface prefixes every attribution with
-// "mcp:", so no caller can pose as a decide recipe — the bulk path accepts only
-// jev:<recipe_id> / revert:jev:<recipe_id> (CONTRACT §2.17 "Automated decisions").
-func TestMCPCannotAttributeJev(t *testing.T) {
-	recipe := strings.Repeat("0f", 32)
-	for _, raw := range []string{"jev:" + recipe, "revert:jev:" + recipe, " jev:" + recipe} {
-		got := attributeDecision(raw)
-		assert.True(t, strings.HasPrefix(got, "mcp:"), "attribution %q must be mcp-prefixed", got)
-		assert.False(t, db.ValidAutomatedDecider(got), "MCP attribution %q must not pass as an automated decider", got)
-	}
-	assert.True(t, db.ValidAutomatedDecider("jev:"+recipe), "sanity: the bare recipe decider is valid")
 }

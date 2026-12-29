@@ -255,6 +255,7 @@ func NewMCPServer(database DBInterface, cfg *config.Config) *MCPServer {
 	// The tool handlers share the same provider so the `book` argument on the
 	// search tools and the list_books labels match the dashboard's labels.
 	handlers := NewToolHandlers(database, meta)
+	handlers.identity = newIdentityResolver(cfg)
 
 	annotations := readOnlyAnnotations()
 
@@ -431,7 +432,7 @@ func NewMCPServer(database DBInterface, cfg *config.Config) *MCPServer {
 			"VERBATIM from the chunk's original text, and the replacement. The edit is verified before it " +
 			"is recorded: the span must resolve to exactly one position in that chunk (pass `occurrence` " +
 			"when it repeats), the chunk must not have changed, and the span must not overlap a correction " +
-			"already accepted there. It is stored as a replayable correction attributed to you, not as a " +
+			"already accepted there. It is stored as a replayable correction attributed to the caller, not as a " +
 			"rewrite of the transcript — the original ASR record is immutable and never edited. The chunk " +
 			"is then re-embedded so search reflects the corrected text. Use dry_run=true to check that a " +
 			"span anchors before recording anything.",
@@ -721,13 +722,21 @@ var errSharedAPIToken = errors.New("RUNNER_API_TOKEN and CONTROL_API_TOKEN are s
 	"the runner API and the control API must use distinct tokens (a runner host would hold the operator's " +
 	"control token, and rotating one would rotate both); set a different RUNNER_API_TOKEN")
 
-// checkAPITokens is the startup check of the two bearer tokens: when both are
-// set they must differ. Each route accepts exactly one of them, so a shared
-// value would hand every runner host the control API's mutations. The error
-// never contains either token.
+// errSharedGatewayToken refuses a start with MCP_GATEWAY_TOKEN equal to either
+// API token: a runner host could then name itself as any agent.
+var errSharedGatewayToken = errors.New("MCP_GATEWAY_TOKEN is set to the same value as RUNNER_API_TOKEN or " +
+	"CONTROL_API_TOKEN: it vouches for agent names, so only the MCP gateway may hold it; set a different value")
+
+// checkAPITokens is the startup check of the bearer tokens: the ones that are
+// set must differ. Each route accepts exactly one of them, so a shared value
+// would hand every runner host the control API's mutations. The errors never
+// contain a token.
 func checkAPITokens(cfg *config.Config) error {
 	if cfg.RunnerAPIToken != "" && cfg.RunnerAPIToken == cfg.ControlAPIToken {
 		return errSharedAPIToken
+	}
+	if g := cfg.MCPGatewayToken; g != "" && (g == cfg.RunnerAPIToken || g == cfg.ControlAPIToken) {
+		return errSharedGatewayToken
 	}
 	return nil
 }

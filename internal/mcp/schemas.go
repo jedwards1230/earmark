@@ -194,8 +194,6 @@ func decideCorrectionSchema() *jsonschema.Schema {
 			"reject (decline it), revert (withdraw an already-applied correction), or " +
 			"reconsider (return a rejected/reverted finding to the proposed queue). " +
 			"Which are legal depends on the current state; each row's `allowedActions` lists them."),
-		"decided_by": stringProp("Who is deciding — an agent or person identifier, recorded in the audit trail. " +
-			"Default: \"agent\". Always stored with an \"mcp:\" prefix so the record shows the decision came through this surface."),
 		"expected_state": stringProp("The state you read before deciding. When given, the call fails if the finding " +
 			"has moved since — use it to avoid overwriting a concurrent decision."),
 	})
@@ -203,7 +201,8 @@ func decideCorrectionSchema() *jsonschema.Schema {
 
 // createCorrectionSchema: the direct-edit escape hatch. chunk_id +
 // original_text + correction are required because they are the minimum that can
-// be VERIFIED; everything else is a hint or attribution.
+// be VERIFIED; everything else is a hint. Neither write tool takes a name: who
+// is calling comes from the request (identity.go).
 func createCorrectionSchema() *jsonschema.Schema {
 	return objectSchema([]string{"chunk_id", "original_text", "correction"}, map[string]*jsonschema.Schema{
 		"chunk_id": stringProp("The chunk UUID to correct — the `ID` field of a search result, or `chunkId` " +
@@ -217,7 +216,6 @@ func createCorrectionSchema() *jsonschema.Schema {
 			"stored anchor is always the position actually located, never the reported one."),
 		"issue_type": stringProp("Classification, from the judge's vocabulary: misheard_proper_noun, misheard_word, " +
 			"repeated_text, number_artifact, homophone, dropped_word, other. Unknown values become \"other\". Default: other."),
-		"decided_by": stringProp("Who is making the edit — recorded in the audit trail alongside origin=human. Default: \"agent\"."),
 		"expected_chunk_sha256": stringProp("The chunk fingerprint you read (`chunkSha256`). When given, the edit is " +
 			"refused if the chunk changed since — the safe way to edit text you read earlier."),
 		"dry_run": boolProp("Verify the edit and return the preview WITHOUT recording it (default: false). "+
