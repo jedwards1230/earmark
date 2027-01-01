@@ -1012,7 +1012,7 @@ func (s *MCPServer) handleASRFail(w http.ResponseWriter, r *http.Request) {
 // runner_control has no arbiter yield any more (migration 00024), but the
 // deployed gpu_gate resume hook still calls this route and treats a non-200 as
 // a failure the arbiter retries forever. It is retained so that hook keeps
-// exiting 0, and can be removed once homelab-ansible drops the call.
+// exiting 0, and can be removed once no deployment still calls it.
 func (s *MCPServer) handleASRArbiterResume(w http.ResponseWriter, r *http.Request) {
 	var body asrArbiterResumeRequest
 	if err := s.decodeASRBody(w, r, asrSmallBody, &body); err != nil {

@@ -5830,7 +5830,7 @@ def _nemotron_deadline(audio_seconds: float, timeout: float | None = None) -> fl
     """Seconds one nemo-speech request may take before it is abandoned and sent
     again: ASR_NEMOTRON_REQUEST_TIMEOUT_SECONDS when > 0, else 30 s + 0.1 × the
     request's seconds of audio (about ten times the latency measured on
-    desktop-2 — 1.3 s for 120 s, 3.4 s for 300 s, 14 s for 1,200 s — plus slack
+    a GPU workstation — 1.3 s for 120 s, 3.4 s for 300 s, 14 s for 1,200 s — plus slack
     for a busy server)."""
     if timeout is None:
         timeout = ASR_NEMOTRON_REQUEST_TIMEOUT
