@@ -161,7 +161,7 @@ measured). Unset, the runner uses a server someone else keeps up at
 `ASR_NEMOTRON_URL` and parks nothing. It refuses to start a server when
 something already answers at the URL. Output: `<RUNNER_TMP_DIR>/nemo-speech-serve.log`.
 
-Deployment example (desktop-2):
+Deployment example (Windows GPU host):
 
 ```text
 ASR_MODEL=nvidia/parakeet-tdt-1.1b

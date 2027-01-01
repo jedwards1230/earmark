@@ -2960,7 +2960,7 @@ vars are new and **optional** — see §2.13 for the vocabulary.
 | `ASR_NEMOTRON_ENABLED` | no | `false` (default; also `1`/`0`, `yes`/`no`, `on`/`off`, case-insensitive; anything else fails startup and `--self-check`). `true` adds the Nemotron 3.5 Transcribe pass with the drop guard after parakeet on every job whose claim carries a lexicon (§2.22). Off: no Nemotron code runs and the runner's requests are byte-identical to a runner without it. Refused at startup together with `ASR_DIARIZE=true`. |
 | `ASR_NEMOTRON_URL` | no | `http://127.0.0.1:8080` — base URL of `nemo-speech serve` (NeMo-Speech.cpp). `http`/`https` only, no credentials, query or fragment (startup error otherwise). The runner sends no auth to it and ignores environment proxies; keep it on loopback. |
 | `ASR_NEMOTRON_SERVER_CMD` | no | Unset (default): the server at `ASR_NEMOTRON_URL` is managed outside the runner and must already answer. Set: a JSON array of strings, the argv of `nemo-speech serve` (e.g. `["C:\\…\\nemo-speech.exe","serve","--asr-model","C:\\…\\NVIDIA-Nemotron-3.5-Transcribe-30B-A4B-NVFP4.gguf","--host","127.0.0.1","--port","8080"]`); the runner starts it for each Nemotron pass and stops it after (§2.22 "GPU sequencing"). Anything but a non-empty array of non-empty strings fails startup. Its output goes to `<RUNNER_TMP_DIR>/nemo-speech-serve.log`, replaced on every start. |
-| `ASR_NEMOTRON_SERVER_START_TIMEOUT_SECONDS` | no | `300` — how long a managed server may take to answer `GET /v1/models` before the pass gives up (the bench measured 19–33 s on desktop-2). |
+| `ASR_NEMOTRON_SERVER_START_TIMEOUT_SECONDS` | no | `300` — how long a managed server may take to answer `GET /v1/models` before the pass gives up (the bench measured 19–33 s on a GPU workstation). |
 | `ASR_NEMOTRON_MODEL` | no | `NVIDIA-Nemotron-3.5-Transcribe-30B-A4B-NVFP4` — written to `transcripts.model_name` and `run_metrics.asr_model` for a Nemotron transcript (the server's own `/v1/models` id is a configurable alias, `salm` by default, so it is not used). |
 | `ASR_NEMOTRON_MODEL_FILE` | no | Unset. Path of the decoder GGUF the server loads; when set its sha256 (streamed, once per process, at startup) is the Nemotron transcript's `asr_model_sha256`, else NULL. |
 | `ASR_NEMOTRON_WINDOW_SECONDS` | no | `300` — longest Nemotron request, in seconds of audio; windows are cut in the reference's silences (§2.22). Gate 0 passed at 300 and 120. |
@@ -8103,7 +8103,7 @@ models never share it:
   `GET /v1/models` (`ASR_NEMOTRON_SERVER_START_TIMEOUT_SECONDS`), runs the
   pass, then stops the server (terminate, then kill after 30 s) and restores
   parakeet. Each Nemotron pass pays one model load (19–33 s measured on
-  desktop-2). If something already answers at `ASR_NEMOTRON_URL` before the
+  a GPU workstation). If something already answers at `ASR_NEMOTRON_URL` before the
   start, the runner does not start a second server: the pass fails and the
   job falls back (an unknown process already holds the card). On Windows the
   child is put in a job object that kills it when the runner process ends, so
